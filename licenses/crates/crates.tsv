@@ -1,0 +1,91 @@
+crate	version	licence	origin	in	texts
+ab_glyph	0.2.32	Apache-2.0	https://github.com/alexheretic/ab-glyph	rac3-play	1
+ab_glyph_rasterizer	0.1.10	Apache-2.0	https://github.com/alexheretic/ab-glyph	rac3-play	1
+allocator-api2	0.2.21	MIT OR Apache-2.0	https://github.com/zakarumych/allocator-api2	levels+rac3-play	1,2
+arrayvec	0.7.8	MIT OR Apache-2.0	https://github.com/bluss/arrayvec	levels+rac3-play	3,4
+ash	0.38.0+1.3.281	MIT OR Apache-2.0	https://github.com/ash-rs/ash	levels+rac3-play	5,6
+bit-set	0.10.0	Apache-2.0 OR MIT	https://github.com/contain-rs/bit-set	levels+rac3-play	3,7
+bit-vec	0.9.1	Apache-2.0 OR MIT	https://github.com/contain-rs/bit-vec	levels+rac3-play	3,8
+bitflags	2.13.2	MIT OR Apache-2.0	https://github.com/bitflags/bitflags	levels+rac3-play	3,9
+bytemuck	1.25.2	Zlib OR Apache-2.0 OR MIT	https://github.com/Lokathor/bytemuck	levels+rac3-play	3,10,11
+cfg-if	1.0.5	MIT OR Apache-2.0	https://github.com/rust-lang/cfg-if	levels+rac3-play	3,12
+codespan-reporting	0.13.1	Apache-2.0	https://github.com/brendanzab/codespan	levels+rac3-play	3
+cpal	0.18.2	Apache-2.0	https://github.com/RustAudio/cpal	rac3-play	3
+crc32fast	1.5.6	MIT OR Apache-2.0	https://github.com/srijs/rust-crc32fast	rac3-play	13,14
+crossbeam-deque	0.8.8	MIT OR Apache-2.0	https://github.com/crossbeam-rs/crossbeam	levels+rac3-play	3,15
+crossbeam-epoch	0.9.21	MIT OR Apache-2.0	https://github.com/crossbeam-rs/crossbeam	levels+rac3-play	3,15
+crossbeam-utils	0.8.23	MIT OR Apache-2.0	https://github.com/crossbeam-rs/crossbeam	levels+rac3-play	3,15
+cursor-icon	1.2.0	MIT OR Apache-2.0 OR Zlib	https://github.com/rust-windowing/cursor-icon	rac3-play	16,17,18
+dasp_sample	0.11.0	MIT OR Apache-2.0	https://github.com/rustaudio/sample.git	rac3-play	NONE IN THE PACKAGE
+dpi	0.1.2	Apache-2.0 AND MIT	https://github.com/rust-windowing/winit	rac3-play	13,19
+either	1.18.0	MIT OR Apache-2.0	https://github.com/rayon-rs/either	levels+rac3-play	3,20
+equivalent	1.0.2	Apache-2.0 OR MIT	https://github.com/indexmap-rs/equivalent	levels+rac3-play	3,21
+foldhash	0.2.0	Zlib	https://github.com/orlp/foldhash	levels+rac3-play	22
+glow	0.17.0	MIT OR Apache-2.0 OR Zlib	https://github.com/grovesNL/glow	levels+rac3-play	3,2,23
+glutin_wgl_sys	0.6.1	Apache-2.0	https://github.com/rust-windowing/glutin	levels+rac3-play	24
+gpu-allocator	0.28.0	MIT OR Apache-2.0	https://github.com/Traverse-Research/gpu-allocator	levels+rac3-play	25,26
+half	2.7.1	MIT OR Apache-2.0	https://github.com/VoidStarKat/half-rs	levels+rac3-play	1,27
+hashbrown	0.16.1	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown	levels+rac3-play	3,28
+hashbrown	0.17.1	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown	levels+rac3-play	3,28
+indexmap	2.14.2	Apache-2.0 OR MIT	https://github.com/indexmap-rs/indexmap	levels+rac3-play	3,29
+khronos-egl	6.0.0	MIT/Apache-2.0	https://github.com/timothee-haudebourg/khronos-egl	levels+rac3-play	3,2
+libc	0.2.190	MIT OR Apache-2.0	https://github.com/rust-lang/libc	levels+rac3-play	1,30
+libloading	0.8.9	ISC	https://github.com/nagisa/rust_libloading/	levels+rac3-play	31
+libm	0.2.16	MIT	https://github.com/rust-lang/compiler-builtins	levels+rac3-play	32
+lock_api	0.4.14	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	levels+rac3-play	3,33
+log	0.4.34	MIT OR Apache-2.0	https://github.com/rust-lang/log	levels+rac3-play	3,9
+memmap2	0.9.12	MIT OR Apache-2.0	https://github.com/RazrFalcon/memmap2-rs	levels	34,35
+naga	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+naga-types	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+num-traits	0.2.19	MIT OR Apache-2.0	https://github.com/rust-num/num-traits	levels+rac3-play	3,9
+once_cell	1.21.4	MIT OR Apache-2.0	https://github.com/matklad/once_cell	levels+rac3-play	3,2
+ordered-float	5.5.0	MIT	https://github.com/reem/rust-ordered-float	levels+rac3-play	37
+owned_ttf_parser	0.25.1	Apache-2.0	https://github.com/alexheretic/owned-ttf-parser	rac3-play	1
+parking_lot	0.12.5	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	levels+rac3-play	3,33
+parking_lot_core	0.9.12	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	levels+rac3-play	3,33
+pin-project-lite	0.2.17	Apache-2.0 OR MIT	https://github.com/taiki-e/pin-project-lite	rac3-play	1,2
+pollster	1.0.1	Apache-2.0/MIT	https://github.com/zesterer/pollster	rac3-play	3,38
+presser	0.3.1	MIT OR Apache-2.0	https://github.com/EmbarkStudios/presser	levels+rac3-play	3,39
+profiling	1.0.18	MIT OR Apache-2.0	https://github.com/aclysma/profiling	levels+rac3-play	NONE IN THE PACKAGE
+range-alloc	0.1.5	MIT OR Apache-2.0	https://github.com/gfx-rs/range-alloc	levels+rac3-play	1,40
+raw-window-handle	0.6.2	MIT OR Apache-2.0 OR Zlib	https://github.com/rust-windowing/raw-window-handle	levels+rac3-play	1,41,42
+rayon	1.12.0	MIT OR Apache-2.0	https://github.com/rayon-rs/rayon	levels+rac3-play	3,43
+rayon-core	1.13.0	MIT OR Apache-2.0	https://github.com/rayon-rs/rayon	levels+rac3-play	3,43
+renderdoc-sys	1.1.0	MIT OR Apache-2.0	https://github.com/ebkalderon/renderdoc-rs	levels+rac3-play	3,44
+rustc-hash	1.1.0	Apache-2.0/MIT	https://github.com/rust-lang-nursery/rustc-hash	levels+rac3-play	3,2
+scopeguard	1.2.0	MIT OR Apache-2.0	https://github.com/bluss/scopeguard	levels+rac3-play	3,45
+smallvec	1.16.2	MIT OR Apache-2.0	https://github.com/servo/rust-smallvec	levels+rac3-play	3,46
+smol_str	0.2.2	MIT OR Apache-2.0	https://github.com/rust-analyzer/smol_str	rac3-play	3,2
+spirv	0.4.0+sdk-1.4.341.0	Apache-2.0	https://github.com/gfx-rs/rspirv	levels+rac3-play	NONE IN THE PACKAGE
+static_assertions	1.1.0	MIT OR Apache-2.0	https://github.com/nvzqz/static-assertions-rs	levels+rac3-play	3,47
+thiserror	2.0.21	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	levels+rac3-play	1,2
+tracing	0.1.44	MIT	https://github.com/tokio-rs/tracing	rac3-play	48
+tracing-core	0.1.36	MIT	https://github.com/tokio-rs/tracing	rac3-play	48
+ttf-parser	0.25.1	MIT OR Apache-2.0	https://github.com/harfbuzz/ttf-parser	rac3-play	3,49
+unicode-ident	1.0.26	(MIT OR Apache-2.0) AND Unicode-3.0	https://github.com/dtolnay/unicode-ident	levels+rac3-play	1,2,50
+unicode-segmentation	1.13.3	MIT OR Apache-2.0	https://github.com/unicode-rs/unicode-segmentation	rac3-play	51,3,52
+unicode-width	0.2.2	MIT OR Apache-2.0	https://github.com/unicode-rs/unicode-width	levels+rac3-play	51,3,52
+wgpu	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+wgpu-core	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+wgpu-core-deps-windows-linux-android	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+wgpu-hal	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+wgpu-naga-bridge	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+wgpu-types	30.0.1	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	levels+rac3-play	1,36
+windows	0.62.2	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-collections	0.3.2	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-core	0.62.2	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-future	0.3.2	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-link	0.2.1	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-numerics	0.3.1	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-result	0.4.1	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-strings	0.5.1	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows-sys	0.52.0	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	rac3-play	53,54
+windows-targets	0.52.6	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	rac3-play	53,54
+windows-threading	0.2.1	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	levels+rac3-play	53,54
+windows_x86_64_gnullvm	0.52.6	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	rac3-play	53,54
+winit	0.30.13	Apache-2.0	https://github.com/rust-windowing/winit	rac3-play	13
+xxhash-rust	0.8.19	BSL-1.0	https://github.com/DoumanAsh/xxhash-rust	levels+rac3-play	55
+zerocopy	0.8.59	BSD-2-Clause OR Apache-2.0 OR MIT	https://github.com/google/zerocopy	levels+rac3-play	56,57,58
+zstd	0.13.6	BSD-3-Clause	https://github.com/gyscos/zstd-rs	levels	59
+zstd-safe	7.4.2	BSD-3-Clause	https://github.com/gyscos/zstd-rs	levels	59
+zstd-sys	2.2.1+zstd.1.6.0	BSD-3-Clause AND BSD-2-Clause	https://github.com/gyscos/zstd-rs	levels	59,60,61,62

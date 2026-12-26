@@ -1,0 +1,38 @@
+fn relief(source: &str) -> String {
+    // All four lighting variants use the same two searches. Keep inactive shader text intact.
+    let mut out = source.replace("\r\n", "\n");
+    for (old, new) in [
+        (r#"for(var i=1;i<=i32(steps);i++){
+     let t=f32(i)/steps;if(t+reliefTile(tile,st+t*ray,mip).z>=1.){b=t;break;}a=t;
+    }"#, r#"for(var i=1;i<=i32(steps);i+=4){
+    let u=vec4f(f32(i)/steps,f32(i+1)/steps,f32(i+2)/steps,f32(i+3)/steps);
+    let h=vec4f(reliefTile(tile,st+u.x*ray,mip).z,
+      reliefTile(tile,st+u.y*ray,mip).z,
+      reliefTile(tile,st+u.z*ray,mip).z,
+      reliefTile(tile,st+u.w*ray,mip).z);
+    let hit=(u+h>=vec4f(1.)) & (u<=vec4f(1.));
+    if(any(hit)){
+     let lane=firstTrailingBit(dot(select(vec4u(0),vec4u(1,2,4,8),hit),vec4u(1)));
+     b=u[lane];a=f32(i+i32(lane)-1)/steps;break;
+    }
+    a=min(u.w,1.);
+   }"#),
+        (r#"for(var i=1;i<=i32(steps);i++){let t=f32(i)/steps;if(t+textureSampleLevel(atlas,linear,tileUV(u0+ray*t,repeat),panel,mip).z>=1.){b=t;break;}a=t;}"#, r#"for(var i=1;i<=i32(steps);i+=4){
+    let u=vec4f(f32(i)/steps,f32(i+1)/steps,f32(i+2)/steps,f32(i+3)/steps);
+    let h=vec4f(textureSampleLevel(atlas,linear,tileUV(u0+ray*u.x,repeat),panel,mip).z,
+      textureSampleLevel(atlas,linear,tileUV(u0+ray*u.y,repeat),panel,mip).z,
+      textureSampleLevel(atlas,linear,tileUV(u0+ray*u.z,repeat),panel,mip).z,
+      textureSampleLevel(atlas,linear,tileUV(u0+ray*u.w,repeat),panel,mip).z);
+    let hit=(u+h>=vec4f(1.)) & (u<=vec4f(1.));
+    if(any(hit)){
+     let lane=firstTrailingBit(dot(select(vec4u(0),vec4u(1,2,4,8),hit),vec4u(1)));
+     b=u[lane];a=f32(i+i32(lane)-1)/steps;break;
+    }
+    a=min(u.w,1.);
+   }"#),
+    ] {
+        assert_eq!(out.matches(old).count(), 1);
+        out = out.replacen(old, new, 1);
+    }
+    out
+}

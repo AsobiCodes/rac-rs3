@@ -1,0 +1,13 @@
+fn emitter(source: &str) -> String {
+    let mut out = source.to_owned();
+    for (key, replacement) in [
+        ("mk:array<vec4f,4>}", "mk:array<vec4f,4>,fxCount:vec4f,fxBounds:array<vec4f,8>,fxShape:array<vec4f,192>}"),
+        ("textureStore(radiance,p,vec4f(result,select", "result+=fxSpec(pos,normal(g,d),v,f);textureStore(radiance,p,vec4f(result,select"),
+        ("textureStore(radiance,p,vec4f(color,select", "color+=fxSpec(pos,normal(g,d),v,m);textureStore(radiance,p,vec4f(color,select"),
+    ] {
+        assert_eq!(out.matches(key).count(), 1);
+        out = out.replacen(key, replacement, 1);
+    }
+    out.push_str(include_str!("../emitter.wgsl"));
+    out
+}

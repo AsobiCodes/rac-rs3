@@ -1,0 +1,43 @@
+//! SCES-52456. Rebuild with our own tool. Register in the respective overlay only.
+pub const MESSAGE: &[(u32,u32,u64)] = &[
+    (1, 0x4ceae0, 0x5b09eba5ea55ef31),
+    (2, 0x4a5038, 0xc31ee963e30b52c7),
+    (3, 0x4bc4c8, 0x42ff88137a60d413),
+    (4, 0x4debf0, 0xa15e5fa3e081a263),
+    (5, 0x4c7f80, 0x26e01db86a277c49),
+    (6, 0x4b2298, 0x87071dbb7982a15b),
+    (7, 0x4cd888, 0x4b93ee3e57bd0d49),
+    (8, 0x4b0ea0, 0xafb48043ad3af011),
+    (9, 0x4e8bc0, 0xffca9c1302903c4f),
+    (10, 0x4b1ce8, 0xd543fc4e8c040215),
+    (11, 0x4a4c60, 0xf5b7097a96ceaf37),
+    (12, 0x4d0228, 0x1219063e6ffc55c7),
+    (13, 0x4aea80, 0x3455464ee5a226e7),
+    (14, 0x4b94b8, 0xcfebaaf03af6fa89),
+    (16, 0x4e0270, 0xa596ec5273c88485),
+    (17, 0x4a7be8, 0xaf65b3868b425963),
+    (18, 0x4e18c0, 0x27c283b10a2d76cd),
+    (19, 0x4c3628, 0xbe0fa14e1785c84f),
+    (20, 0x4eeb28, 0x5c4b4ec00f15cda1),
+    (21, 0x4a5918, 0x9d42c91131071bdd),
+    (22, 0x4d57f8, 0xa42a96e96c80db2b),
+    (23, 0x4b0408, 0x8102fc2ea69a6131),
+    (24, 0x4b3950, 0xa2639275fce60a8b),
+    (26, 0x4d7a78, 0x7c0e46a841ab7105),
+    (27, 0x4a4f90, 0x6ef7e85534df91a3),
+    (28, 0x496818, 0x7b45a5cbff84b735),
+    (29, 0x4da230, 0x6c6397951f67c5b7),
+];
+pub const COMIC: &[(u32,u32,u64)] = &[
+    (30, 0x4f08b0, 0x8fbcea4ab00cbc97),
+    (31, 0x4efd50, 0x48f36d69777ac547),
+    (32, 0x4f9240, 0xbd21732100b39ca7),
+    (33, 0x4f1888, 0xa05f7bbec644add3),
+    (34, 0x4f6df0, 0xbd5e35588867c1b7),
+    (35, 0x4f0f30, 0x1f66c790e14b32d7),
+    (36, 0x4f6b10, 0x43827d491a140987),
+];
+pub const GRAPHIC: &[(u32,u32,u32,u64)] = &[
+    (7, 0x5203b0, 0x188, 0xbcc16638773bc423),
+    (20, 0x5416f0, 0x188, 0x2e4b3b648aba9223),
+];

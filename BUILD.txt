@@ -1,0 +1,8 @@
+How rac3-play.exe of this version is made (Windows, 64 bit)
+Rust 1.99.0 (x86_64-pc-windows-gnu) with the target x86_64-pc-windows-gnullvm, linker rust-lld. In rac-rs/exe_rc3_all:
+  set EE_RUSTC=1.99.0 b940084d7eb6a299eb4bfeb8e34901bc051e7ac4 x86_64-pc-windows-gnullvm
+  cargo build --release --target x86_64-pc-windows-gnullvm --no-default-features --features split,windows_gui
+with these rustflags for the target:
+  -Clinker=rust-lld -Clinker-flavor=ld.lld -Clink-self-contained=yes -Ctarget-feature=+crt-static
+The target's import libraries lack libgdi32.a: copy it from the folder self-contained of the x86_64-pc-windows-gnu target.
+The library with the game's own code (generated/rac3_game.dll) is made on the player's PC from the disc by setup/tools/install.py.

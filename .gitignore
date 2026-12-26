@@ -1,0 +1,6 @@
+target/
+generated/
+player/
+data/
+*.iso
+*.log

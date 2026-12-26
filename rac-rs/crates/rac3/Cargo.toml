@@ -1,0 +1,24 @@
+[package]
+name = "rac3"
+version = "0.1.0"
+edition = "2024"
+# The Ratchet & Clank 3 pack, first playable: the retail game on the oracle (interpreter) with the emulated PS2 picture in an
+# engine window, sound, keyboard + controller and the memory card file. Sources in rac-rs/src/rac3 (crate root lib.rs); this
+# folder holds only the manifest. It never depends on rac1 / rac2. The exe is rac-rs/exe_rc3 (rac3-play).
+
+[lib]
+name = "rac3"
+path = "../../src/rac3/lib.rs"
+
+[dependencies]
+rac-formats = { path = "../formats" }
+rac-engine = { path = "../engine" }
+# The game library made from the disc (game_code.rs).
+libloading = "0.8.9"
+wgpu = "30.0.1"
+winit = "0.30.13"
+ee-oracle = { path = "../../../runtime/oracle" }
+
+[features]
+# The public exe: the game's code comes from the library (GAME_LIBRARY.md).
+split = ["rac-engine/split"]

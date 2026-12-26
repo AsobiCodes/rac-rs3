@@ -1,0 +1,28 @@
+[package]
+name = "rac3_game"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# The game's own code as a library, made from the player's disc (GAME_LIBRARY.md). Everything generated is reached from here: the recompiled sets
+# (ee-game-rc3), ee-oracle's VU0 programs and skinning loop, the VU1 programs. Never published in built form.
+
+[lib]
+name = "rac3_game"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+ee-core = { path = "../../../runtime/oracle/core" }
+ee-oracle = { path = "../../../runtime/oracle", features = ["library"] }
+ee-game-rc3 = { path = "../../../runtime/game" }
+
+[features]
+default = ["only-rc3"]
+only-rc3 = []
+split = []   # never set here: it is the exe's side of the shared VU1 files
+
+[workspace]
+
+[profile.release.package.ee-core]
+opt-level = 3
+codegen-units = 1

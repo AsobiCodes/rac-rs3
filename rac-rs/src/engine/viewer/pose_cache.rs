@@ -1,0 +1,253 @@
+//! Only live slots retain their input Arcs. A token describes local vertices, never placement.
+use super::{PoseKey, PoseTokens, Posed};
+mod large;
+pub mod lean;
+pub mod rays;
+use rac_formats::mobies::MobyClass;
+use std::collections::HashMap;
+use std::sync::{
+	Arc,
+	atomic::{AtomicU64, Ordering},
+};
+
+pub fn new_token() -> u64 {
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+		.unwrap_or(0)
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct SlotTokens(Vec<u64>);
+impl SlotTokens {
+	pub fn invalidate(&mut self, slot: usize) {
+		if let Some(t) = self.0.get_mut(slot) {
+			*t = 0;
+		}
+	}
+	fn set(&mut self, slot: usize, token: u64) {
+		if self.0.len() <= slot {
+			self.0.resize(slot + 1, 0);
+		}
+		self.0[slot] = token;
+	}
+}
+impl PoseTokens for SlotTokens {
+	fn of(&self, in_fx: bool, slot: usize, _: &dyn Fn() -> PoseKey) -> u64 {
+		if in_fx { self.0.get(slot).copied().unwrap_or(0) } else { 0 }
+	}
+}
+
+type Palette = Arc<Vec<[f32; 12]>>;
+pub type Job = (usize, Arc<MobyClass>, Palette);
+#[derive(Clone)]
+struct Kept {
+	class: Arc<MobyClass>,
+	mats: Palette,
+	posed: Arc<Posed>,
+	token: u64,
+	/// Bent in full on the card, here only the corners (lean.rs).
+	lean: Option<(Arc<lean::Form>, Arc<lean::Shell>)>,
+}
+
+#[derive(Default)]
+pub struct PoseSkins {
+	kept: HashMap<usize, Kept>,
+	next: HashMap<usize, Kept>,
+	unique: Vec<Job>,
+    recycled: Vec<Option<Posed>>,
+	forms: Vec<Option<Arc<lean::Form>>>,
+	aliases: Vec<(usize, usize)>,
+	pointers: HashMap<(usize, usize), usize>,
+	candidates: HashMap<(usize, usize), Vec<usize>>,
+}
+
+pub fn same_mats(a: &[[f32; 12]], b: &[[f32; 12]]) -> bool {
+	a.len() == b.len() && bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b)
+}
+
+const PAR_MIN: usize = 3;
+impl PoseSkins {
+	/// The slots of the last `fill` that the card bends: slot, class, joint rows, reach.
+	pub fn lean(&self) -> impl Iterator<Item = (usize, Arc<MobyClass>, Palette, f32)> + '_ {
+		self.kept.iter().filter_map(|(s, k)| Some((*s, k.class.clone(), k.mats.clone(), k.lean.as_ref()?.1.reach)))
+	}
+	/// The shell the rays get instead of slot `slot`'s whole body.
+	pub fn shell(&self, slot: usize) -> Option<(&lean::Form, &[[f32; 3]])> {
+		self.kept.get(&slot)?.lean.as_ref().map(|(f, s)| (&**f, &s.pts[..]))
+	}
+	pub fn skin(&mut self, jobs: Vec<Job>, out: &mut HashMap<usize, Arc<Posed>>) -> SlotTokens {
+		let mut tokens = SlotTokens::default();
+		self.fill(jobs, out, &mut tokens);
+		tokens
+	}
+
+	pub fn fill(&mut self, jobs: impl IntoIterator<Item = Job>, out: &mut HashMap<usize, Arc<Posed>>, tokens: &mut SlotTokens) {
+		use rayon::prelude::*;
+		out.clear();
+		tokens.0.clear();
+		for (slot, class, mats) in jobs {
+			let mut spare=None;
+            if let Some(k) = self.kept.remove(&slot) {
+				if Arc::ptr_eq(&class, &k.class) && (Arc::ptr_eq(&mats, &k.mats) || same_mats(&mats, &k.mats)) {
+					tokens.set(slot, k.token);
+					out.insert(slot, k.posed.clone());
+					self.next.insert(slot, k);
+                    continue;
+                }
+                if class.skin.len()>=4096 && Arc::ptr_eq(&class,&k.class){
+                    spare=Arc::try_unwrap(k.posed).ok();
+                }
+			}
+			let c = Arc::as_ptr(&class) as usize;
+			let ptr = (c, Arc::as_ptr(&mats) as usize);
+			if let Some(&j) = self.pointers.get(&ptr) {
+				self.aliases.push((slot, j));
+				continue;
+			}
+			let group = self.candidates.entry((c, mats.len())).or_default();
+			if let Some(&j) = group.iter().find(|&&j| same_mats(&self.unique[j].2, &mats)) {
+				// A byte-equal alias may immediately drop its Arc. Never index its address.
+				self.aliases.push((slot, j));
+				continue;
+			}
+			let j = self.unique.len();
+			self.forms.push(lean::form(&class));
+			self.pointers.insert(ptr, j);
+			if group.len() < 8 {
+				group.push(j);
+			}
+			self.unique.push((slot, class, mats));
+            self.recycled.push(spare);
+		}
+		let eval = |(((_,class,mats),spare),form):((&Job,&mut Option<Posed>),&Option<Arc<lean::Form>>)|{
+			let shell=form.as_ref().map(|f|(f.clone(),Arc::new(f.bend(class,mats))));
+			(Arc::new(large::skin(class,mats,spare.take(),form.as_deref())),shell)
+		};
+		let done: Vec<_> = if self.unique.len() < PAR_MIN {
+			self.unique.iter().zip(&mut self.recycled).zip(&self.forms).map(eval).collect()
+		} else {
+			self.unique.par_iter().zip(&mut self.recycled).zip(&self.forms).map(eval).collect()
+		};
+		self.forms.clear();
+		for ((slot, class, mats), (posed, shell)) in self.unique.iter().zip(done) {
+			let token = new_token();
+			tokens.set(*slot, token);
+			out.insert(*slot, posed.clone());
+			self.next.insert(
+				*slot,
+				Kept {
+					class: class.clone(),
+					mats: mats.clone(),
+					posed,
+					token,
+					lean: shell,
+				},
+			);
+		}
+		for (slot, j) in self.aliases.drain(..) {
+			let k = self.next[&self.unique[j].0].clone();
+			tokens.set(slot, k.token);
+			out.insert(slot, k.posed.clone());
+			self.next.insert(slot, k);
+		}
+		self.pointers.clear();
+		self.candidates.clear();
+		self.unique.clear();
+        self.recycled.clear();
+		std::mem::swap(&mut self.next, &mut self.kept);
+		self.next.clear();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rac_formats::mesh::Mesh;
+	use rac_formats::mobies::Skin;
+
+	/// A class of `n` vertices, each on joint `i % 2` with full weight (the last on two joints), no metal packets.
+	fn class(n: usize) -> Arc<MobyClass> {
+		let mut mesh = Mesh::new("t".into());
+		mesh.positions = (0..n).map(|i| [i as f32, 1.0, -2.0]).collect();
+		let mut skin: Vec<Skin> = (0..n).map(|i| Skin { joints: [(i % 2) as u8, 0, 0], weights: [1.0, 0.0, 0.0] }).collect();
+		skin[n - 1] = Skin { joints: [0, 1, 0], weights: [0.25, 0.75, 0.0] };
+		Arc::new(MobyClass { mesh, scale: 1.0, skin, normals: vec![[0.0, 0.6, 0.8]; n], flat: Vec::new(), bsphere: [0.0; 4], colour_start: 0, joints: 2, tint_start: 0, tint_end: 0, glow: 0, collision: None, metal: Vec::new(), kind: 0, shadow_prims: Vec::new() })
+	}
+
+	fn mats(k: f32) -> Arc<Vec<[f32; 12]>> {
+		Arc::new(vec![[1.0, 0.0, 0.0, k, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, k, 0.0, 0.0, 1.0, 0.5]])
+	}
+
+	#[test]
+	fn the_poses_equal_the_serial_skinning() {
+		let mut s = PoseSkins::default();
+		let jobs: Vec<Job> = (0..9).map(|i| (i * 3, class(5 + i), mats(i as f32 * 0.25))).collect();
+		let want: HashMap<usize, Posed> = jobs.iter().map(|(si, c, m)| (*si, rac_formats::anim::skin_all(c, m))).collect();
+		let mut out = HashMap::new();
+		s.skin(jobs.clone(), &mut out);
+		assert_eq!(out.len(), want.len());
+		for (si, p) in &want {
+			assert_eq!(&*out[si], p, "slot {si}");
+		}
+		// The same jobs again (new Arcs, same bits): every pose is the kept one, the values the same.
+		let again: Vec<Job> = jobs.iter().map(|(si, c, m)| (*si, c.clone(), Arc::new((**m).clone()))).collect();
+		let mut out2 = HashMap::new();
+		s.skin(again, &mut out2);
+		for (si, p) in &out {
+			assert!(Arc::ptr_eq(p, &out2[si]), "slot {si} kept");
+		}
+	}
+
+	#[test]
+	fn a_changed_input_is_skinned_again() {
+		let mut s = PoseSkins::default();
+		let c = class(4);
+		let mut out = HashMap::new();
+		s.skin(vec![(1, c.clone(), mats(1.0))], &mut out);
+		let first = out[&1].clone();
+		// Other matrices.
+		let mut out2 = HashMap::new();
+		s.skin(vec![(1, c.clone(), mats(2.0))], &mut out2);
+		assert!(!Arc::ptr_eq(&first, &out2[&1]));
+		assert_eq!(*out2[&1], rac_formats::anim::skin_all(&c, &mats(2.0)));
+		// The same values in another class (a re-decoded class is a new Arc).
+		let c2 = Arc::new((*c).clone());
+		let mut out3 = HashMap::new();
+		s.skin(vec![(1, c2, mats(2.0))], &mut out3);
+		assert!(!Arc::ptr_eq(&out2[&1], &out3[&1]));
+		// -0.0 is another bit pattern.
+		let mut z = (*mats(0.0)).clone();
+		let mut out4 = HashMap::new();
+		s.skin(vec![(2, c.clone(), Arc::new(z.clone()))], &mut out4);
+		z[0][3] = -0.0;
+		let mut out5 = HashMap::new();
+		s.skin(vec![(2, c.clone(), Arc::new(z))], &mut out5);
+		assert!(!Arc::ptr_eq(&out4[&2], &out5[&2]));
+		assert!(!out5.contains_key(&1) && s.kept.len() == 1, "slots not in the jobs are forgotten");
+	}
+
+	#[test]
+	fn mats_compare_bit_for_bit() {
+		let nan = [[f32::NAN; 12]];
+		assert!(same_mats(&nan, &nan));
+		assert!(!same_mats(&[[0.5; 12]], &[[0.5; 12], [0.5; 12]]));
+	}
+
+    #[test]
+    fn aliases_and_detached_parts() {
+        let c=class(4);
+        let mut s=PoseSkins::default();
+        let mut out=HashMap::new();
+        let mut ids=s.skin(vec![(0,c.clone(),mats(0.0)),(2,c.clone(),mats(0.0))],&mut out);
+        assert!(Arc::ptr_eq(&out[&0],&out[&2]));
+        let first=ids.0[0];
+        assert_ne!(first,0);
+        assert_eq!(ids.0[2],first);
+        ids.invalidate(2);
+        assert_eq!(ids.0[2],0);
+        assert_eq!(s.skin(vec![(0,c.clone(),mats(0.0))],&mut out).0[0],first);
+        s.skin(vec![],&mut out);
+        assert!(out.is_empty() && s.kept.is_empty());
+        assert_ne!(s.skin(vec![(0,c,mats(0.0))],&mut out).0[0],first);
+    }
+}

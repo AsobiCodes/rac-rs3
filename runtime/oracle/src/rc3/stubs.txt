@@ -1,0 +1,5 @@
+# addr ret name   (R&C3 SCES_524.56 boot program, unpacked at 0x100000..; the R&C2 rule each one replaces in brackets)
+# SIF RPC (IOP not emulated): calls complete at once, nothing is busy. [11d620 11d810 11d450]
+122810 0 sceSifCallRpc
+122a10 0 sceSifCheckStatRpc
+122630 0 sceSifBindRpc

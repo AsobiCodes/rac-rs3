@@ -1,0 +1,53 @@
+[package]
+name = "rac3-play"
+version = "0.1.0"
+edition = "2024"
+
+# The R&C3 exe: the R&C3 pack (crate rac3, ../crates/rac3, on the engine). The recompiled R&C3 code
+# (oracle/rc3gen) is the optional dependency below, on by the default feature `rec`.
+# A workspace of its own, as exe_rc2.
+[[bin]]
+name = "rac3-play"
+path = "src/main.rs"
+
+[dependencies]
+rac-engine = { path = "../crates/engine", features = ["scene-winner", "only-rc3"] }
+rac3 = { path = "../crates/rac3" }
+ee-game-rc3 = { path = "../../runtime/game", optional = true }
+
+[features]
+default = ["rec"]
+rec = ["dep:ee-game-rc3"]   # the recompiled retail code (oracle/rc3gen); without it the interpreter runs alone
+windows_gui = []
+split = ["rac3/split"]   # the public exe: build with --no-default-features --features split,windows_gui (GAME_LIBRARY.md)
+
+[build-dependencies]
+embed-manifest = "1"
+
+[workspace]
+
+# As ../Cargo.toml (vendor/wgpu-hal/README_RAC_RS.txt).
+[patch.crates-io]
+wgpu-hal = { path = "../vendor/wgpu-hal" }
+
+# Use the normal engine partitioning so the large native renderer
+# stays within the build PC's memory reserve. Group the smaller hot crates.
+[profile.release.package.rac-engine]
+opt-level = 3
+codegen-units = 16
+
+[profile.release.package.rac3]
+opt-level = 3
+codegen-units = 1
+
+[profile.release.package.rac-formats]
+opt-level = 3
+codegen-units = 1
+
+[profile.release.package.wgpu-core]
+opt-level = 3
+codegen-units = 1
+
+[profile.release.package.ee-core]
+opt-level = 3
+codegen-units = 1

@@ -1,0 +1,20 @@
+[package]
+name = "ee-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ee-core = { path = "core" }
+
+[features]
+# GAME_LIBRARY.md: `split` = our exe, without anything made from the disc (it takes the library); `library` = the copy inside the library, whose
+# twelve slow paths are the exe's. Never both.
+split = []
+library = []
+# Speed-hand gate builds only: `hs_fast::deny_set` lets the
+# region gate refuse every N-th plain-memory access of a hand to test its fallback paths. Never enabled in a game build.
+hs_deny = []
+
+[profile.release]
+opt-level = 3
+debug = 0

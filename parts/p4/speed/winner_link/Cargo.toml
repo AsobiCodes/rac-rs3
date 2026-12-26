@@ -1,0 +1,16 @@
+[package]
+name = "scene-winner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Link the renderer alone. The stand-alone executable and its capture code are separate.
+[lib]
+path = "../stage42/host26_40/src/lib.rs"
+
+[dependencies]
+wgpu = "30.0.1"
+bytemuck = "1.25.2"
+pollster = "1.0.1"
+
+[workspace]

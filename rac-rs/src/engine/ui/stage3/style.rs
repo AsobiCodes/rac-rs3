@@ -1,0 +1,87 @@
+//! All appearance choices in one table. RGB values use display space, as in the UI kit.
+// Studio surface IDs 19 through 29. Same display values as at_plated in the world material.
+pub(super) const PLATED: [[u8; 3]; 11] = [
+	[47, 53, 63],
+	[28, 30, 37],
+	[34, 40, 47],
+	[74, 86, 100],
+	[90, 102, 117],
+	[210, 96, 46],
+	[239, 170, 75],
+	[158, 164, 174],
+	[84, 93, 104],
+	[255, 108, 37],
+	[204, 86, 34],
+];
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+	/// 0 background, 1 model stand, 2 radial glass, 3 inset preview.
+	pub mode: f32,
+	pub slot: f32,
+	pub zoom: f32,
+	pub grounded: bool,
+	pub background: [f32; 3],
+	pub haze: [f32; 3],
+	pub rim: [f32; 3],
+	pub spark: [f32; 3],
+	pub steel: [f32; 3],
+	pub panel: [f32; 3],
+	pub key: [f32; 3],
+	pub fill: [f32; 3],
+	pub light_dir: [f32; 3],
+	pub panel_alpha: f32,
+	pub cut: f32,
+	pub tilt: f32,
+	pub edge: f32,
+	pub glow: f32,
+	/// World units, in bounding radii. Camera at positive Z looking towards zero.
+	pub camera: f32,
+	pub floor: f32,
+	pub radius: f32,
+	pub thickness: f32,
+	pub rings: [f32; 3],
+	pub segments: f32,
+	pub reflect: f32,
+	pub particle_count: u32,
+	pub particle_size: f32,
+	pub idle_speed: f32,
+	pub enter_seconds: f32,
+	pub slide: f32,
+}
+
+impl Default for Style {
+	fn default() -> Self {
+		Self {
+			mode: 1.,
+			slot: 0.,
+			zoom: 1.,
+			grounded: false,
+			background: [0.018, 0.045, 0.12],
+			haze: [0.04, 0.32, 0.56],
+			rim: [0.29, 0.91, 1.],
+			spark: [1., 0.72, 0.24],
+			steel: [0.37, 0.54, 0.66],
+			panel: [0.04, 0.15, 0.31],
+			key: [1., 0.86, 0.72],
+			fill: [0.38, 0.48, 0.61],
+			light_dir: [-0.5, 0.8, 0.6],
+			panel_alpha: 0.91,
+			cut: 0.046,
+			tilt: 0.055,
+			edge: 0.005,
+			glow: 0.043,
+			camera: 7.5,
+			floor: 1.24,
+			radius: 1.79,
+			thickness: 0.125,
+			rings: [0.56, 0.76, 0.9],
+			segments: 12.,
+			reflect: 0.34,
+			particle_count: 305,
+			particle_size: 0.017,
+			idle_speed: 0.31,
+			enter_seconds: 0.155,
+			slide: 0.13,
+		}
+	}
+}

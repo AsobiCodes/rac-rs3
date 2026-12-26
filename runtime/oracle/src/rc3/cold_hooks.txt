@@ -1,0 +1,19 @@
+# R&C3 (SCES_524.56) cold-boot hooks; the R&C2 rule each one replaces is named (rc2/cold_hooks.txt).
+# libkernel InitSys FindAddress scan of the BIOS image in RAM (R&C2 11f718) -> skip
+ret 124a80 0
+# sceSifInitRpc / sceSifInitCmd wait for the IOP's reply packet over SIF0 (R&C2 11cf78 / 11c8d8) -> skip
+ret 121fe8 0
+ret 1218b8 0
+# sceSifRebootIop / sceSifSyncIop (R&C2 11eed8 / 11eea0): the IOP "rebooted" at once
+ret 124308 1
+ret 1242b8 1
+# WaitSema / PollSema / iPollSema syscall wrappers (R&C2 11ac60 / 11ac70 / 11ac80): always succeed, through `jr ra; move v0,a0`
+# placed in free low RAM when the crt0 entry (0x13ada8) runs.
+w32 13ada8 1000 03e00008
+w32 13ada8 1004 0080102d
+jmp 11ee60 1000
+jmp 11ee70 1000
+jmp 11ee80 1000
+# Movie player (FUN_003afc48(a0, a1, a2 = allocator, a3, t0) = R&C2 FUN_00351140: buffers, setup 3b0188, loop 3afe10 with the
+# IPU + an MPEG decode thread the HLE has no scheduler for, teardown 3b0360) -> skipped (v0 = 1, as R&C2), until a pack plays movies.
+# R3M2: replaced by the pack's hook on every player copy (rac-rs/src/rac3/movie.rs, found at each FlushCache).

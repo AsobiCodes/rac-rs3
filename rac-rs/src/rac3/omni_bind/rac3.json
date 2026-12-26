@@ -1,0 +1,492 @@
+{
+ "format": 1,
+ "about": "Ratchet & Clank 3's binding for mods (PAL): only words proven in the R&C3 notes. Verified PAL reward, item and allocation callbacks use level-specific code matching. The hero and the moby table are window addresses mapped by the game.",
+ "game": "rac3",
+ "discs": [
+  "pal"
+ ],
+ "refuse_mods": {
+  "multiplayer": "needs OpenRAC's own online server",
+  "keyboard-mouse": "RAC-RS has its own keyboard and mouse controls (Options > Controls)"
+ },
+ "hooks": [
+  {
+   "id": "rac3.omni.enemy.kill",
+   "name": "Enemy_Kill",
+   "aliases": [
+    "rac3.moby.record_death",
+    "Moby_RecordDeath"
+   ],
+   "signature": "void(u32,i32,i32)",
+   "params": [
+    "victim",
+    "flags",
+    "extra"
+   ],
+   "symbols": {
+    "pal": "PAL planet code, resolved by rac3_reloc.txt"
+   },
+   "about": "Enemy reward before XP and bolts. Read the slot from the damage record at +0x17 before original. A counted reward advances the byte at victim +0x7f."
+  },
+  {
+   "id": "rac3.omni.weapon.evolve",
+   "name": "Weapon_Evolve",
+   "aliases": [
+    "rac3.weapon.evolve"
+   ],
+   "signature": "void(i32)",
+   "params": [
+    "slot"
+   ],
+   "symbols": {
+    "pal": "PAL planet code, resolved by rac3_reloc.txt"
+   },
+   "about": "Apply the next form via item +0x46. Retail adjusts XP and refills ammo."
+  },
+  {
+   "id": "rac3.omni.weapon.set_level",
+   "name": "Weapon_SetLevel",
+   "aliases": [
+    "rac3.weapon.set_level"
+   ],
+   "signature": "i32(i32,i32)",
+   "params": [
+    "slot",
+    "tier"
+   ],
+   "symbols": {
+    "pal": "PAL planet code, resolved by rac3_reloc.txt"
+   },
+   "about": "Select a zero-based tier from the retail upgrade chain. Returns 1 on success."
+  },
+  {
+   "id": "rac3.omni.item.grant",
+   "name": "Item_Grant",
+   "aliases": [
+    "rac3.item.grant"
+   ],
+   "signature": "void(i32)",
+   "params": [
+    "slot"
+   ],
+   "symbols": {
+    "pal": "PAL planet code, resolved by rac3_reloc.txt"
+   },
+   "about": "Acquire an item if unowned, including its initial ammo."
+  },
+  {
+   "id": "rac3.omni.moby.spawn",
+   "name": "Moby_Spawn",
+   "aliases": [
+    "rac3.moby.spawn"
+   ],
+   "signature": "u32(i32,u32)",
+   "params": [
+    "class",
+    "bytes"
+   ],
+   "symbols": {
+    "pal": "PAL planet code, resolved by rac3_reloc.txt"
+   },
+   "about": "Allocation of a dynamic moby by the game. Returns its address or zero. Class-specific initialization is the caller's job. The level 33 overlay has a split entry."
+  },
+  {
+   "id": "rac3.omni.ui.menu_sound",
+   "name": "Ui_MenuSound",
+   "aliases": [
+    "rac3.ui.menu_sound"
+   ],
+   "signature": "i32(i32,i32,i32)",
+   "params": [
+    "id",
+    "a",
+    "b"
+   ],
+   "symbols": {
+    "pal": "PAL planet code, resolved by rac3_reloc.txt (Veldin 0x4aad58, level 2 0x481460)"
+   },
+   "about": "Retail's menu sound: plays cue id of the global UI sound table with a = b = 0 and returns the SPU voice slot or -1. Pause pages call it with 3 cursor, 4 select, 5 refused. A mod calls it with omni.fn(\"rac3.omni.ui.menu_sound\") to play the game's own sound. Found in all 35 PAL level images by code (36 words, 7 masked)."
+  }
+ ],
+ "bases": {
+  "rac3.mastery":{"pal":"0x40E50000","ntsc":"0x40E50000","about":"Transient per-field progression request. Pack four unsigned bytes low to high as base, current record, purchased and available damage cells. Full uses the stock record unchanged."},
+  "rac3.weapon_xp":{"pal":"0x00142DE0","ntsc":"0x00142DE0","about":"u32 per base item, 32 units per displayed XP."},
+  "rac3.weapon_record":{"pal":"0x001425C0","ntsc":"0x001425C0","about":"Active upgrade record byte indexed by base item."},
+  "rac3.weapon_ammo": {
+   "pal": "0x001427F0",
+   "ntsc": "0x001427F0",
+   "about": "u32 per item id (4 * item): ammo. The maximum is u16 +0x8a of the item's current record (0x1425c0 + item)."
+  },
+  "rac3.weapon_owned": {
+   "pal": "0x00142CA0",
+   "ntsc": "0x00142CA0",
+   "about": "u8 per item id: owned flag."
+  }
+ },
+ "fields": [
+  {"name":"rac3.item_table","type":"u32","address":{"pal":"0x40E40000","ntsc":"0x40E40000"},"readonly":true,"about":"Active 240-byte records. Zero until the PAL table passes its type, tier and link checks."},
+  {"name":"rac3.hero.in_hand_slot","type":"i32","address":{"pal":"0x40E40004","ntsc":"0x40E40004"},"readonly":true,"about":"Held family base or -1."},
+  {"name":"rac3.pc.upgrade_request","type":"u32","address":{"pal":"0x40E40008","ntsc":"0x40E40008"},"readonly":true,"about":"Read each tick to offer Upgrade. Upper 24 bits count clicks, low byte is the displayed base item."},
+  {"name":"rac3.pc.weapon_cursor","type":"i32","address":{"pal":"0x40E4000C","ntsc":"0x40E4000C"},"readonly":true,"about":"Owned base item on the Weapons page or in a vendor. -1 elsewhere."},
+  {"name":"rac3.pc.px_aspect","type":"f32","address":{"pal":"0x40E40010","ntsc":"0x40E40010"},"readonly":true,"about":"Game pixel width divided by its height."},
+  {"name":"rac3.pc.view_left","type":"f32","address":{"pal":"0x40E40014","ntsc":"0x40E40014"},"readonly":true,"about":"Left edge of the client in game pixels."},
+  {"name":"rac3.pc.view_right","type":"f32","address":{"pal":"0x40E40018","ntsc":"0x40E40018"},"readonly":true,"about":"Right edge of the client in game pixels."},
+  {"name":"rac3.pc.sharp_text","type":"u32","address":{"pal":"0x40E4001C","ntsc":"0x40E4001C"},"readonly":true,"about":"One when the script vector font is active."},
+  {"name":"rac3.pc.text_advance","type":"f32","address":{"pal":"0x40E40020","ntsc":"0x40E40020"},"readonly":true,"about":"Average script character width at size one."},
+  {"name":"rac3.pc.weapon_icons","type":"u32","address":{"pal":"0x40E40028","ntsc":"0x40E40028"},"readonly":true,"about":"One bit per family in inventory order when its vendor art is available."},
+  {"name":"rac3.pc.page_pad","type":"u32","address":{"pal":"0x40E4002C","ntsc":"0x40E4002C"},"readonly":true,"about":"Held buttons while a script page is up, left stick as arrows: 4 L1, 8 R1, 0x10 Triangle, 0x20 Circle, 0x40 Cross, 0x80 Square, 0x1000 up, 0x2000 right, 0x4000 down, 0x8000 left. 0 without a page."},
+  {"name":"rac3.pc.hud_items","type":"u32","address":{"pal":"0x40E40030","ntsc":"0x40E40030"},"readonly":true,"about":"One when the HUD shows a script's own weapon levels: a drawn text that starts with byte 1, hud1 and a line end, then one line per weapon: base item, share of the bar 0 to 1, label of at most 6 characters. Sent each tick."},
+  {"name":"rac3.pc.shop_offers","type":"u32","address":{"pal":"0x40E40034","ntsc":"0x40E40034"},"readonly":true,"about":"One while the shop shows its weapons; 0 over its question, the armor and on its way in and out, when the mode is vendor too."},
+  {"name":"rac3.pc.mod_overlay","type":"u32","address":{"pal":"0x40E40024","ntsc":"0x40E40024"},"readonly":true,"about":"Read once per drawn frame only while capturing a script panel over a pause menu or weapon shop. Returns one while replacing native UI. Release capture to return."},
+  {"name":"rac3.pc.mastery","type":"u32","address":{"pal":"0x40E50000","ntsc":"0x40E50000"},"about":"Write-only command word: the per-field progression request of the Arsenal Mastery grid (base, current record, bought, total damage cells). A script cannot omni.write a window address, so it goes through this field."},
+  {"name":"rac3.weapon.slot","type":"u32","address":{"pal":"0x001D4C40","ntsc":"0x001D4C40"},"readonly":true,"about":"Equipped item record on PAL."},
+  {
+   "name": "bolts",
+   "type": "i32",
+   "address": {
+    "pal": "0x00142660",
+    "ntsc": "0x00142660"
+   },
+   "about": "The player's bolts in hand."
+  },
+  {
+   "name": "rac3.level",
+   "type": "i32",
+   "address": {
+    "pal": "0x001D545C",
+    "ntsc": "0x001D545C"
+   },
+   "about": "The level word (the planet / area number); it flips when a planet change is requested, before the new level is loaded.",
+   "readonly": true
+  },
+  {
+   "name": "rac3.max_health",
+   "type": "i32",
+   "address": {
+    "pal": "0x00142668",
+    "ntsc": "0x00142668"
+   },
+   "about": "Nanotech capacity."
+  },
+  {
+   "name": "rac3.hero.health",
+   "type": "i32",
+   "address": {
+    "pal": "0x001A7430",
+    "ntsc": "0x001A7430"
+   },
+   "about": "The hero's current health (set to the max word by the retail reset, compared health < max)."
+  },
+  {
+   "name": "omni.hero.health",
+   "type": "i32",
+   "address": {
+    "pal": "0x001A7430",
+    "ntsc": "0x001A7430"
+   },
+   "about": "As rac3.hero.health."
+  },
+  {
+   "name": "omni.hero.max_health",
+   "type": "i32",
+   "address": {
+    "pal": "0x00142668",
+    "ntsc": "0x00142668"
+   },
+   "about": "As rac3.max_health."
+  },
+  {
+   "name": "hero.position.x",
+   "type": "f32",
+   "address": {
+    "pal": "0x40E00010",
+    "ntsc": "0x40E00010"
+   },
+   "about": "Where the hero is (moby record +0x10, metres). Not readable while no level runs.",
+   "readonly": true
+  },
+  {
+   "name": "hero.position.y",
+   "type": "f32",
+   "address": {
+    "pal": "0x40E00014",
+    "ntsc": "0x40E00014"
+   },
+   "about": "Hero position y.",
+   "readonly": true
+  },
+  {
+   "name": "hero.position.z",
+   "type": "f32",
+   "address": {
+    "pal": "0x40E00018",
+    "ntsc": "0x40E00018"
+   },
+   "about": "Hero position z (up).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.class",
+   "type": "i16",
+   "address": {
+    "pal": "0x40E000AA",
+    "ntsc": "0x40E000AA"
+   },
+   "about": "The hero record's class id (0 = Ratchet).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_x.x",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000c0",
+    "ntsc": "0x40e000c0"
+   },
+   "about": "Draw basis row 0 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_x.y",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000c4",
+    "ntsc": "0x40e000c4"
+   },
+   "about": "Draw basis row 0 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_x.z",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000c8",
+    "ntsc": "0x40e000c8"
+   },
+   "about": "Draw basis row 0 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_y.x",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000d0",
+    "ntsc": "0x40e000d0"
+   },
+   "about": "Draw basis row 1 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_y.y",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000d4",
+    "ntsc": "0x40e000d4"
+   },
+   "about": "Draw basis row 1 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_y.z",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000d8",
+    "ntsc": "0x40e000d8"
+   },
+   "about": "Draw basis row 1 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_z.x",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000e0",
+    "ntsc": "0x40e000e0"
+   },
+   "about": "Draw basis row 2 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_z.y",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000e4",
+    "ntsc": "0x40e000e4"
+   },
+   "about": "Draw basis row 2 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  },
+  {
+   "name": "rac3.hero.axis_z.z",
+   "type": "f32",
+   "address": {
+    "pal": "0x40e000e8",
+    "ntsc": "0x40e000e8"
+   },
+   "about": "Draw basis row 2 of the hero's record (+0xc0 / 0xd0 / 0xe0).",
+   "readonly": true
+  }
+ ],
+ "structs": {
+  "moby": {
+   "about": "A moby record (0x100 bytes): the hero, an enemy, a crate, an effect. R&C3's layout; class id at +0xaa.",
+   "fields": [
+    {
+     "name": "x",
+     "offset": "0x10",
+     "type": "f32",
+     "about": "World position x, metres."
+    },
+    {
+     "name": "y",
+     "offset": "0x14",
+     "type": "f32",
+     "about": "World position y."
+    },
+    {
+     "name": "z",
+     "offset": "0x18",
+     "type": "f32",
+     "about": "World position z (up)."
+    },
+    {
+     "name": "state",
+     "offset": "0x20",
+     "type": "u8",
+     "readonly": true,
+     "about": "Slot byte: 0xff ends the walk, 0xfd and above is a deleted slot."
+    },
+    {
+     "name": "class_ptr",
+     "offset": "0x24",
+     "type": "u32",
+     "readonly": true,
+     "about": "Class header address."
+    },
+    {
+     "name": "scale",
+     "offset": "0x2c",
+     "type": "f32",
+     "readonly": true,
+     "about": "Draw scale."
+    },
+    {
+     "name": "class",
+     "offset": "0xaa",
+     "type": "i16",
+     "readonly": true,
+     "about": "The class id."
+    },
+    {
+     "name": "row0_x",
+     "offset": "0xc0",
+     "type": "f32",
+     "readonly": true,
+     "about": "Draw basis row 0 x (rows at +0xc0 / 0xd0 / 0xe0)."
+    },
+    {
+     "name": "row0_y",
+     "offset": "0xc4",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 0 y."
+    },
+    {
+     "name": "row0_z",
+     "offset": "0xc8",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 0 z."
+    },
+    {
+     "name": "row1_x",
+     "offset": "0xd0",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 1 x."
+    },
+    {
+     "name": "row1_y",
+     "offset": "0xd4",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 1 y."
+    },
+    {
+     "name": "row1_z",
+     "offset": "0xd8",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 1 z."
+    },
+    {
+     "name": "row2_x",
+     "offset": "0xe0",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 2 x."
+    },
+    {
+     "name": "row2_y",
+     "offset": "0xe4",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 2 y."
+    },
+    {
+     "name": "row2_z",
+     "offset": "0xe8",
+     "type": "f32",
+     "readonly": true,
+     "about": "Row 2 z."
+    },
+    {
+     "name": "flags",
+     "offset": "0x34",
+     "type": "u16",
+     "about": "Moby flags; 0x20 = has a damage record (struct damage)."
+    },
+    {
+     "name": "damage_block",
+     "offset": "0x68",
+     "type": "u32",
+     "about": "Pointer to the block whose first word is the damage record."
+    },
+    {
+     "name": "hit_index",
+     "offset": "0xa8",
+     "type": "u8",
+     "about": "Index of the moby's pending hit queue entry (0xff = none)."
+    },
+    {
+     "name": "kill_id",
+     "offset": "0xb2",
+     "type": "i16",
+     "about": "Per-level kill-table id; < 0 = no kill reward."
+    }
+   ]
+  }
+ },
+ "mobys": {
+  "about": "The moby table of the level that runs (window cells: start, own end, end of the spawned records). Class id +0xaa and the record layout are R&C3's; PAL's scheduler clears the target registry at the start of each pass. The damage component pointer is at the start of the variable block.",
+  "cells": "0x40E10000",
+  "start_word": "0x0",
+  "pool_start_word": "0x0",
+  "end_word": "0x8",
+  "stride": "0x100",
+  "state": "0x20",
+  "dead_from": "0xfd",
+  "tail": "0xff",
+  "class": "0xaa",
+  "pos": "0x10",
+  "flags": "0x34",
+  "registered_flag": "0x1000",
+  "has_component_flag": "0x20",
+  "class_ptr": "0x24",
+  "class_type": "0x46",
+  "enemy_type": 5,
+  "pvar": "0x68",
+  "registry": "0x40E20000",
+  "max_slots": 8192,
+  "enemies": true
+ }
+}

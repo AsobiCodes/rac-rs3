@@ -1,0 +1,26 @@
+{
+  "format": 2,
+  "id": "arsenal-mastery-2016",
+  "name": "Arsenal Mastery",
+  "version": "1.1.8",
+  "author": "AsobiCodes",
+  "description": "Every weapon levels up past its last level and has a grid of its own: small nodes, perks and decisions, bought with Raritanium Shards.",
+  "license": "MIT",
+  "type": "script",
+  "api": "1.3",
+  "scripts": ["main.luau"],
+  "games": { "rac3": ["pal"] },
+  "hooks": [],
+  "optional_hooks": [
+    "rac3.am3.hit", "rac3.am3.kill", "rac3.am3.save_pack", "rac3.am3.held_update", "rac3.am3.bolts", "rac3.am3.pickup", "rac3.am3.shield", "rac3.am3.birth",
+    "rac3.am3.hurt", "rac3.am3.armor", "rac3.am3.full", "rac3.am3.heal_crate"
+  ],
+  "settings": [
+    { "key": "active", "name": "Arsenal Mastery", "type": "bool", "default": true, "description": "Off: the weapons are the game's own again at once. What you earned and bought is kept." },
+    { "key": "kept_copy", "name": "Take the kept copy", "type": "bool", "default": false, "description": "When a save came without its Mastery, a copy of the last state is kept. Switch on to take the newest copy; what you have now is kept in its place." },
+    { "key": "open_key", "name": "Open the grids", "type": "keybind", "default": "KeyU", "description": "In the pause menu or at a weapon shop. On a controller: press the right stick." },
+    { "key": "balance", "name": "Weapon balance", "type": "choice", "default": "rebalanced",
+      "choices": [ { "value": "original", "name": "Original" }, { "value": "rebalanced", "name": "Rebalanced" } ],
+      "description": "Original: the game's own weapon strengths. Rebalanced: every weapon is worth using, bosses last longer." }
+  ]
+}

@@ -1,0 +1,333 @@
+prog 1 entry 0
+prog 1 entry 50
+prog 1 entry 70
+prog 1 jr 2040 1f78
+prog 1 jr 2040 1fb0
+prog 1 jr 2040 2050
+prog 1 jr 22f0 27d8
+prog 1 jr 22f0 2800
+prog 1 jr 22f0 2828
+prog 1 jr 22f0 2850
+prog 1 jr 22f0 2878
+prog 1 jr 22f0 28a0
+prog 1 jr 22f0 28c8
+prog 1 jr 22f0 28f0
+prog 1 jr 22f0 2918
+prog 1 jr 22f0 2940
+prog 1 jr 22f0 2968
+prog 1 jr 22f0 2990
+prog 1 jr 2470 27d8
+prog 1 jr 2470 2800
+prog 1 jr 2470 2828
+prog 1 jr 2470 2850
+prog 1 jr 2470 2878
+prog 1 jr 2470 28a0
+prog 1 jr 2470 28c8
+prog 1 jr 2470 28f0
+prog 1 jr 2470 2918
+prog 1 jr 2470 2940
+prog 1 jr 2470 2968
+prog 1 jr 2470 2990
+prog 1 jr 27c8 f58
+prog 1 jr 27c8 1078
+prog 1 jr 27c8 1198
+prog 1 jr 27c8 12b8
+prog 1 jr 27f0 2300
+prog 1 jr 2818 2480
+prog 1 jr 2890 2300
+prog 1 jr 28b8 2480
+prog 1 jr 28e0 2300
+prog 1 jr 2908 2480
+prog 1 jr 2930 2300
+prog 1 jr 2958 2480
+prog 1 jr 2980 2300
+prog 1 jr 29a8 2480
+prog 2 entry 0
+prog 2 entry 10
+prog 2 entry 30
+prog 2 entry 40
+prog 2 entry 50
+prog 2 entry 70
+prog 2 entry 80
+prog 2 entry 90
+prog 2 entry b0
+prog 3 entry 0
+prog 3 entry 30
+prog 3 entry 40
+prog 3 entry 50
+prog 3 entry 70
+prog 3 entry 80
+prog 3 entry a0
+prog 3 jr 440 100
+prog 3 jr 440 140
+prog 3 jr 440 180
+prog 3 jr 440 1d0
+prog 3 jr 7c8 150
+prog 3 jr 7c8 190
+prog 3 jr 7c8 1e0
+prog 3 jr aa0 150
+prog 3 jr aa0 190
+prog 3 jr aa0 1e0
+prog 3 jr ea8 110
+prog 3 jr ea8 1a0
+prog 3 jr ee0 110
+prog 3 jr ee0 1a0
+prog 3 jr f18 1a0
+prog 3 jr f50 110
+prog 3 jr f50 1a0
+prog 3 jr f88 110
+prog 3 jr f88 1a0
+prog 3 jr 12d0 110
+prog 3 jr 12d0 1a0
+prog 3 jr 1308 110
+prog 3 jr 1308 1a0
+prog 3 jr 1340 110
+prog 3 jr 1340 1a0
+prog 3 jr 1378 1a0
+prog 3 jr 13b0 110
+prog 3 jr 13b0 1a0
+prog 3 jr 15c8 120
+prog 3 jr 15c8 1b0
+prog 3 jr 1878 120
+prog 3 jr 1878 1b0
+prog 3 jr 19d8 2488
+prog 3 jr 19d8 2530
+prog 3 jr 19d8 2760
+prog 3 jr 19d8 2808
+prog 3 jr 1aa8 2488
+prog 3 jr 1aa8 2530
+prog 3 jr 1aa8 2760
+prog 3 jr 1aa8 2808
+prog 3 jr 1b20 2488
+prog 3 jr 1b20 2530
+prog 3 jr 1b20 2760
+prog 3 jr 1b20 2808
+prog 3 jr 1bc8 2488
+prog 3 jr 1bc8 2530
+prog 3 jr 1bc8 2760
+prog 3 jr 1bc8 2808
+prog 3 jr 3038 3490
+prog 3 jr 3038 3580
+prog 3 jr 3038 3838
+prog 3 jr 3038 3928
+prog 3 jr 3108 3490
+prog 3 jr 3108 3580
+prog 3 jr 3108 3838
+prog 3 jr 3108 3928
+prog 3 jr 3188 3490
+prog 3 jr 3188 3580
+prog 3 jr 3188 3838
+prog 3 jr 3188 3928
+prog 3 jr 3240 3490
+prog 3 jr 3240 3580
+prog 3 jr 3240 3838
+prog 3 jr 3240 3928
+prog 4 entry 0
+prog 4 entry 10
+prog 4 entry 30
+prog 4 entry 40
+prog 4 entry 80
+prog 4 entry 90
+prog 4 entry b0
+prog 4 jr 32a0 2268
+prog 4 jr 32a0 22a8
+prog 4 jr 32a0 22e8
+prog 4 jr 32a0 2328
+prog 4 jr 32a0 2448
+prog 4 jr 32a0 24c8
+prog 4 jr 32a0 25f8
+prog 4 jr 3570 2268
+prog 4 jr 3570 22a8
+prog 4 jr 3570 22e8
+prog 4 jr 3570 2328
+prog 4 jr 3570 2448
+prog 4 jr 3570 24c8
+prog 4 jr 3570 25f8
+prog 4 jr 3570 2680
+prog 4 jr 36c8 3a60
+prog 4 jr 36c8 3a70
+prog 4 jr 36c8 3a80
+prog 4 jr 36c8 3a90
+prog 4 jr 36c8 3aa0
+prog 4 jr 36c8 3ab0
+prog 4 jr 3718 3a60
+prog 4 jr 3718 3a70
+prog 4 jr 3718 3a80
+prog 4 jr 3718 3a90
+prog 4 jr 3718 3aa0
+prog 4 jr 3718 3ab0
+prog 4 jr 38b8 3648
+prog 4 jr 38b8 3658
+prog 4 jr 38b8 3668
+prog 4 jr 38b8 39a8
+prog 4 jr 38b8 3a00
+prog 4 jr 3910 3a60
+prog 4 jr 3910 3a70
+prog 4 jr 3910 3a80
+prog 4 jr 3910 3a90
+prog 4 jr 3910 3aa0
+prog 4 jr 3910 3ab0
+prog 4 jr 3a50 3500
+prog 4 jr 3a50 39a8
+prog 4 jr 3a50 3a00
+prog 4 jr 3a60 36d8
+prog 4 jr 3a60 3728
+prog 4 jr 3a60 3920
+prog 4 jr 3a70 36d8
+prog 4 jr 3a70 3728
+prog 4 jr 3a70 3920
+prog 4 jr 3a80 36d8
+prog 4 jr 3a80 3728
+prog 4 jr 3a80 3920
+prog 4 jr 3a90 36d8
+prog 4 jr 3a90 3728
+prog 4 jr 3a90 3920
+prog 4 jr 3aa0 36d8
+prog 4 jr 3aa0 3728
+prog 4 jr 3aa0 3920
+prog 4 jr 3ab0 36d8
+prog 4 jr 3ab0 3728
+prog 4 jr 3ab0 3920
+prog 4 jr 3af8 3788
+prog 4 jr 3af8 37d0
+prog 4 jr 3af8 3970
+prog 4 jr 3af8 39c8
+prog 5 entry 0
+prog 5 entry 88
+prog 5 entry a8
+prog 5 entry 318
+prog 8 entry 0
+prog 8 entry 88
+prog 8 entry a8
+prog 8 entry 318
+prog 8 jr 11b0 8c8
+prog 8 jr 11b0 a38
+prog 8 jr 11b0 bb0
+prog 8 jr 11b0 d20
+prog 8 jr 11b0 e98
+prog 8 jr 1228 8c8
+prog 8 jr 1228 a38
+prog 8 jr 1228 bb0
+prog 8 jr 1228 d20
+prog 8 jr 1228 e98
+prog 8 jr 1258 8c8
+prog 8 jr 1258 a38
+prog 8 jr 1258 bb0
+prog 8 jr 1258 d20
+prog 8 jr 1258 e98
+prog 9 entry 0
+prog 9 entry 10
+prog 9 jr 158 5b8
+prog 9 jr 158 698
+prog 9 jr 158 f38
+prog 9 jr 158 1018
+prog 9 jr 228 5b8
+prog 9 jr 228 698
+prog 9 jr 228 f38
+prog 9 jr 228 1018
+prog 9 jr 2a8 5b8
+prog 9 jr 2a8 698
+prog 9 jr 2a8 f38
+prog 9 jr 2a8 1018
+prog 9 jr 360 5b8
+prog 9 jr 360 698
+prog 9 jr 360 f38
+prog 9 jr 360 1018
+prog 9 jr 840 990
+prog 9 jr 840 ac0
+prog 9 jr 840 bf0
+prog 9 jr 840 d20
+prog 9 jr 840 11d8
+prog 9 jr 840 1308
+prog 9 jr 840 1438
+prog 9 jr 840 1568
+prog 9 jr 8e0 9f8
+prog 9 jr 8e0 b28
+prog 9 jr 8e0 c58
+prog 9 jr 8e0 d88
+prog 9 jr 8e0 1240
+prog 9 jr 8e0 1370
+prog 9 jr 8e0 14a0
+prog 9 jr 8e0 15d0
+prog 9 jr 1788 1b98
+prog 9 jr 1788 1ba8
+prog 9 jr 1788 1bb8
+prog 9 jr 1788 1bc8
+prog 9 jr 1788 1bd8
+prog 9 jr 1788 1be8
+prog 9 jr 17d8 1b98
+prog 9 jr 17d8 1ba8
+prog 9 jr 17d8 1bb8
+prog 9 jr 17d8 1bc8
+prog 9 jr 17d8 1bd8
+prog 9 jr 17d8 1be8
+prog 9 jr 1988 1708
+prog 9 jr 1988 1718
+prog 9 jr 1988 1728
+prog 9 jr 1988 1a78
+prog 9 jr 1988 1ad0
+prog 9 jr 19e0 1b98
+prog 9 jr 19e0 1ba8
+prog 9 jr 19e0 1bb8
+prog 9 jr 19e0 1bc8
+prog 9 jr 19e0 1bd8
+prog 9 jr 19e0 1be8
+prog 9 jr 1b88 9e8
+prog 9 jr 1b88 b18
+prog 9 jr 1b88 c48
+prog 9 jr 1b88 d78
+prog 9 jr 1b88 1230
+prog 9 jr 1b88 1360
+prog 9 jr 1b88 1490
+prog 9 jr 1b88 15c0
+prog 9 jr 1b98 1798
+prog 9 jr 1b98 17e8
+prog 9 jr 1b98 19f0
+prog 9 jr 1ba8 1798
+prog 9 jr 1ba8 17e8
+prog 9 jr 1ba8 19f0
+prog 9 jr 1bb8 1798
+prog 9 jr 1bb8 17e8
+prog 9 jr 1bb8 19f0
+prog 9 jr 1bc8 1798
+prog 9 jr 1bc8 17e8
+prog 9 jr 1bc8 19f0
+prog 9 jr 1bd8 1798
+prog 9 jr 1bd8 17e8
+prog 9 jr 1bd8 19f0
+prog 9 jr 1be8 1798
+prog 9 jr 1be8 17e8
+prog 9 jr 1be8 19f0
+prog 9 jr 1c30 1848
+prog 9 jr 1c30 1890
+prog 9 jr 1c30 1a40
+prog 9 jr 1c30 1a98
+prog 10 entry 0
+prog 10 entry 70
+prog 10 jr 7f0 660
+prog 10 jr 7f0 6e0
+prog 10 jr 828 660
+prog 10 jr 828 6e0
+prog 10 jr 1128 660
+prog 10 jr 1128 6e0
+prog 10 jr 11d0 aa8
+prog 10 jr 11d0 be8
+prog 10 jr 11d0 d30
+prog 10 jr 11d0 e70
+prog 10 jr 11d0 fb8
+prog 10 jr 1228 aa8
+prog 10 jr 1228 be8
+prog 10 jr 1228 d30
+prog 10 jr 1228 e70
+prog 10 jr 1228 fb8
+prog 10 jr 1250 aa8
+prog 10 jr 1250 be8
+prog 10 jr 1250 d30
+prog 10 jr 1250 e70
+prog 10 jr 1250 fb8
+prog 12 entry 0
+prog 12 entry a8
+prog 14 entry 0
+prog 14 jr ea0 3a8
+prog 14 jr ea0 5d8
+prog 14 jr ea0 6e0
