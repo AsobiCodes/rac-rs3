@@ -17,7 +17,6 @@ impl LiquidPass {
         device: &Device, common: &BindGroupLayout, format: TextureFormat, source: String,
     ) -> Option<Self> {
         if std::env::var("RAC_LIQUID_RT").as_deref() == Ok("0")
-            || std::env::var("RAC_STUDIO_RT").as_deref() == Ok("0")
             || !crate::looks::get().advanced_liquids
             || !studio::trace::enabled(device)
             || std::env::var_os("RAC_WATER_DBG").is_some()

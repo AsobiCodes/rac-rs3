@@ -193,10 +193,17 @@ impl LayerSet {
         Some(self.layers.get(layer)?.runs.get(run)?.tier?.3 as usize)
     }
     pub(in crate::viewer) fn route(&self,s:&Scene,p:&mut Packet,r:&scene_winner::Renderer,q:&wgpu::Queue,recess:&[(usize,u32)]) {
-        let identity=std::ptr::from_ref(self) as usize;
-        if p.scene!=Some(identity){self.make_routes(identity,s,p,r,q,recess);}
+        self.route_static(s,p,r,q,recess);
         p.follow_ties(self,s,r,q);
         p.leave_elsewhere(self,s,r,q);
+    }
+    pub(in crate::viewer) fn route_static(&self,s:&Scene,p:&mut Packet,r:&scene_winner::Renderer,q:&wgpu::Queue,recess:&[(usize,u32)]) {
+        let identity=std::ptr::from_ref(self) as usize;
+        if p.scene==Some(identity) {return;}
+        self.make_routes(identity,s,p,r,q,recess);
+        for (batch,routes) in self.layers.iter().zip(&p.routes) {
+            batch.prepare_residual(routes);
+        }
     }
     fn make_routes(&self,identity:usize,s:&Scene,p:&mut Packet,r:&scene_winner::Renderer,q:&wgpu::Queue,recess:&[(usize,u32)]) {
         p.scene=Some(identity);
@@ -377,14 +384,14 @@ impl LayerSet {
                 || super::outside(&ps,b.boxes[slot as usize]) {continue;}
             if let Some(layer)=prev && layer!=g.layer {
                 let prior:&super::Batch5=&self.layers[layer];
-                r.submit(&prior.vertices,&prior.indices,std::mem::take(&mut pending));
+                prior.geometry.submit(r,std::mem::take(&mut pending));
             }
             prev=Some(g.layer);
             pending.extend(spans.iter().cloned());
         }
         if let Some(layer)=prev {
             let b=&self.layers[layer];
-            r.submit(&b.vertices,&b.indices,pending);
+            b.geometry.submit(r,pending);
         }
     }
 

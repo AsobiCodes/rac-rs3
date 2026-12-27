@@ -68,8 +68,13 @@ fn read_layout() -> Vec<(winit::keyboard::KeyCode, char)> {
 	Vec::new()
 }
 
+/// The language any thread set last, for texts made outside a screen.
+static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn last_lang() -> usize { LAST.load(std::sync::atomic::Ordering::Relaxed) }
+
 /// The language (0..LANGS) the keycaps of the screens built on this thread speak.
 pub fn set_lang(lang: usize) {
+	if LAST.swap(lang, std::sync::atomic::Ordering::Relaxed) != lang { crate::viewer::fgen::follow::refresh(); } // a word in its value
 	LANG.with(|l| l.set(lang));
 }
 

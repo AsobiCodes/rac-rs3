@@ -14,6 +14,22 @@ pub enum Gone {
 	Memory,
 	/// The card is there, but its errors did not end (`gpu_errors::frame_check`).
 	Errors,
+	/// The files of the map's new picture are missing or damaged.
+	Files,
+}
+
+/// `RAC_NEED_RT=1` (an installed R&C3): the new picture is the only one. Vulkan alone, and a map that cannot be drawn with it ends the game with a
+/// save and a sentence (`give_up`) instead of showing the picture of before.
+pub fn new_look_only() -> bool {
+	std::env::var("RAC_NEED_RT").is_ok_and(|v| v == "1")
+}
+/// 0 = none, 1 = memory, 2 = files, 3 = an error of the drawing.
+static GIVEN_UP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn give_up(why: u8) {
+	let n = if why == 0 { 3 } else { why };
+	if new_look_only() && GIVEN_UP.swap(n, Ordering::AcqRel) != n {
+		eprintln!("winner: this map cannot be drawn ({}), the game ends", ["", "graphics memory", "files", "an error"][n as usize & 3]);
+	}
 }
 
 static HOST_TELLS: AtomicBool = AtomicBool::new(false);
@@ -34,6 +50,12 @@ pub(super) fn told() -> bool {
 
 /// Any thread, any time: is the picture over, and why?
 pub fn gone() -> Option<Gone> {
+	match GIVEN_UP.load(Ordering::Acquire) {
+		1 => return Some(Gone::Memory),
+		2 => return Some(Gone::Files),
+		3 => return Some(Gone::Errors),
+		_ => {}
+	}
 	match super::gpu_errors::lost_why() {
 		Some(w) if w.contains("Out of memory") => Some(Gone::Memory),
 		Some(_) => Some(Gone::Reset),

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 
 static LOADS: AtomicUsize = AtomicUsize::new(0);
 static TAKES: AtomicBool = AtomicBool::new(false);
+static PLAYING: AtomicBool = AtomicBool::new(false);
 
 /// A level is loaded on this and other worker threads as long as this lives.
 pub struct Loading;
@@ -31,6 +32,7 @@ pub fn taking(v: bool) {
 /// A level is played (true): empty blocks of card memory stay ours, giving one back held the card for 7 to 36 ms in the middle of a turn. It is
 /// left (false): they go back. RAC_TUNE vram_keep=0 = always at once.
 pub fn playing(v: bool) {
+	PLAYING.store(v, Release);
 	wgpu::hal::vulkan::rac_pools::KEEP.store(v && crate::devtune::f32("vram_keep", 1.) != 0., Relaxed);
 }
 
@@ -52,7 +54,16 @@ fn of_level() -> bool {
 
 /// Before the device is made.
 pub fn on() {
+	use wgpu::hal::vulkan::rac_pools as pools;
+	pools::SMALL_BLOCKS.store(crate::devtune::f32("vram_blocks", 0.) > 0.5, Relaxed);
+	pools::SHARED_UPLOADS.store(crate::devtune::f32("vram_uploads", 0.) > 0.5, Relaxed);
+	pools::HOLD_UNTIL_LEAVE.store(crate::devtune::f32("vram_hold", 0.) > 0.5, Relaxed);
 	let _ = wgpu::hal::vulkan::rac_pools::OF_LEVEL.set(of_level);
+}
+
+/// A streamed chunk also goes through the handover, while the level is playing.
+pub(crate) fn before_play() -> bool {
+	TAKES.load(Acquire) && !PLAYING.load(Acquire)
 }
 
 /// After `vram::kinds`: what still lies in the level's blocks (nothing of a level that was left should).

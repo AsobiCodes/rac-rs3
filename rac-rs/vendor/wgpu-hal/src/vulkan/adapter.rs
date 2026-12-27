@@ -2949,9 +2949,7 @@ impl super::Adapter {
         };
 
         let mut allocation_sizes = AllocationSizes::from_memory_hints(memory_hints);
-        // rac-rs: see rac_pools.rs.
-        allocation_sizes.min_host_memblock_size = allocation_sizes.min_host_memblock_size.max(super::rac_pools::MAIN_BLOCK);
-        allocation_sizes.max_host_memblock_size = allocation_sizes.max_host_memblock_size.max(super::rac_pools::MAIN_BLOCK);
+        super::rac_pools::sizes(&mut allocation_sizes);
         let allocation_sizes = allocation_sizes.into();
 
         let buffer_device_address = enabled_extensions.contains(&khr::buffer_device_address::NAME);

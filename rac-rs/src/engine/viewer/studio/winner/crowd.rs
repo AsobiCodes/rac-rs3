@@ -84,6 +84,9 @@ impl Picture {
 }
 #[path="residency.rs"]
 mod residency;
+mod ids;
+mod lists;
+pub(super) use paged::halves;
 mod mixed;
 mod cover;
 pub(super) mod veil;
@@ -91,6 +94,7 @@ mod apron;
 mod paged; // [P85 BODY-MAT]
 mod liquid;
 mod coat;
+mod known;
 mod shelf;
 struct Entry {
     /// Page records its faces name, and the picture it was last handed over in (shelf.rs).
@@ -104,6 +108,8 @@ struct Entry {
     /// Its class wears a liquid window (viewer/liquid.rs).
     wants:bool,
     start:u32,bind:Vec<[f32;16]>,fresh:bool,
+    /// Another one with every new `indices` (lists.rs).
+    stamp:u64,
     picture:Option<Picture>,
     tint:Option<u32>,patches:Vec<TintRun>,
     mesh:Weak<MobyClass>,signature:Signature,indices:Vec<u32>,first:usize,len:usize,end:u32,
@@ -113,6 +119,7 @@ struct Entry {
 // Hardware skinning reads a 64-byte interleaved record. Preserve the
 // immutable lanes, and coalesce successive tinted vertices into one write.
 // Indices, material routes and the live palette are independent of colour.
+#[derive(Clone)]
 struct TintRun { offset:u32, len:u32 }
 fn colour(t:Option<u32>)->f32 {
     t.map_or(0.,|v| {let [r,g,b,_]=v.to_le_bytes();backend::actor_tint([r,g,b])})
@@ -137,6 +144,7 @@ impl Entry {
 }
 mod fade;
 pub(super) struct Crowd {
+    known:known::Cache,
     has_ice:bool,shelf:shelf::Shelf,
     /// Points for live bodies, and the coats that were grown.
     room:usize,coats:coat::Coats,
@@ -153,6 +161,7 @@ pub(super) struct Crowd {
     indices:Vec<u32>,last:Vec<usize>,dirty:bool,
     /// What the rays got last (`ray_indices` behind the room's own).
     rays:Vec<u32>,
+    laid:Vec<lists::Laid>,stamps:u64,
     transparent:Vec<(usize,bool,Vec<[f32;12]>)>,blended:HashSet<usize>,
     /// A page of a body came or changed: windows that were not found are looked for again.
     new_page:std::cell::Cell<bool>,
@@ -161,6 +170,7 @@ pub(super) struct Crowd {
 mod surface;
 impl Crowd {
     pub(super) fn configure_surface(&mut self,level:usize,data:&[u8]){
+        self.known=Default::default();
         self.surface=surface::Registry::new(level,data);
     }
     pub fn reserve(d:&wgpu::Device,g:&mut backend::Data,source_pages:HashMap<u32,u32>)->Option<Self>{
@@ -207,14 +217,15 @@ impl Crowd {
         c[0]+=extra as u32;c[1]+=(EXTRA_I/3) as u32;c[2]+=joint_room() as u32;c[4]+=max_tex;c[6]+=equipment_end;
         g.insert(data("skin_count"),bytemuck::cast_slice(&c).to_vec());
         let has_ice=g.get("pages")?.chunks_exact(32).any(|p|p[12..16]==(-80.0f32).to_le_bytes());
-        Some(Self {has_ice,shelf:Default::default(),room:extra,coats:Default::default(),faded:Default::default(),reported_fade:false,surface:Default::default(),boxes:Vec::new(),pivot:None,general,page_slots,equipment_end,fault:None,report_pages,source_pages,rejected:HashSet::new(),base_v,base_i,base_j,first_page,first_layer,max_tex,
+        Some(Self {known:Default::default(),has_ice,shelf:Default::default(),room:extra,coats:Default::default(),faded:Default::default(),reported_fade:false,surface:Default::default(),boxes:Vec::new(),pivot:None,general,page_slots,equipment_end,fault:None,report_pages,source_pages,rejected:HashSet::new(),base_v,base_i,base_j,first_page,first_layer,max_tex,
             extra_descriptors:0,layers:Default::default(),fx:Default::default(),slots:Default::default(),pages:Default::default(),live:Vec::new(),live_joints:0,owed:Default::default(),owed_joints:0,covered:Default::default(),
-            indices:Vec::new(),last:Vec::new(),dirty:false,rays:Vec::new(),
+            indices:Vec::new(),last:Vec::new(),dirty:false,rays:Vec::new(),laid:Vec::new(),stamps:0,
             transparent:Vec::new(),blended:Default::default(),new_page:Default::default()})
     }
     pub(super) fn reset_keys(&mut self,rows:&mut Vec<[f32;20]>){
         self.clear();
         self.slots.clear();
+        self.known=Default::default();
         self.layers.clear();
         self.fx.clear();
         self.pages.clear();
@@ -222,6 +233,7 @@ impl Crowd {
         self.extra_descriptors=0;
         self.fault=None;
         self.last.clear();
+        self.laid.clear();
         self.indices.clear();
         self.rejected.clear();
         self.dirty=true;
@@ -286,7 +298,11 @@ impl Crowd {
             let layer=self.take_layer().ok_or("material layer capacity")?;
             let _span=crate::viewer::profile::span("page_mip");
             let _mip = crate::viewer::framecsv::events::event("page_mip", "layer", layer as usize);
-            if let Err(why)=Self::upload_layer(q,r,layer,t) {self.give_layer(layer);return Err(why);}
+            let done=match super::pages::early::take(key,false,t) {
+                Some(v) if v.len()==1=>super::pages::upload_levels(q,&r.bank1,layer,&v[0]).ok_or("bank1 upload failed"),
+                _=>Self::upload_layer(q,r,layer,t),
+            };
+            if let Err(why)=done {self.give_layer(layer);return Err(why);}
             self.layers.insert(key,layer);
             layer
         };
@@ -328,6 +344,10 @@ impl Crowd {
         q.write_buffer(&r.pages,page as u64*32,bytemuck::cast_slice(&descriptor));
         Ok(())
     }
+    /// Has this picture no place yet? One of the room's own pages needs none.
+    pub(super) fn wants(&self,key:u32,paged:bool)->bool {
+        (!self.layers.contains_key(&key) && (paged || !self.source_pages.contains_key(&key))) || (paged && !self.layers.contains_key(&(key|paged::DATA)))
+    }
     fn upload_layer(q:&crate::viewer::GatedQueue,r:&backend::Renderer,layer:u32,t:&Texture)->Result<(),&'static str>{
         super::pages::upload(q,&r.bank1,layer,t).ok_or_else(||{
             let (w,h)=(t.w as usize,t.h as usize);
@@ -345,16 +365,10 @@ impl Crowd {
         let n=mesh.positions.len();
         let count=a.pose.map_or(1,|p|p.len());
         let suit=a.costume_crc!=0;
-        let base=if suit {
-            u32::from_str_radix(mesh.name.strip_prefix("studio/").ok_or("unsigned costume")?,16).map_err(|_|"costume key")?
-        }else{0};
-        let figure=self.general && !suit && mesh.uvs.first().is_some_and(|uv|(1105.0..1775.0).contains(&uv[0]));
-        let bias=if suit || figure {0.}else{chart(&mesh.uvs).ok_or("UV chart")?};
-        // A root weapon can be part zero. Its UV code, not the instance
-        // number or level, identifies the swatch. Keep the chrome packets
-        // in metaldraw, which is independent of the opaque mesh draw.
-        let equipment=!suit && mesh.uvs.iter().all(|uv|
-            (10.0..45.0).contains(&(uv[0]-bias)) && (-45.0.. -9.0).contains(&uv[1]));
+        let cover_span=crate::viewer::profile::span("cast_cover");
+        let enabled=crate::devtune::f32("cast_known",1.)>0.5;
+        let mut chart=self.known.chart(a,self.general,enabled)?;
+        let known::Chart{figure,equipment,..}=chart;
         // Preserve the established path on standard launches, including
         // its UV decoder and untyped equipment pages.
         if !self.general && (suit || (!c.metal.is_empty() && (!equipment || a.part==0))) {return Err("live extension disabled");}
@@ -368,16 +382,9 @@ impl Crowd {
         // Build validated slot-local data before assigning either GPU range.
         if self.live.contains(&a.slot){return Err("duplicate slot");}
         if mesh.faces.len()>EXTRA_I/3 {return Err("mesh index capacity");}
-        let floe=self.has_ice && self.general && mesh.name=="rigid/glacier" && count==1 &&
-            !a.additive && a.tint.is_none() && !a.stretched && !suit && !figure && !equipment;
-        let on_page=paged::has(mesh); // [P85 BODY-MAT]
-        let mut wet=liquid::Window::find(a,on_page);
-        let typed=self.general && (floe || on_page || super::policy::mixed_fixture(a.id) || suit || equipment || figure || !c.metal.is_empty() || c.colour_start<n || !c.skin.is_empty());
-        let original=!typed && !suit && !equipment && !self.source_pages.is_empty() && !super::super::approved(a.id);
-        let mut ids=HashMap::with_capacity(n);
-        let mut last:Option<((u32,u32,i32),u32)>=None;
-        // How much of each picture is holes (veil.rs), asked once a picture.
-        let mut open:Vec<(u32,f32)>=Vec::new();
+        if !enabled {chart.on_page=paged::has(mesh);}
+        let on_page=chart.on_page;
+        let fixture=super::policy::mixed_fixture(a.id);
         if let Some(pic)=picture.as_mut(){
             // Thrown away for its cover (veil.rs): the four pages it had are taken again.
             let had=self.slots.get(&a.slot).filter(|e|e.mesh.ptr_eq(&Weak::new()) && e.signature==signature(a)).and_then(|e|e.picture);
@@ -396,10 +403,91 @@ impl Crowd {
                 }
             }
         }
-        let fixture=super::policy::mixed_fixture(a.id);
-        let (split,asked)=if fixture{
-            (Some(mixed::Materials::classify(a).ok_or("ambiguous mixed fixture")?),Default::default())
-        }else{veil::split(a)};
+        let coat=self.coats.of(a);
+        let cache=enabled && picture.is_none();
+        let variant=known::Variant::new(a,coat.is_some());
+        let hit=cache.then(||self.known.get(a,&variant)).flatten();
+        let known::Bind{mut vertices,mut indices,patches,hair,used,worn,wet,split,asked}=if let Some((saved,keys,tint))=hit {
+            drop(cover_span);
+            let _pack=crate::viewer::profile::span("cast_pack");
+            let mut bind=saved.clone();
+            let keys=keys.to_vec();
+            for key in keys {self.ask(key);}
+            if tint!=a.tint {
+                let value=colour(a.tint);
+                for run in &bind.patches {
+                    for v in &mut bind.vertices[run.offset as usize..(run.offset+run.len) as usize] {v[7]=value;}
+                }
+            }
+            bind
+        }else{
+            let mut inputs=known::Inputs::default();
+            let wet=liquid::Window::find(a,on_page);
+            let mut open:Vec<(u32,f32)>=Vec::new();
+            let eligible=enabled && veil::eligible_with(a,||on_page);
+            let holes=eligible && crate::devtune::f32("cast_holes",1.)>0.5;
+            let (split,asked)=if fixture {
+                (Some(mixed::Materials::classify(a).ok_or("ambiguous mixed fixture")?),Default::default())
+            }else if !enabled {veil::split(a)}
+            else if eligible {
+                let (keys,kind,pages)=veil::keys_by(a,|key,t|{
+                    let (kind,gap)=inputs.cover(&mut self.known,key,t);
+                    open.push((key,if holes {gap}else{0.}));
+                    kind
+                });
+                if let Some(key)=pages.missing() {inputs.track(&mut self.known,a,key);}
+                ((kind==veil::Veil::Part).then(||mixed::Materials::veiled(a,keys)),pages)
+            }else{Default::default()};
+            let apron=count==1 && !suit && !figure && !equipment && picture.is_none() && !fixture;
+            if cache && (fixture || (on_page && crate::viewer::liquid::worn(a.class_id,a.id)) ||
+                (apron && !eligible && a.tint.is_none() && a.part==0 && (12..=8192).contains(&mesh.faces.len()))) {
+                for &(m,_) in &mesh.faces {inputs.track(&mut self.known,a,m&rac_formats::mobies::KEY_MASK);}
+            }
+            drop(cover_span);
+            let _pack=crate::viewer::profile::span("cast_pack");
+            let bind=self.pack(a,r,q,chart,picture,coat.as_ref(),&mut inputs,known::Plan{
+                enabled,eligible,holes,apron,fixture,wet,open,split,asked,
+            })?;
+            if cache {self.known.save(a,variant,inputs,&bind);}
+            bind
+        };
+        let skin=r.skin.as_ref().ok_or("no skin buffer")?;
+        let alloc=crate::viewer::profile::span("cast_alloc");
+        let (start,first)=self.allocate(a.slot,vertices.len(),count,rows,skin,q)?;
+        drop(alloc);
+        let _copy=crate::viewer::profile::span("cast_copy");
+        let end=start+vertices.len() as u32;
+        for index in &mut indices {*index+=start;}
+        residency::rebase(&mut vertices,0,first);
+        q.write_buffer(skin,u64::from(start)*64,bytemuck::cast_slice(&vertices));
+        self.rim(wet.as_ref(),a,r,q);
+        let stamp=self.next_stamp();
+        self.slots.insert(a.slot,Entry{stamp,used,seen:self.shelf.round,worn,furry:self.room>EXTRA_V && coat.is_some(),split,pages:asked,liquid:wet.filter(|w|w.page!=0),wants:on_page && crate::viewer::liquid::worn(a.class_id, a.id),picture,tint:a.tint,patches,mesh:Arc::downgrade(c),signature:signature(a),
+            indices,hair,first,len:count,start,end,bind:vertices,fresh:true});
+        self.dirty=true;
+        if rows.len()<first+count {rows.resize(first+count,[0.;20]);}
+        if suit || equipment || on_page {
+            eprintln!("winner live: slot={} record={:x} mesh={:016x} costume={:08x} equipment={} joints={count} triangles={} first={}{}",a.slot,a.record,a.id,a.costume_crc,equipment || (on_page && !figure),mesh.faces.len(),first,if on_page {" companion page"}else{""}); // [P85 BODY-MAT]
+        }
+        Ok(())
+    }
+    fn pack(&mut self,a:&Live<'_>,r:&mut backend::Renderer,q:&crate::viewer::GatedQueue,
+        chart:known::Chart,picture:Option<Picture>,coat:Option<&Arc<std::sync::OnceLock<coat::Coat>>>,
+        inputs:&mut known::Inputs,plan:known::Plan)->Result<known::Bind,&'static str>{
+        let known::Chart{base,figure,bias,equipment,on_page}=chart;
+        let known::Plan{enabled,eligible,holes,apron,fixture,mut wet,mut open,split,asked}=plan;
+        let c=a.class;
+        let mesh=&c.mesh;
+        let n=mesh.positions.len();
+        let count=a.pose.map_or(1,|p|p.len());
+        let suit=a.costume_crc!=0;
+        let cache=enabled && picture.is_none();
+        let floe=self.has_ice && self.general && mesh.name=="rigid/glacier" && count==1 &&
+            !a.additive && a.tint.is_none() && !a.stretched && !suit && !figure && !equipment;
+        let typed=self.general && (floe || on_page || fixture || suit || equipment || figure || !c.metal.is_empty() || c.colour_start<n || !c.skin.is_empty());
+        let original=!typed && !suit && !equipment && !self.source_pages.is_empty() && !super::super::approved(a.id);
+        let mut ids=ids::Ids::new(n);
+        let mut last:Option<((u32,u32,i32),u32)>=None;
         let mut logged=Vec::new();
         let mut used=Vec::<u32>::new();
         let report=crate::devtune::f32("winner_report",0.)>0.5;
@@ -408,7 +496,6 @@ impl Crowd {
         let mut indices=Vec::with_capacity(mesh.faces.len()*3);
         let mut hair=Vec::new();
         let hide=(suit || figure) && crate::devtune::f32("cast_hair_rays",1.)<0.5;
-        let coat=self.coats.of(a);
         let (strand,mut strands)=(coat::Coats::hair(suit),Vec::new());
         for &(material,face) in &mesh.faces {
             let key=material&rac_formats::mobies::KEY_MASK;
@@ -439,7 +526,19 @@ impl Crowd {
                 else {0};
             let gap=match open.iter().find(|o|o.0==key) {
                 Some(o)=>o.1,
-                None=>{let g=a.textures.get(&key).map_or(0.,|t|veil::holes(a,t));open.push((key,g));g}
+                None=>{
+                    let g=if !enabled {
+                        let _cover=crate::viewer::profile::span("cast_cover");
+                        a.textures.get(&key).map_or(0.,|t|veil::holes(a,t))
+                    }
+                    else if eligible {
+                        match a.textures.get(&key) {
+                            Some(t)=>{let (_,gap)=inputs.cover(&mut self.known,key,t);if holes {gap}else{0.}}
+                            None=>{inputs.track(&mut self.known,a,key);0.}
+                        }
+                    }else{0.};
+                    open.push((key,g));g
+                }
             };
             // Rays see whole triangles: a card that is mostly holes would throw the shadow of a plate.
             if gap>0.5 && hair.last()!=Some(&(indices.len() as u32/3)) {hair.push(indices.len() as u32/3);}
@@ -452,6 +551,7 @@ impl Crowd {
                     if suit && !key.checked_sub(base).is_some_and(|k|k<64){return Err("costume page");}
                     // Link33 receives the raw, recipient-local relief map.
                     // It applies the finish and dye exactly once in actorCoat.
+                    if cache && !inputs.local.contains(&key) {inputs.local.push(key);}
                     self.material(key,tex,r,q,typed.then_some(style),role,gap>0.)?
                 }
                 }};
@@ -463,7 +563,7 @@ impl Crowd {
                 last=Some((signature,page));page
             };
             for ix in face {
-                if let Some(&v)=ids.get(&(ix,page)){indices.push(v);continue;}
+                if let Some(v)=ids.get(ix,page){indices.push(v);continue;}
                 let i=ix as usize;
                 if i>=n {return Err("face index");}
                 if vertices.len()>=EXTRA_V{return Err("vertex capacity");}
@@ -509,28 +609,14 @@ impl Crowd {
                         run.len+=1;
                     }else{patches.push(TintRun{offset:id,len:1});}
                 }
-                ids.insert((ix,page),id);indices.push(id);vertices.push(v);
+                ids.put(ix,page,id);indices.push(id);vertices.push(v);
             }
         }
-        if count==1 && !suit && !figure && !equipment && picture.is_none() && !fixture {
+        if apron {
             apron::fit(a,&mut vertices,&mut indices);
         }
-        let worn=self.wear(coat.as_ref(),&strands,a.tint.is_some(),coat::Streams{vertices:&mut vertices,indices:&mut indices,hair:&mut hair,patches:&mut patches});
-        let skin=r.skin.as_ref().ok_or("no skin buffer")?;
-        let (start,first)=self.allocate(a.slot,vertices.len(),count,rows,skin,q)?;
-        let end=start+vertices.len() as u32;
-        for index in &mut indices {*index+=start;}
-        residency::rebase(&mut vertices,0,first);
-        q.write_buffer(skin,u64::from(start)*64,bytemuck::cast_slice(&vertices));
-        self.rim(wet.as_ref(),a,r,q);
-        self.slots.insert(a.slot,Entry{used,seen:self.shelf.round,worn,furry:self.room>EXTRA_V && coat.is_some(),split,pages:asked,liquid:wet.filter(|w|w.page!=0),wants:on_page && crate::viewer::liquid::worn(a.class_id, a.id),picture,tint:a.tint,patches,mesh:Arc::downgrade(c),signature:signature(a),
-            indices,hair,first,len:count,start,end,bind:vertices,fresh:true});
-        self.dirty=true;
-        if rows.len()<first+count {rows.resize(first+count,[0.;20]);}
-        if suit || equipment || on_page {
-            eprintln!("winner live: slot={} record={:x} mesh={:016x} costume={:08x} equipment={} joints={count} triangles={} first={}{}",a.slot,a.record,a.id,a.costume_crc,equipment || (on_page && !figure),mesh.faces.len(),first,if on_page {" companion page"}else{""}); // [P85 BODY-MAT]
-        }
-        Ok(())
+        let worn=self.wear(coat,&strands,a.tint.is_some(),coat::Streams{vertices:&mut vertices,indices:&mut indices,hair:&mut hair,patches:&mut patches});
+        Ok(known::Bind{vertices,indices,patches,hair,used,worn,wet,split,asked})
     }
     fn fallback(&mut self,a:&Live<'_>,reason:&'static str){
         let fault=self.fault.take();
@@ -637,31 +723,11 @@ impl Crowd {
                 let used:usize=self.slots.values().map(|e|e.bind.len()).sum();
                 eprintln!("cast pool: live={live} resident={used} dispatched={} slots={}",end-self.base_v,self.slots.len());
             }
-            self.indices.clear();
-            for slot in &self.live {self.indices.extend_from_slice(&self.slots[slot].indices);}
-            if !self.indices.is_empty(){q.write_buffer(r.skin_indices.as_ref().unwrap(),self.base_i as u64*4,bytemuck::cast_slice(&self.indices));}
-            // The rays' list: the same without hair. Behind its end, what was there before becomes empty triangles.
-            if let Some(list)=&r.ray_indices {
-                let before=self.rays.len();
-                self.rays.clear();
-                for slot in &self.live {
-                    let e=&self.slots[slot];
-                    let mut from=0;
-                    for &t in &e.hair {
-                        let at=t as usize*3;
-                        self.rays.extend_from_slice(&e.indices[from..at]);
-                        from=at+3;
-                    }
-                    self.rays.extend_from_slice(&e.indices[from..]);
-                }
-                let used=self.rays.len();
-                self.rays.resize(used.max(before),0);
-                if !self.rays.is_empty(){q.write_buffer(list,self.base_i as u64*4,bytemuck::cast_slice(&self.rays));}
-                self.rays.truncate(used);
-            }
+            self.write_lists(q,r);
             self.last.clone_from(&self.live);
             self.dirty=false;
         }
+        super::pages::early::forget();
         if super::super::tap28::field(){
             let mut first=self.base_i;
             eprintln!("tap prefix {} {} {} pages {} layer {}",self.base_v,self.base_i,self.base_j,self.first_page,self.first_layer);

@@ -1,8 +1,9 @@
 //! Only live slots retain their input Arcs. A token describes local vertices, never placement.
-use super::{PoseKey, PoseTokens, Posed};
+use super::{PoseKey, PoseTokens, Posed, profile, studio::trace::Trace};
 mod large;
 pub mod lean;
 pub mod rays;
+mod schedule;
 use rac_formats::mobies::MobyClass;
 use std::collections::HashMap;
 use std::sync::{
@@ -39,6 +40,9 @@ impl PoseTokens for SlotTokens {
 
 type Palette = Arc<Vec<[f32; 12]>>;
 pub type Job = (usize, Arc<MobyClass>, Palette);
+type Form = Option<Arc<lean::Form>>;
+type Shell = Option<(Arc<lean::Form>, Arc<lean::Shell>)>;
+type Done = (Arc<Posed>, Shell);
 #[derive(Clone)]
 struct Kept {
 	class: Arc<MobyClass>,
@@ -46,16 +50,17 @@ struct Kept {
 	posed: Arc<Posed>,
 	token: u64,
 	/// Bent in full on the card, here only the corners (lean.rs).
-	lean: Option<(Arc<lean::Form>, Arc<lean::Shell>)>,
+	lean: Shell,
 }
 
 #[derive(Default)]
 pub struct PoseSkins {
 	kept: HashMap<usize, Kept>,
 	next: HashMap<usize, Kept>,
+	hits: Vec<(usize, Kept)>,
 	unique: Vec<Job>,
-    recycled: Vec<Option<Posed>>,
-	forms: Vec<Option<Arc<lean::Form>>>,
+	recycled: Vec<Option<Posed>>,
+	forms: Vec<Form>,
 	aliases: Vec<(usize, usize)>,
 	pointers: HashMap<(usize, usize), usize>,
 	candidates: HashMap<(usize, usize), Vec<usize>>,
@@ -65,7 +70,6 @@ pub fn same_mats(a: &[[f32; 12]], b: &[[f32; 12]]) -> bool {
 	a.len() == b.len() && bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b)
 }
 
-const PAR_MIN: usize = 3;
 impl PoseSkins {
 	/// The slots of the last `fill` that the card bends: slot, class, joint rows, reach.
 	pub fn lean(&self) -> impl Iterator<Item = (usize, Arc<MobyClass>, Palette, f32)> + '_ {
@@ -82,21 +86,40 @@ impl PoseSkins {
 	}
 
 	pub fn fill(&mut self, jobs: impl IntoIterator<Item = Job>, out: &mut HashMap<usize, Arc<Posed>>, tokens: &mut SlotTokens) {
-		use rayon::prelude::*;
+		self.fill_for_scene(jobs, out, tokens, None);
+	}
+
+	pub fn fill_for_scene(&mut self, jobs: impl IntoIterator<Item = Job>,
+		out: &mut HashMap<usize, Arc<Posed>>, tokens: &mut SlotTokens,
+		trace: Option<&mut Trace>) -> bool {
+		let prep = profile::span("pose_prep");
 		out.clear();
 		tokens.0.clear();
+		self.prepare(jobs);
+		let grouped = !self.unique.is_empty() && schedule::enabled();
+		drop(prep);
+
+		let mut eval = || schedule::eval(&self.unique, &self.forms, &mut self.recycled, grouped);
+		let (done, cleared) = match trace {
+			Some(trace) if !self.unique.is_empty() => trace.clear_beside(eval),
+			_ => (eval(), false),
+		};
+		let _publish = profile::span("pose_publish");
+		self.publish(done, out, tokens);
+		cleared
+	}
+
+	fn prepare(&mut self, jobs: impl IntoIterator<Item = Job>) {
 		for (slot, class, mats) in jobs {
-			let mut spare=None;
-            if let Some(k) = self.kept.remove(&slot) {
+			let mut spare = None;
+			if let Some(k) = self.kept.remove(&slot) {
 				if Arc::ptr_eq(&class, &k.class) && (Arc::ptr_eq(&mats, &k.mats) || same_mats(&mats, &k.mats)) {
-					tokens.set(slot, k.token);
-					out.insert(slot, k.posed.clone());
-					self.next.insert(slot, k);
-                    continue;
-                }
-                if class.skin.len()>=4096 && Arc::ptr_eq(&class,&k.class){
-                    spare=Arc::try_unwrap(k.posed).ok();
-                }
+					self.hits.push((slot, k));
+					continue;
+				}
+				if class.skin.len() >= 4096 && Arc::ptr_eq(&class, &k.class) {
+					spare = Arc::try_unwrap(k.posed).ok();
+				}
 			}
 			let c = Arc::as_ptr(&class) as usize;
 			let ptr = (c, Arc::as_ptr(&mats) as usize);
@@ -117,17 +140,16 @@ impl PoseSkins {
 				group.push(j);
 			}
 			self.unique.push((slot, class, mats));
-            self.recycled.push(spare);
+			self.recycled.push(spare);
 		}
-		let eval = |(((_,class,mats),spare),form):((&Job,&mut Option<Posed>),&Option<Arc<lean::Form>>)|{
-			let shell=form.as_ref().map(|f|(f.clone(),Arc::new(f.bend(class,mats))));
-			(Arc::new(large::skin(class,mats,spare.take(),form.as_deref())),shell)
-		};
-		let done: Vec<_> = if self.unique.len() < PAR_MIN {
-			self.unique.iter().zip(&mut self.recycled).zip(&self.forms).map(eval).collect()
-		} else {
-			self.unique.par_iter().zip(&mut self.recycled).zip(&self.forms).map(eval).collect()
-		};
+	}
+
+	fn publish(&mut self, done: Vec<Done>, out: &mut HashMap<usize, Arc<Posed>>, tokens: &mut SlotTokens) {
+		for (slot, k) in self.hits.drain(..) {
+			tokens.set(slot, k.token);
+			out.insert(slot, k.posed.clone());
+			self.next.insert(slot, k);
+		}
 		self.forms.clear();
 		for ((slot, class, mats), (posed, shell)) in self.unique.iter().zip(done) {
 			let token = new_token();
@@ -153,7 +175,7 @@ impl PoseSkins {
 		self.pointers.clear();
 		self.candidates.clear();
 		self.unique.clear();
-        self.recycled.clear();
+		self.recycled.clear();
 		std::mem::swap(&mut self.next, &mut self.kept);
 		self.next.clear();
 	}
@@ -166,15 +188,15 @@ mod tests {
 	use rac_formats::mobies::Skin;
 
 	/// A class of `n` vertices, each on joint `i % 2` with full weight (the last on two joints), no metal packets.
-	fn class(n: usize) -> Arc<MobyClass> {
+	pub(super) fn class(n: usize) -> Arc<MobyClass> {
 		let mut mesh = Mesh::new("t".into());
 		mesh.positions = (0..n).map(|i| [i as f32, 1.0, -2.0]).collect();
 		let mut skin: Vec<Skin> = (0..n).map(|i| Skin { joints: [(i % 2) as u8, 0, 0], weights: [1.0, 0.0, 0.0] }).collect();
 		skin[n - 1] = Skin { joints: [0, 1, 0], weights: [0.25, 0.75, 0.0] };
-		Arc::new(MobyClass { mesh, scale: 1.0, skin, normals: vec![[0.0, 0.6, 0.8]; n], flat: Vec::new(), bsphere: [0.0; 4], colour_start: 0, joints: 2, tint_start: 0, tint_end: 0, glow: 0, collision: None, metal: Vec::new(), kind: 0, shadow_prims: Vec::new() })
+		Arc::new(MobyClass { mesh, scale: 1.0, skin, normals: vec![[0.0, 0.6, 0.8]; n], flat: Vec::new(), bsphere: [0.0; 4], colour_start: 0, joints: 2, second_last_start: 0, last_start: 0, glow: 0, collision: None, metal: Vec::new(), kind: 0, shadow_prims: Vec::new() })
 	}
 
-	fn mats(k: f32) -> Arc<Vec<[f32; 12]>> {
+	pub(super) fn mats(k: f32) -> Arc<Vec<[f32; 12]>> {
 		Arc::new(vec![[1.0, 0.0, 0.0, k, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, k, 0.0, 0.0, 1.0, 0.5]])
 	}
 

@@ -20,7 +20,7 @@ impl Seal {
                 // One pixel of the pane's slope nearer: the old glass behind it is tested at the samples, up to 0.4 pixels off the centre.
                 bias:DepthBiasState{constant:0,slope_scale:1.,clamp:0.}}),
         });
-        let points=d.create_buffer(&BufferDescriptor{label:None,size:n as u64*16,mapped_at_creation:false,
+        let points=d.create_buffer(&BufferDescriptor{label:Some("bay seal points"),size:n as u64*16,mapped_at_creation:false,
             usage:BufferUsages::VERTEX|BufferUsages::COPY_DST});
         Self{pipe,points}
     }

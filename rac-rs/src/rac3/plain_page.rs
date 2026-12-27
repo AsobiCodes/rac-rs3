@@ -13,6 +13,7 @@ use std::collections::HashMap;
 /// Texture key group (free: 0x20 the GS textures, 0x21 and 0x24 the wardrobes).
 const GROUP: u32 = 0x25;
 
+mod exchange;
 mod calm; // one body, one look
 mod paged; // [P85 BODY-MAT]
 mod turn; // [P89 PAINT]

@@ -12,6 +12,11 @@ pub(super) struct Previous {
 }
 
 impl Previous {
+	#[cfg(feature = "scene-winner")]
+	pub(super) fn scenery(&self) -> super::kept::Snapshot<'_> {
+		super::kept::Snapshot { pos: &self.pos, slots: &self.slots }
+	}
+
     #[cfg(feature = "scene-winner")]
     pub(super) fn preview(&self) -> Option<(&[[f32;3]], &[[u32;3]])> {
         (!self.submitted).then_some((&self.pos, &self.tri))

@@ -6,7 +6,7 @@
 //! (atomics); the game thread applies them after a field (`field`, called by p4.rs).
 //! RAM [C]: health 0x1a7430 (set to the max word by the retail reset 0x3b2770, compared `health < max` at 0x3792c8), max health
 //! (nanotech) 0x142668, bolts i32 0x142660, ammo u32 0x1427f0 + 4 * item (max = u16 +0x8a of the item's current record, modern2_grid).
-//! Test feed: `RAC3_DEBUGKEYS_FEED=FIELD:LETTERS;...` (g god, a ammo, b bolts, h hide HUD, w warp +1, hN health = N, lN ammo = N).
+//! Test feed: `RAC3_DEBUGKEYS_FEED=FIELD:LETTERS;...` (g god, a ammo, b bolts, h hide HUD, w warp +1, HN health = N, lN ammo = N, x the weapon in hand is due for its next level).
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ const P_GOD: u32 = 1;
 const P_AMMO: u32 = 2;
 const P_BOLTS: u32 = 4;
 const P_HIDE: u32 = 8;
+/// Test feed only: the weapon in hand gets the experience its next level needs.
+const P_LEVEL: u32 = 1 << 16;
 
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static HIDE: AtomicBool = AtomicBool::new(false);
@@ -119,6 +121,7 @@ fn parse_feed(v: &str, field: u64) -> (u32, Option<i32>, Option<i32>, bool) {
 				'a' => bits |= P_AMMO,
 				'b' => bits |= P_BOLTS,
 				'h' => bits |= P_HIDE,
+				'x' => bits |= P_LEVEL,
 				'w' => warp = true,
 				'H' => hp = n.parse().ok(),
 				'l' => ammo = n.parse().ok(),
@@ -167,6 +170,9 @@ pub(crate) fn field(ram: &mut [u8], field: u64) -> bool {
 		wr(ram, BOLTS, b);
 		s.note = Some(("+10000 BOLTS".into(), Instant::now()));
 		eprintln!("rac3-debug: +10000 bolts -> {b}");
+	}
+	if bits & P_LEVEL != 0 {
+		crate::upgrade::due_now(ram);
 	}
 	let max = rd(ram, MAX_HEALTH);
 	if s.god && (1..=100).contains(&max) {

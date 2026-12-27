@@ -16,10 +16,45 @@ pub static OF_LEVEL: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::ne
 /// The level store at the last report: (bytes in it, bytes of its blocks, names of what lies in it).
 pub static REPORT: std::sync::Mutex<(u64, u64, Vec<String>)> = std::sync::Mutex::new((0, 0, Vec::new()));
 
+/// Bytes still counted as allocations because they hold otherwise empty blocks.
+pub static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+std::thread_local! {
+    static OWNER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("Vulkan") };
+}
+
+/// Describe unnamed resources created by a linked renderer on this thread.
+pub fn named<T>(owner: &'static str, make: impl FnOnce() -> T) -> T {
+    struct Restore(&'static str);
+    impl Drop for Restore {
+        fn drop(&mut self) { OWNER.set(self.0); }
+    }
+    let _restore = Restore(OWNER.replace(owner));
+    make()
+}
+
+pub(super) fn owner() -> &'static str {
+    OWNER.get()
+}
+
 /// A level is played: empty blocks stay. Set by the engine; off = given back at once.
 pub static KEEP: AtomicBool = AtomicBool::new(false);
-/// Blocks of main memory (uploads of 5 to 12 MB, several pictures' worth on the way at once): the engine's 32 MB of card memory would make them 16.
-pub(super) const MAIN_BLOCK: u64 = 64 << 20;
+pub static SMALL_BLOCKS: AtomicBool = AtomicBool::new(false);
+pub static SHARED_UPLOADS: AtomicBool = AtomicBool::new(false);
+pub static HOLD_UNTIL_LEAVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn sizes(s: &mut crate::AllocationSizes) {
+    // Large resources get their own block. Smaller tails remain in each memory type.
+    if SMALL_BLOCKS.load(Relaxed) {
+        s.min_device_memblock_size = 16 << 20;
+        s.max_device_memblock_size = 16 << 20;
+        s.min_host_memblock_size = 32 << 20;
+        s.max_host_memblock_size = 32 << 20;
+    } else {
+        s.min_host_memblock_size = s.min_host_memblock_size.max(64 << 20);
+        s.max_host_memblock_size = s.max_host_memblock_size.max(64 << 20);
+    }
+}
 /// Most blocks kept empty, on the card (32 MB) and in main memory, and the bytes of the pieces over `BIG` (they have a block of their own size).
 const KEPT: [usize; 2] = [12, 6];
 const BIG: u64 = 32 << 20;
@@ -76,18 +111,30 @@ impl Pools {
     }
 
     pub(super) fn allocate(&mut self, desc: &AllocationCreateDesc<'_>) -> gpu_allocator::Result<Allocation> {
-        let level = desc.name.starts_with("of-level ") || OF_LEVEL.get().is_some_and(|f| f());
+        // Uploads live until submission completes, independent of the level.
+        let upload = SHARED_UPLOADS.load(Relaxed)
+            && desc.location == gpu_allocator::MemoryLocation::CpuToGpu;
+        let level = !upload && (desc.name.starts_with("of-level ") || OF_LEVEL.get().is_some_and(|f| f()));
         let r = &desc.requirements;
         let asked = Asked { size: r.size, types: r.memory_type_bits, linear: desc.linear, location: desc.location, level };
         if !KEEP.load(Relaxed) {
             self.give_back([0, 0]);
         }
-        if let Some(i) = self.kept.iter().position(|k| k.asked == asked && k.piece.offset() % r.alignment.max(1) == 0) {
+        // A resize often needs slightly less than a free piece. Preserve its
+        // real capacity and every Vulkan compatibility constraint on reuse.
+        let flexible = HOLD_UNTIL_LEAVE.load(Relaxed);
+        let best = self.kept.iter().enumerate().filter(|(_, k)| {
+            let capacity = k.asked.size;
+            (capacity == asked.size || (flexible && capacity > asked.size && capacity / 2 <= asked.size))
+                && k.asked == (Asked { size: capacity, ..asked })
+                && k.piece.offset() % r.alignment.max(1) == 0
+        }).min_by_key(|(_, k)| k.asked.size).map(|(i, _)| i);
+        if let Some(i) = best {
             let k = self.kept.remove(i);
-            return Ok(self.taken(k.piece, k.block, asked));
+            return Ok(self.taken(k.piece, k.block, k.asked));
         }
         let mut a = if level { &mut self.level } else { &mut self.lasting }.allocate(desc);
-        if a.is_err() && !self.kept.is_empty() {
+        if a.is_err() && !self.kept.is_empty() && !(KEEP.load(Relaxed) && HOLD_UNTIL_LEAVE.load(Relaxed)) {
             self.give_back([0, 0]);
             a = if level { &mut self.level } else { &mut self.lasting }.allocate(desc);
         }
@@ -153,7 +200,9 @@ impl Pools {
         match asked {
             Some(asked) if left == 0 && keep => {
                 self.kept.push(Kept { piece: a, block, asked: Asked { level, ..asked } });
-                self.give_back(self.most);
+                if !HOLD_UNTIL_LEAVE.load(Relaxed) {
+                    self.give_back(self.most);
+                }
                 Ok(())
             }
             _ => {
@@ -167,6 +216,7 @@ impl Pools {
 
     /// Both stores as one.
     pub(super) fn generate_report(&self) -> gpu_allocator::AllocatorReport {
+        HELD.store(self.kept.iter().map(|k| k.piece.size()).sum(), Relaxed);
         let (mut a, b) = (self.lasting.generate_report(), self.level.generate_report());
         if let Ok(mut r) = REPORT.lock() {
             *r = (b.total_allocated_bytes, b.total_capacity_bytes, b.allocations.iter().map(|x| x.name.clone()).collect());

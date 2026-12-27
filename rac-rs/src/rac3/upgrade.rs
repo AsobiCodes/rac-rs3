@@ -129,6 +129,34 @@ fn page(ram: &[u8], table: u32, family: usize) -> Option<Page> {
 	Some(Page { version: own.version, level, power: crate::sk_wp::own_power(ram, table + REC * rec, base, &own)?, max: own.max })
 }
 
+/// Test feed `x` (debug_keys.rs): the weapon in hand, else the first owned one, reaches the experience of its next level. Without any weapon it gives
+/// the first one at V1 and lets the game take it out: the console plays its scene only for the weapon that is really held (our notes).
+pub(crate) fn due_now(ram: &mut [u8]) {
+	let mut t = 0;
+	if !ALL.iter().any(|f| version(ram, f) > 0) {
+		let base = u32::from(ALL[0].base);
+		ram[(OWNED + base) as usize] = 1;
+		ram[(0x14_25c0 + base) as usize] = base as u8;
+		for (a, v) in [(crate::weapon_keys::RING1, base), (0x14_27f0 + 4 * base as usize, 10)] {
+			crate::debug_keys::wr(ram, a, v as i32);
+		}
+		crate::pick_item::ask(base);
+		eprintln!("upgrade: test: {} given", ALL[0].name);
+		return;
+	}
+	let family = arsenal::held(ram).map(|(f, _)| f).or_else(|| ALL.iter().find(|f| matches!(version(ram, f), 1..=4)));
+	let (Some(f), Some(table)) = (family, table(ram, &mut t)) else {
+		eprintln!("upgrade: test: nothing is due (weapon {:?}, item table {t:#x})", family.map(|f| f.name));
+		return;
+	};
+	let slot = u32::from(ram[(0x14_25c0 + u32::from(f.base)) as usize]);
+	let top = crate::debug_keys::rd(ram, (table + REC * slot + 0x68) as usize);
+	if top > 0 {
+		crate::debug_keys::wr(ram, (XP + 4 * u32::from(f.base)) as usize, top << 5);
+		eprintln!("upgrade: test: {} is due", f.name);
+	}
+}
+
 struct Watch {
 	versions: [u8; N],
 	/// The rises a mod with versions of its own tells of.

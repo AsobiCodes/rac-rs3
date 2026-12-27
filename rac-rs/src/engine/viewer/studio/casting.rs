@@ -356,6 +356,10 @@ impl Casting {
         self.shapes.get(&alias).is_some_and(|t| t.own)
     }
 
+	pub fn pending(&self, alias: u32) -> bool {
+		self.shapes.get(&alias).is_some_and(|t| t.wait || t.bare)
+	}
+
     pub fn has(&self, alias: u32) -> bool {
 		self.shapes.contains_key(&alias)
 	}

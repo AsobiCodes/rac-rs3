@@ -123,6 +123,7 @@ impl Crowd {
 		if gone.is_empty() {
 			return;
 		}
+		self.known.retire(&gone);
 		let bodies = self.slots.len();
 		self.slots.retain(|_, e| !e.used.iter().any(|p| of.get(p).is_some_and(|k| gone.contains(k))));
 		for key in &gone {

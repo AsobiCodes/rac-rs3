@@ -12,9 +12,9 @@
 use crate::addrs::View;
 use rac_engine::devcam::{self, Act, Bind, Pose};
 use rac_engine::input::pad::PadState;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use winit::keyboard::KeyCode as K;
 
@@ -76,6 +76,33 @@ pub fn flying() -> bool {
 	devcam::flying()
 }
 
+/// The game's own pose of the field whose camera was replaced, and the eyes handed to it lately.
+static GAME: Mutex<Option<Pose>> = Mutex::new(None);
+static HANDED: Mutex<VecDeque<(u64, [f32; 3])>> = Mutex::new(VecDeque::new());
+
+/// Game thread, at the end of the follow camera's update: while the free camera flies and the PS2 picture is asked for (F10 split, F1), the game
+/// draws its picture from there. Its rows (forward, left, up) and eye in place of `own`'s; the follow camera keeps its state and goes on by itself.
+pub fn hand(eye: [f32; 3], own: [[f32; 3]; 3], ps2: bool) -> Option<([[f32; 3]; 3], [f32; 3])> {
+	if !(ps2 || rac_engine::splitview::active()) || rac_engine::devtune::f32("fly_ps2", 1.0) < 0.5 {
+		return None;
+	}
+	let p = devcam::pose()?;
+	*GAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pose::from_axes(eye, own[1].map(|x| -x), own[0]));
+	let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+	h.push_back((crate::cam3_hand::field(), p.eye));
+	if h.len() > 12 {
+		h.pop_front();
+	}
+	let [right, down, fwd] = p.axes();
+	Some(([fwd, right.map(|x| -x), down.map(|x| -x)], p.eye))
+}
+
+/// The game's picture with this eye was drawn from the free camera, in a field not long ago.
+pub fn handed(eye: [f32; 3]) -> bool {
+	let now = crate::cam3_hand::field();
+	HANDED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(n, h)| now.abs_diff(*n) <= 12 && (0..3).all(|i| (h[i] - eye[i]).abs() < 0.02))
+}
+
 /// Game thread, before a field: hold the field loop (frozen, no step asked).
 pub fn wait() -> bool {
 	devcam::wait()
@@ -128,6 +155,9 @@ impl Flight {
 
 	/// Window thread, a key press: true = the tools took it. `available` = the free camera may start (a world drawn, no menu).
 	pub fn press(&mut self, k: K, shift: bool, repeat: bool, available: bool) -> bool {
+		if rac_engine::splitview::active() && matches!(k, K::BracketLeft | K::BracketRight) {
+			return false; // they move the divider of the split view (F10); the wheel still sets the flying speed
+		}
 		devcam::key(BINDS, k, shift, repeat, available, here(), crate::planets::PLANETS.len())
 	}
 
@@ -162,7 +192,8 @@ impl Flight {
 
 	/// Once per redraw, after the shown view is final: the test feed, then the free camera's view (the shown one while it is off).
 	pub fn view(&mut self, shown: Option<View>, held: &HashSet<K>, field: u64) -> Option<View> {
-		let game = shown.as_ref().map(pose_of);
+		// With the free camera's pose in the game's hands the drawn view is not where the game's own camera stands (R goes back to that one).
+		let game = shown.as_ref().map(|v| GAME.lock().unwrap_or_else(|e| e.into_inner()).filter(|_| handed(v.eye)).unwrap_or_else(|| pose_of(v)));
 		if !feed_list().is_empty() {
 			devcam::feed(feed_list(), rac_engine::serve::rel(field), game, crate::ground::hero());
 		}
@@ -222,6 +253,13 @@ mod tests {
 				assert!((w.basis[i][j] - v.basis[i][j]).abs() < 1e-5, "{:?}", w.basis);
 			}
 		}
+	}
+
+	#[test]
+	fn the_game_gets_the_free_camera_s_rows() {
+		// Looking along +x, level: left is +y, up is +z, as in the follow camera's record.
+		let [right, down, fwd] = Pose { eye: [0.0; 3], yaw: 0.0, pitch: 0.0, hand: 1.0 }.axes();
+		assert_eq!((fwd, right.map(|x| 0.0 - x), down.map(|x| 0.0 - x)), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
 	}
 
 	#[test]

@@ -27,9 +27,9 @@ impl Encoded {
         queue.write_buffer(&commands,0,bytemuck::cast_slice(&args));
         Some(Self {commands,runs})
     }
-    pub(super) fn draw(&self,pass:&mut wgpu::RenderPass<'_>,mats:&[wgpu::BindGroup]) {
+    pub(super) fn draw(&self,pass:&mut wgpu::RenderPass<'_>,mats:&[crate::viewer::gpu::p5::residency::Page]) {
         for &(material,offset,count) in &self.runs {
-            pass.set_bind_group(1,&mats[material],&[]);
+            pass.set_bind_group(1,mats[material].bind(),&[]);
             pass.multi_draw_indexed_indirect(&self.commands,offset,count);
         }
     }

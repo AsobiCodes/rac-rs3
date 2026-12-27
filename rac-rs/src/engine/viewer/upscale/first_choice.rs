@@ -62,7 +62,7 @@ fn quality(card: &str, height: u32) -> u8 {
 }
 
 /// 3 = about an RTX 4080 or faster, 2 = about an RTX 4070, 1 = the rest and every unknown or laptop card.
-fn class(card: &str) -> u8 {
+pub(crate) fn class(card: &str) -> u8 {
 	let up = card.to_ascii_uppercase();
 	if up.contains("LAPTOP") || up.contains("MOBILE") {
 		return 1;

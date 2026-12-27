@@ -72,6 +72,10 @@ impl Sink<wgpu::Buffer, wgpu::Texture> for wgpu::Queue {
 /// Arenas with more capacity than this are trimmed once their frames are small again (see `trim`).
 const TRIM_ABOVE: usize = 8 << 20;
 mod hysteresis;
+#[cfg(any(feature = "scene-winner", test))]
+mod parallel;
+#[cfg(any(feature = "scene-winner", test))]
+pub(super) const TIE_STAGE_MIN: usize = 512 << 10;
 
 /// An arena that grew for one big frame (the props index rewrite at a layout change, a first-use texture, the 1.1 MB overlay fallback)
 /// keeps that capacity for as long as its list is recycled: with the current list, the one in flight and the spares that is three to
@@ -392,7 +396,7 @@ mod tests {
 
 	/// Records what reaches the "queue" and in which order, as (target, offset or mip, bytes).
 	#[derive(Default)]
-	struct Rec(RefCell<Vec<(u32, u64, Vec<u8>)>>);
+	pub(super) struct Rec(pub(super) RefCell<Vec<(u32, u64, Vec<u8>)>>);
 
 	impl Sink<u32, u32> for Rec {
 		fn buffer(&self, buf: &u32, offset: u64, data: &[u8]) {

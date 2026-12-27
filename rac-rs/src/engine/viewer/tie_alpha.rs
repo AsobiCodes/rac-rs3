@@ -14,6 +14,20 @@ pub(super) struct Slots {
     props: Vec<(u8,u8)> ,
 }
 
+/// Smallest and largest alpha of a picture and its levels. None: nothing known, or the whole range.
+pub(super) fn bounds(t:Option<&Texture>,chain:Option<&[Texture]>)->Option<(u8,u8)>{
+    let t=t?;
+    let (mut lo,mut hi)=(255u8,0u8);
+    for tex in std::iter::once(t).chain(chain.unwrap_or_default().iter()){
+        if tex.w==0 || tex.h==0 || tex.rgba.len()!=tex.w as usize*tex.h as usize{return None;}
+        for px in &tex.rgba {
+            lo=lo.min(px[3]); hi=hi.max(px[3]);
+            if lo==0 && hi==255{return None;}
+        }
+    }
+    Some((lo,hi))
+}
+
 impl Slots {
 	/// Authored levels are independent. Generated levels use averaging with
 	/// rounding (targets::mip_chain), which preserves any integral lower bound.
@@ -35,18 +49,13 @@ impl Slots {
 	}
 
     pub(super) fn prop(&mut self,slot:usize,t:Option<&Texture>,chain:Option<&[Texture]>){
-        if slot>=4096 {return;}
-        let Some(t)=t else{return};
-        let (mut lo,mut hi)=(255u8,0u8);
-        for tex in std::iter::once(t).chain(chain.unwrap_or_default().iter()){
-            if tex.w==0 || tex.h==0 || tex.rgba.len()!=tex.w as usize*tex.h as usize{return;}
-            for px in &tex.rgba {
-                lo=lo.min(px[3]); hi=hi.max(px[3]);
-                if lo==0 && hi==255{return;}
-            }
-        }
+        if slot<4096 {self.prop_bounds(slot,bounds(t,chain));}
+    }
+    /// `prop` with the bounds (`bounds`) already found.
+    pub(super) fn prop_bounds(&mut self,slot:usize,b:Option<(u8,u8)>){
+        let Some(b)=b.filter(|_|slot<4096) else{return};
         if slot>=self.props.len(){self.props.resize(slot+1,(0,255));}
-        self.props[slot]=(lo,hi);
+        self.props[slot]=b;
     }
     pub(super) fn bound(&self,slot:usize)->(u8,u8){self.props.get(slot).copied().unwrap_or((0,255))}
 	pub(super) fn forget(&mut self, slot: usize) {

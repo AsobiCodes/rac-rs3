@@ -4,6 +4,7 @@
 //! byte for byte what writing everything anew gives (tests at the end). RAC_TUNE moved_keep=0: everything anew in every picture, as before.
 use super::{IDENTITY, POS_LIMIT, TRI_LIMIT};
 use std::ops::Range;
+mod update;
 
 pub(super) const MAX: usize = 32;
 const GROUP: usize = 16384;
@@ -96,6 +97,9 @@ pub(super) struct Slot {
 /// The moving geometry of a picture while it is collected. `groups`: None = one mesh for all, else the groups and whether they have places of their own.
 pub(super) struct Out<'a> { pub pos: &'a mut Vec<[f32; 3]>, pub tri: &'a mut Vec<[u32; 3]>, pub groups: Option<(&'a mut Vec<Span>, bool)> }
 
+/// The other buffer after the swap. Its slots describe its own point ranges.
+pub(super) struct Snapshot<'a> { pub pos: &'a [[f32; 3]], pub slots: &'a [Slot] }
+
 fn pose(a: &[f64; 12], piece: &Piece) -> ([[f32; 3]; 3], [f32; 3], f32) {
 	let axes: [[f32; 3]; 3] = std::array::from_fn(|k| std::array::from_fn(|r| a[3 * k + r] as f32));
 	let origin = std::array::from_fn(|r| ((0..3).map(|k| a[3 * k + r] * piece.centre[k] as f64).sum::<f64>() + a[9 + r]) as f32);
@@ -119,13 +123,13 @@ fn wider(b: &mut ([f32; 3], [f32; 3]), points: &[[f32; 3]]) {
 
 /// The moved pieces at the front of the emptied buffer. `slots` = what this buffer still holds from the picture it was filled for. Gives the number
 /// of pieces that were written. `era` counts the sets of pieces.
-pub(super) fn follow(o: &mut Out<'_>, pieces: &[Piece], guests: impl Iterator<Item = (usize, Option<[f64; 12]>)>, era: u32, slots: &mut Vec<Slot>, keep: bool) -> usize {
+pub(super) fn follow(o: &mut Out<'_>, pieces: &[Piece], guests: impl Iterator<Item = (usize, Option<[f64; 12]>)>, era: u32, slots: &mut Vec<Slot>, keep: bool, previous: Option<Snapshot<'_>>) -> usize {
 	let want: Vec<(usize, [f64; 12])> = guests.filter_map(|(tie, at)| {
 		let i = pieces.binary_search_by_key(&tie, |p| p.tie).ok()?;
 		(!pieces[i].faces.is_empty()).then_some((i, at?))
 	}).collect();
 	if keep && slots.len() == want.len() && slots.iter().zip(&want).all(|(s, w)| s.era == era && s.tie == pieces[w.0].tie)
-		&& let Some(n) = again(o, pieces, &want, slots) { return n; }
+		&& let Some(n) = again(o, pieces, &want, slots, previous) { return n; }
 	o.pos.clear();
 	o.tri.clear();
 	slots.clear();
@@ -155,13 +159,13 @@ fn anew(o: &mut Out<'_>, piece: &Piece, at: &[f64; 12], era: u32) -> Slot {
 	s
 }
 /// The same pieces in the same order: only what has another place. None = something came in or fell out: all anew.
-fn again(o: &mut Out<'_>, pieces: &[Piece], want: &[(usize, [f64; 12])], slots: &mut [Slot]) -> Option<usize> {
+fn again(o: &mut Out<'_>, pieces: &[Piece], want: &[(usize, [f64; 12])], slots: &mut [Slot], previous: Option<Snapshot<'_>>) -> Option<usize> {
 	let (points, faces) = slots.last().map_or((0, 0), |s| (s.points.end, s.faces.end));
 	if o.pos.len() < points || o.tri.len() < faces { return None; }
 	o.pos.truncate(points);
 	o.tri.truncate(faces);
 	let (mut n, mut fresh) = (0, Vec::new());
-	for (s, (i, at)) in slots.iter_mut().zip(want) {
+	for (index, (s, (i, at))) in slots.iter_mut().zip(want).enumerate() {
 		let bits = at.map(f64::to_bits);
 		if s.at == bits { continue; }
 		if s.state == State::Full { s.at = bits; continue; } // no room for it, wherever it is
@@ -170,7 +174,11 @@ fn again(o: &mut Out<'_>, pieces: &[Piece], want: &[(usize, [f64; 12])], slots: 
 		let rows = turned(axes, scale);
 		let own = o.groups.as_ref().and_then(|g| placement(s.before, g.1, rows, origin));
 		if own.is_some() != s.own.is_some() { return None; }
-		if own.is_some() {
+		if let Some(last) = &previous {
+			// A failed update falls through to a full rebuild before any points are used.
+			let dst = &mut o.pos[s.points.clone()];
+			update::piece(s, dst, &pieces[*i], &rows, &origin, last.slots.get(index).map(|old| (old, last.pos)), bits)?;
+		} else if own.is_some() {
 			if !sound(&pieces[*i].points, &rows, &origin) { return None; }
 		} else {
 			fresh.clear();

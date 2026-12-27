@@ -3,17 +3,7 @@ use rac_formats::level::Texture;
 pub(super) fn upload(q:&crate::viewer::GatedQueue,bank:&wgpu::Texture,layer:u32,t:&Texture)->Option<()> {
     let (w,h)=(t.w as usize,t.h as usize);
     if w==0 || h==0 || w.checked_mul(h)?!=t.rgba.len() || layer>=bank.depth_or_array_layers(){return None;}
-    // [P88 MEMORY] On a small card the bank goes without its largest mips (upload.rs): those of this page are left out as well.
-    let skip=(512/bank.width().clamp(1,512)).ilog2();
-    let write=|k:u32,pixels:&[[u8;4]]| {
-        if k<skip {return;}
-        let n=512usize>>k;
-        q.write_texture(wgpu::TexelCopyTextureInfo{texture:bank,mip_level:k-skip,
-            origin:wgpu::Origin3d{x:0,y:0,z:layer},aspect:wgpu::TextureAspect::All},
-            bytemuck::cast_slice(pixels),wgpu::TexelCopyBufferLayout{
-                offset:0,bytes_per_row:Some(4*n as u32),rows_per_image:Some(n as u32)},
-            wgpu::Extent3d{width:n as u32,height:n as u32,depth_or_array_layers:1});
-    };
+    let write=|k:u32,pixels:&[[u8;4]]| put(q,bank,layer,k,pixels);
     let bytes=bytemuck::cast_slice(&t.rgba);
     if let Some(levels)=prepared::take(bytes,w,h) {
         for (k,v) in levels.iter().enumerate(){write(k as u32,v);}
@@ -22,8 +12,26 @@ pub(super) fn upload(q:&crate::viewer::GatedQueue,bank:&wgpu::Texture,layer:u32,
     }
     Some(())
 }
-pub(crate) use prepared::prepare;
+fn put(q:&crate::viewer::GatedQueue,bank:&wgpu::Texture,layer:u32,k:u32,pixels:&[[u8;4]]) {
+    // [P88 MEMORY] On a small card the bank goes without its largest mips (upload.rs): those of this page are left out as well.
+    let skip=(512/bank.width().clamp(1,512)).ilog2();
+    if k<skip {return;}
+    let n=512usize>>k;
+    q.write_texture(wgpu::TexelCopyTextureInfo{texture:bank,mip_level:k-skip,
+        origin:wgpu::Origin3d{x:0,y:0,z:layer},aspect:wgpu::TextureAspect::All},
+        bytemuck::cast_slice(pixels),wgpu::TexelCopyBufferLayout{
+            offset:0,bytes_per_row:Some(4*n as u32),rows_per_image:Some(n as u32)},
+        wgpu::Extent3d{width:n as u32,height:n as u32,depth_or_array_layers:1});
+}
+/// Levels that are made already (early.rs).
+pub(super) fn upload_levels(q:&crate::viewer::GatedQueue,bank:&wgpu::Texture,layer:u32,levels:&[Vec<[u8;4]>])->Option<()> {
+    if layer>=bank.depth_or_array_layers(){return None;}
+    for (k,v) in levels.iter().enumerate(){put(q,bank,layer,k as u32,v);}
+    Some(())
+}
+pub(crate) use prepared::{prepare, prepare_companion};
 mod prepared;
+pub(in crate::viewer) mod early;
 fn generate(src:&[[u8;4]],w:usize,h:usize,mut emit:impl FnMut(u32,&[[u8;4]])){
     use rayon::prelude::*;
     // [P89 PAGES] Larger than 512: the average of all texels that belong to the point, whatever the size (1254, 2048, 2560). Alpha is doubled first, so a half covered point stays half covered.

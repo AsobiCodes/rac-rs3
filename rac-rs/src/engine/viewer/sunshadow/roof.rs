@@ -42,6 +42,15 @@ pub(super) struct Roof {
 }
 
 impl Roof {
+	pub(super) fn retarget(&mut self, tex: &wgpu::Texture) {
+		self.view = tex.create_view(&wgpu::TextureViewDescriptor {
+			dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: LAYER,
+			array_layer_count: Some(1), ..Default::default()
+		});
+		self.ok = tex.width() >= N;
+		self.built = None;
+	}
+
 	pub(super) fn new(device: &wgpu::Device, ulayout: &wgpu::BindGroupLayout, tex: &wgpu::Texture) -> Roof {
 		let ok = tex.width() >= N && tex.height() >= N && tex.depth_or_array_layers() > LAYER;
 		let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: LAYER.min(tex.depth_or_array_layers() - 1), array_layer_count: Some(1), ..Default::default() });

@@ -129,7 +129,6 @@ fn take_world(g: &mut Gpu, shared: &Shared, on: &mut bool, water: &mut crate::wa
 		g.leave_level();
 		crate::serve::kept::gone();
 	}
-	if *on { g.shrink_level(); }
 	let Some((ready, upload, models)) = shared.native.lock().ok().and_then(|mut s| {
 		// The level in the renderer is not the tracker's any more (a new load started): no native world until the new one is in.
 		if !s.world_ok && s.world.is_none() {
@@ -143,6 +142,8 @@ fn take_world(g: &mut Gpu, shared: &Shared, on: &mut bool, water: &mut crate::wa
 		if upload.is_some() && s.live { *view = s.views.back().map(|(_, v)| *v); }
 		Some((w, upload, s.moby_level))
 	}) else {
+		// The map stays. Only then: a fault of a map that goes now must not end the game (`missing`).
+		if *on { g.shrink_level(); }
 		return;
 	};
 	if let Some(u) = &upload { u.installing(); } // [b159 P11a-1] the game waits for this install, however long it takes
@@ -263,7 +264,7 @@ impl App {
 		// [b16 M2] The cursor is free while the PC page or the retail Options page is up (the entry and the page are clicked).
 		self.grab.update(&g.window, grab_want(self.focused, self.hidden));
 		rac_engine::omni::input::note_captured(self.grab.active());
-		let available = self.world_on && self.view.is_some() && (!self.hidden || rac_engine::devcam::scripted()) && !self.shared.emu.load(Ordering::Relaxed); // [b73 D] a fed free camera flies in a hidden run
+		let available = self.world_on && self.view.is_some() && (!self.hidden || rac_engine::devcam::scripted()); // [b73 D] a fed free camera flies in a hidden run; with F1 the game draws the PS2 picture from it
 		let (b, s) = self.flight.poll(&mut self.held, &mut self.mouse, available, self.focused,
 			self.frozen || crate::host_screens_sub3::shown()); // [b17 F] menus read the standard layout
 		self.shared.pad.store(crate::input::pack(crate::upgrade::big::buttons(crate::upgrade::big::From::Window, b), s), Ordering::Relaxed);
@@ -349,8 +350,9 @@ impl App {
 		} else {
 			self.smooth.native(&self.shared, vfield, self.view, smooth_on && self.world_on && self.frame_overlay, !self.frozen && self.world_on && self.frame_overlay,display_step.map(|i|i as f32/3.)) // [b20 C] late look
 		};
+		let mut cut = false;
 		if !scenery && mode != crate::native::Picture::Gs {
-			crate::native::tie_frame(g, &self.shared, vfield, self.frozen);
+			crate::native::tie_frame(g, &self.shared, vfield, self.frozen, &mut cut);
 			g.reserved_lights = crate::dynlights::reserved_now(g.level as i32); // [b76 GX, G11] code-set light slots 12..15 (gold bolts)
 		}
 		g.set_retail_overlay_warp(warp);
@@ -414,14 +416,13 @@ impl App {
 		profile::lap(Phase::Hud);
 		rac_engine::viewer::set_complete_polys(rac_engine::devtune::f32("whole_polys", 1.) > 0.5); // our camera comes nearer to glass than the game's: whole clipped polygons, no wedge left out (as R&C1 / R&C2)
 		g.set_clip_view(cam.as_ref().map(|c| (c, sw / sh.max(1.0)))); // before the props: the shadow volumes are cut for this view
-		if !scenery && cam.is_some() {
-            crate::scene_draw::frame(g, &self.shared, self.coll.as_deref());
+		let mut shot = crate::first_picture::Draw::new(self.field, cut, cam.is_some() && !movie_up && !self.frozen);
+		if !scenery && let Some(c) = cam.as_ref() {
+			crate::scene_draw::frame(g, &self.shared, self.coll.as_deref(), &mut shot);
 			profile::lap(Phase::Props); // [R3W6] this field's mobies as props, [b17 A] plants
-			if let Some(c) = cam.as_ref() {
-				let smoke = self.orb.prepare(g, shown.as_ref(), &self.shared);
-				crate::fx_lights::frame(g, &self.shared, self.field, c, self.coll.as_deref(), &smoke);
-				self.orb.apply(g, &smoke);
-			}
+			let smoke = self.orb.prepare(g, shown.as_ref(), &self.shared);
+			crate::fx_lights::frame(g, &self.shared, self.field, c, self.coll.as_deref(), &smoke);
+			self.orb.apply(g, &smoke);
 		}
 		// [b18 S2] The Enhanced passes (Lighting Enhanced: sun shadows, AO, GI, fog, rays) run only over the world the engine draws (as
 		// R&C2's host/frame.rs); never set before, so `post_on` was false and no Enhanced pass ever ran on R&C3.
@@ -445,22 +446,7 @@ impl App {
             overlay: self.frame_overlay, show_layers, world: cam.is_some(), standalone: standalone && native,
         };
         page.finish(g, cam.as_ref(), &self.iso, capture && self.hidden, redraw_shot.map_or(0,|(_,i)|i), vfield);
-        let gate=&self.shared.first_world;
-        let before=(gate.candidate(self.field, cam.is_some(), self.frame_overlay)).then(||g.settled_presents());
-        let incomplete = page.incomplete(g, pic, pending_offer, self.pc.sight.opening())
-            || (cam.is_some() && !movie_up && !self.frozen && crate::first_picture::holds(self.field)); // [P89]
-        // [P91] The overwrite question of the slot page counts as seen only once its picture was really presented, in a window in use.
-        let asked = Some(crate::nm1_slots::offered()).filter(|&q| q != 0 && !incomplete && (self.hidden || g.window.has_focus()) && !crate::omni_pc::modal())
-            .map(|q| (q, g.settled_presents()));
-        crate::split_view::frame(g, self.field, shown.as_ref(), cam.as_ref().filter(|_| !movie_up), self.frozen, self.gs.beside.making()); // F10
-        let img = if incomplete {
-            if rac_engine::draw_gate::diagnostic() { eprintln!("handoff42 pending field={}", self.field); }
-            gate.skip(self.field);
-            None
-        } else { rac_engine::viewer::filmstrip::note(cam.as_ref(), self.field, crate::smooth::fraction()); g.draw(cam.as_ref().unwrap_or(&IDLE), capture) };
-        if before.is_some_and(|n|g.settled_presents()!=n) {gate.presented(self.field);}
-        gate.drew(self.field);
-        if let Some((q, _)) = asked.filter(|&(_, n)| g.settled_presents() != n) { crate::nm1_slots::presented(q); }
+		let img = self.present(page, shot, pic, pending_offer, shown.as_ref(), cam.as_ref(), capture);
 		if let (Some(p), Some(i)) = (qshot, img.as_ref()) { crate::quick_keep::save_png(p, i); }
 		if let (Some(field), Some(img), Some(shots)) = (saved.filter(|_| shot_capture), img.as_ref(), self.shots.as_ref()) {
 			shots.save_native(field, img);
@@ -470,15 +456,43 @@ impl App {
 		}
 		crate::upgrade::big::film(img.as_ref());
 		if mark { rac_engine::diag::shot(img); }
-		rac_engine::viewer::build_gate::frame(cam.is_some() && !self.frozen && !movie_up, self.field); // [P89]
+		self.end_picture(page, previous, display_step, saved);
+	}
+
+	fn present(&mut self, page: Presentation, shot: crate::first_picture::Draw, pic: crate::native::Picture,
+		pending_offer: bool, shown: Option<&crate::addrs::View>, cam: Option<&Camera>, capture: bool) -> Option<rac_engine::render::Image> {
+		let g = self.gpu.as_mut()?;
+        let gate=&self.shared.first_world;
+        let before=(gate.candidate(self.field, cam.is_some(), self.frame_overlay)).then(||g.settled_presents());
+        let incomplete = page.incomplete(g, pic, pending_offer, self.pc.sight.opening())
+            || shot.holds();
+        // [P91] The overwrite question of the slot page counts as seen only once its picture was really presented, in a window in use.
+        let asked = Some(crate::nm1_slots::offered()).filter(|&q| q != 0 && !incomplete && (self.hidden || g.window.has_focus()) && !crate::omni_pc::modal())
+            .map(|q| (q, g.settled_presents()));
+        crate::split_view::frame(g, self.field, shown, cam.filter(|_| !page.movie), self.frozen, self.gs.beside.making()); // F10
+        let img = if incomplete {
+            if rac_engine::draw_gate::diagnostic() { eprintln!("handoff42 pending field={}", self.field); }
+            gate.skip(self.field);
+            None
+        } else { rac_engine::viewer::filmstrip::note(cam, self.field, crate::smooth::fraction()); g.draw(cam.unwrap_or(&IDLE), capture) };
+        if before.is_some_and(|n|g.settled_presents()!=n) {gate.presented(self.field);}
+        gate.drew(self.field);
+        if let Some((q, _)) = asked.filter(|&(_, n)| g.settled_presents() != n) { crate::nm1_slots::presented(q); }
+		img
+	}
+
+	fn end_picture(&mut self, page: Presentation, previous: u64, display_step: Option<u32>, saved: Option<u64>) {
+		let Some(g) = self.gpu.as_ref() else { return };
+		let movie_up = page.movie;
+		rac_engine::viewer::build_gate::frame(page.world && !self.frozen && !movie_up, self.field); // [P89]
 		let after = crate::frame_metrics::finish(previous, self.field, self.world_on.then_some(g.level), self.frozen, movie_up);
 		let done=match display_step {
-            Some(0|1) if cam.is_some()=>None,
+            Some(0|1) if page.world=>None,
             Some(2)=>Some(self.field),
             _=>saved,
         };
         if let (Some(field), Some(c)) = (done, self.gs.capture.get()) { c.finish(field); }
-		if cam.is_none() && !movie_up { rac_engine::viewer::pace::page_rate(&g.window); } // [P89]
+		if !page.world && !movie_up { rac_engine::viewer::pace::page_rate(&g.window); } // [P89]
 		if !self.hidden { self.pace.wait(&g.window, g.config.present_mode == wgpu::PresentMode::Fifo, false); }
 		self.redraw.frame(&g.window, self.field);
 		crate::frame_metrics::mark_tail(after);
@@ -681,7 +695,7 @@ impl App {
 				let shift = self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight);
 				if event.state == ElementState::Pressed && self.flight.press(k, shift, event.repeat,
 					self.focused && self.world_on && self.view.is_some() && !self.frozen && !self.hidden
-					&& !self.shared.emu.load(Ordering::Relaxed) && !rac_engine::ui::is_open()
+					&& !rac_engine::ui::is_open()
 					&& !owner::current().captures_pointer() && !crate::modern_open::door_up()) { return; }
 			}
 		}

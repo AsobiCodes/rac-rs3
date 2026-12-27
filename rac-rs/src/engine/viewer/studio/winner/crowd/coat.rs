@@ -5,7 +5,7 @@ use super::{Crowd, EXTRA_V, Live, MobyClass, TintRun, backend};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 mod grow;
-use grow::Coat;
+pub(super) use grow::Coat;
 
 /// Points added to the pool for it, so that no other body loses its place.
 pub(super) const ROOM: usize = 262_144;
@@ -61,6 +61,7 @@ fn pack(v: &mut [f32; 16], normal: [f32; 3], way: [f32; 3], fall: f32) {
 }
 
 /// How the fur trails behind the way of each joint. Kept here and not in the shader, so that it is the same at every frame rate.
+#[derive(Clone)]
 pub(super) struct Worn {
 	at: Option<Instant>,
 	/// Joint, middle of its hair in the rest pose, that place in the last picture, its speed, the lean and the speed of the lean.

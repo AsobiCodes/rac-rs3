@@ -35,13 +35,9 @@ pub(super) fn presets()->&'static [UiPresetDef]{
     if running().is_some(){&NATIVE}else{&super::PRESETS}
 }
 
-// A named preset shortcut starts from the same table as the PC menu. This
-// alone performs no file I/O. Only normal changes to options save the profile.
-pub(crate) fn launch(o:&mut PcOptions){
-    let Ok(name)=std::env::var("RAC_GRAPHICS_PRESET")else{return;};
-    let Some(tier)=running()else{return;};
-    if ["low","medium","high"][tier as usize]!=name{return;}
-    let selected=&NATIVE[tier as usize];
+/// The rows of a preset into an options file that is not in use yet.
+pub(crate) fn set(o:&mut PcOptions,tier:usize)->&'static UiPresetDef{
+    let selected=&NATIVE[tier];
     for &(id,value) in selected.sets {
         match id{
             // The live setters use the running device. At startup initialize
@@ -54,6 +50,16 @@ pub(crate) fn launch(o:&mut PcOptions){
             }
         }
     }
+    selected
+}
+
+// A named preset shortcut starts from the same table as the PC menu. This
+// alone performs no file I/O. Only normal changes to options save the profile.
+pub(crate) fn launch(o:&mut PcOptions){
+    let Ok(name)=std::env::var("RAC_GRAPHICS_PRESET")else{return;};
+    let Some(tier)=running()else{return;};
+    if ["low","medium","high"][tier as usize]!=name{return;}
+    let selected=set(o,tier as usize);
     eprintln!("native preset: {name}, {} rows, scale {}%, PC lighting {}",selected.sets.len(),
         o.render_scale(),crate::opt_rows_light::lighting(o));
 }

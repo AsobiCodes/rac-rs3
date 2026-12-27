@@ -62,7 +62,7 @@ mod decoded;
 pub(crate) use decoded::prepare;
 pub fn texture_hash(t: &Texture) -> u64 {
     let data=bytemuck::cast_slice(&t.rgba);
-    decoded::lookup(data,t.w,t.h).unwrap_or_else(|| decoded::identity(data,t.w,t.h))
+    decoded::lookup(data,t.w,t.h).unwrap_or_else(|| decoded::kept(data,t.w,t.h))
 }
 
 /// Look up the original decoded texture before a texture pack replaces its image.

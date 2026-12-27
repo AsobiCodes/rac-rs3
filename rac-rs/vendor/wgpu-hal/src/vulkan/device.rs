@@ -778,11 +778,12 @@ impl super::Device {
                     crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
                 })?;
 
-                let spv = {
+                let mut spv = {
                     profiling::scope!("naga::spv::write_vec");
                     naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
                 }
                 .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                super::rac_ray_null::strip(self.shared.vendor_id, &mut spv);
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -1026,7 +1027,15 @@ impl crate::Device for super::Device {
                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
             })?;
 
-        let name = desc.label.unwrap_or("Unlabeled buffer");
+        let generated;
+        let name = match desc.label.filter(|s| !s.is_empty()) {
+            Some(label) => label,
+            None if desc.usage.contains(wgt::BufferUses::ACCELERATION_STRUCTURE_SCRATCH) => "ray build scratch",
+            None => {
+                generated = alloc::format!("{} buffer {:?}", super::rac_pools::owner(), desc.usage);
+                &generated
+            }
+        };
 
         if desc
             .usage
@@ -1196,7 +1205,16 @@ impl crate::Device for super::Device {
             unsafe { self.shared.raw.destroy_image(image.raw, None) };
         })?;
 
-        let name = desc.label.unwrap_or("Unlabeled texture");
+        let generated;
+        let name = match desc.label.filter(|s| !s.is_empty()) {
+            Some(label) => label,
+            None => {
+                generated = alloc::format!("{} {:?} {}x{}x{} {}x {:?}", super::rac_pools::owner(),
+                    desc.format, desc.size.width, desc.size.height, desc.size.depth_or_array_layers,
+                    desc.sample_count, desc.usage);
+                &generated
+            }
+        };
 
         let allocation = self
             .mem_allocator
@@ -1899,13 +1917,14 @@ impl crate::Device for super::Device {
                     };
                 }
                 let _rac = super::rac_split::clock(&super::rac_split::SPIRV);
-                let spv = naga::back::spv::write_vec(
+                let mut spv = naga::back::spv::write_vec(
                     &naga_shader.module,
                     &naga_shader.info,
                     &naga_options,
                     None,
                 )
                 .map_err(|e| crate::ShaderError::Compilation(format!("{e}")))?;
+                super::rac_ray_null::strip(self.shared.vendor_id, &mut spv);
                 super::ShaderModule::Raw(self.create_shader_module_impl(&spv, &desc.label)?)
             }
             crate::ShaderInput::SpirV(data) => {
@@ -2860,7 +2879,7 @@ impl crate::Device for super::Device {
 
             let name = desc
                 .label
-                .unwrap_or("Unlabeled acceleration structure buffer");
+                .unwrap_or("ray acceleration structure");
 
             let allocation = self
                 .mem_allocator

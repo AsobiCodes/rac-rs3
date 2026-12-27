@@ -159,8 +159,9 @@ impl Follow {
 		let level = c.mem.rd32(crate::addrs::CUR_LEVEL);
 		let m = &c.mem;
 		let key = (level, entry, rec);
-		// Follow block +0x60 is the current hero position at the feet.
-		let hero = crate::mouse_turn::vec3(&m.ram, b + 0x60)?;
+		// Follow block +0x60 is the hero's place for the game's own camera: its height stands still while he jumps.
+		let held = crate::mouse_turn::vec3(&m.ram, b + 0x60)?;
+		let hero = if rac_engine::devtune::f32("cam_feet", 1.) > 0.5 { real_feet(held, rd3(m, FEET), rd3(m, 0x1a_4ec0)) } else { held };
 		let retail = saved.unwrap_or_else(|| follow_pose(m, rec));
 		if !retail.rows.iter().chain([&retail.eye, &hero]).flatten().all(|v| v.is_finite()) { return None; }
 		if self.key != Some(key) {
@@ -190,7 +191,8 @@ impl Follow {
 		// Under water (hero state 0x33) and in rides the body leans while gravity stays straight down: the horizon stays level.
 		let steady = rac_engine::devtune::f32("cam_level", 1.) > 0.5;
 		let up = if steady { self.level.up((gravity != [0., 0., -1.]).then_some(body)) } else { body };
-		let airborne = self.last.is_some_and(|(n,h)| field == n+1 && vertical_step(hero,h,up).abs() > 0.12);
+		// Above the held height he is in a jump, at its slow top too.
+		let airborne = hero[2] - held[2] > 0.1 || self.last.is_some_and(|(n,h)| field == n+1 && vertical_step(hero,h,up).abs() > 0.12);
 		let cam = self.cam.get_or_insert_with(|| Cam::new(Config::new(rac_engine::field::field_dt(), 7.0)));
 		cam.set_cold(self.last.is_none());
 		cam.set_aim_on_walls(true);
@@ -239,6 +241,27 @@ impl Follow {
 		}
 		Some(())
 	}
+}
+
+/// The hero's feet (boot program data, the same word on every level).
+const FEET: u32 = 0x1a_4c60;
+
+/// The follow block's place with the height of his real feet. The block keeps the height of the take-off through a jump and leaps
+/// when he comes over higher ground: he left the picture at the top and the camera started inside the ledge. Another subject (a
+/// ride, a film) and a surface that turns gravity keep the block's own place. The engine's
+/// own rule of a jump (`modcam_pose` `follow`) then works as in R&C1 / R&C2, whose feet it always had.
+fn real_feet(held: V3, feet: V3, gravity: V3) -> V3 {
+	let his = gravity == [0., 0., -1.] && (feet[0] - held[0]).hypot(feet[1] - held[1]) < 1.5 && (feet[2] - held[2]).abs() < 8.0;
+	if his { [held[0], held[1], feet[2]] } else { held }
+}
+
+#[test]
+fn a_jump_moves_the_camera_and_another_subject_does_not() {
+	let (held, down) = ([384., 158., 79.], [0., 0., -1.]);
+	assert_eq!(real_feet(held, [384.1, 158., 82.], down), [384., 158., 82.]);
+	assert_eq!(real_feet(held, [390., 158., 82.], down), held);
+	assert_eq!(real_feet(held, [384., 158., 82.], [1., 0., 0.]), held);
+	assert_eq!(real_feet(held, [f32::NAN; 3], down), held);
 }
 
 // PAL quick 71 has an inverted follow focus, two metres along the smoothed
@@ -306,16 +329,22 @@ fn follow(c: &mut Cpu) -> bool {
 		// [b35 CAM4] Classic: retail's own camera; the mouse turn and the wheel zoom go on the block here, before retail's code runs.
 		let turned = crate::cam4_classic::before(&mut c.mem, b, field);
 		let zoomed = crate::c4_zoom::apply(&mut c.mem, b);
-		if !(turned || zoomed) {
+		if !(turned || zoomed || rac_engine::devcam::flying()) {
 			return false;
 		}
 		c.call(entry);
+		from_the_air(&mut c.mem, rec);
 		LAST.store(field.wrapping_add(1), Ordering::Relaxed);
 		return true;
 	}
 	// Never step the springs or spend an input twice for a second camera.
 	if STATE.lock().unwrap().as_ref().is_some_and(|s| s.last.is_some_and(|(n,_)| n == field)) {
-		return false;
+		if !rac_engine::devcam::flying() {
+			return false;
+		}
+		c.call(entry);
+		from_the_air(&mut c.mem, rec); // the field held_field.rs runs unseen
+		return true;
 	}
 	let saved = if rac_engine::serve::first(field) == 0 { saved_orbit(&c.mem, rec, b) } else { None };
 	c.call(entry);
@@ -323,7 +352,18 @@ fn follow(c: &mut Cpu) -> bool {
 	if st.get_or_insert_with(Follow::default).update(c, entry, rec, b, field, saved).is_some() {
 		LAST.store(field.wrapping_add(1), Ordering::Relaxed);
 	}
+	from_the_air(&mut c.mem, rec);
 	true
+}
+
+/// The free camera flies with the PS2 picture beside or alone: the game draws from there (director.rs `hand`).
+fn from_the_air(m: &mut Mem, rec: u32) {
+	let own = follow_pose(m, rec);
+	if let Some((rows, eye)) = crate::director::hand(own.eye, own.rows, crate::ps2_view::on()) {
+		for (a, v) in ROWS.into_iter().zip(rows.into_iter().chain([eye])) {
+			wr3(m, rec + a, v);
+		}
+	}
 }
 
 #[cfg(test)]

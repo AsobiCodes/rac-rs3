@@ -68,7 +68,7 @@ fn plan(data: &Path, o: &HashMap<String, String>, there: &dyn Fn(&str) -> bool) 
 		put("RAC3_UI_DRAW_GATE", "0");
 		put("RAC3_HUD_DRAW_GATE", "0");
 	}
-	put("RAC_LIQUID_RT", if opt("p30rt") == "off" { "0" } else { "1" });
+	put("RAC_LIQUID_RT", "1");
 	// Old files may say `p30quality=1` / `3` or `p30optimized=off` (the scenery before the packets): no row could take that back.
 	put("RAC_STUDIO_QUALITY", "2");
 	// The folders.
@@ -137,7 +137,9 @@ pub fn apply(args: usize) -> Result<(), String> {
 	sets.push(("RAC_GSGPU_CACHEDIR".into(), i.root.join("generated").join("shaders").into_os_string()));
 	// [P85 FIRST START] The packs come while the game (or `--prepare`) already runs. With the look folder there, every switch is set as in the
 	// finished install: a switch that comes later would change the shader texts and so make the shaders built so far worthless.
-	let (options, there) = (install_data::player_options(&player, FIRST), |f: &str| i.data.join(f).is_dir());
+	// The graphics preset the card can carry: a new player's file, and once in the file of who already plays.
+	let first = crate::first_card::start(&player, FIRST);
+	let (options, there) = (install_data::player_options(&player, &first), |f: &str| i.data.join(f).is_dir());
 	let (_, missing) = plan(&i.data, &options, &there);
 	let (more, _) = plan(&i.data, &options, &|f| there(LOOK) || there(f));
 	sets.extend(more);

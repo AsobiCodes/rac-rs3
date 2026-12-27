@@ -5,6 +5,8 @@ use rac_formats::level::Texture;
 pub(in crate::viewer) mod action;
 mod detail;
 mod detail_key;
+mod equal;
+pub use equal::equal_bindings;
 pub mod ahead;
 pub mod body_page;
 mod casting;

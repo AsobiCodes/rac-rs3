@@ -62,6 +62,19 @@ pub(crate) fn driver_of(name: &str) -> Option<&'static str> {
 	list().iter().find(|c| c.name == name).map(|c| c.driver.as_str())
 }
 
+/// The memory of that card in MB.
+pub(crate) fn preferred_mb() -> Option<u64> {
+	list();
+	MEMORY.get().copied()
+}
+static MEMORY: OnceLock<u64> = OnceLock::new();
+/// The name of that card.
+pub(crate) fn preferred_name() -> Option<&'static str> {
+	list();
+	NAME.get().map(String::as_str)
+}
+static NAME: OnceLock<String> = OnceLock::new();
+
 fn enumerate() -> Result<Vec<DxCard>, String> {
 	use windows::Win32::Graphics::Dxgi::*;
 	use windows::core::Interface;
@@ -84,7 +97,9 @@ fn enumerate() -> Result<Vec<DxCard>, String> {
 		if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
 			continue;
 		}
+		let _ = MEMORY.set(d.DedicatedVideoMemory as u64 >> 20); // the first one stays
 		let n = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+		let _ = NAME.set(String::from_utf16_lossy(&d.Description[..n]));
 		let driver = unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.map(driver_string).unwrap_or_default();
 		out.push(DxCard { name: String::from_utf16_lossy(&d.Description[..n]), vendor: d.VendorId, driver });
 	}

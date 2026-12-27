@@ -302,7 +302,7 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 pub(in crate::viewer) struct Omni {
-	atlas: wgpu::TextureView,
+	pub(super) atlas: wgpu::TextureView,
 	ubuf: Vec<wgpu::Buffer>,
 	ubind: Vec<wgpu::BindGroup>,
 	scratch: Scratch,

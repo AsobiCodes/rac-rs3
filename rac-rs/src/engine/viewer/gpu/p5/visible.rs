@@ -125,23 +125,25 @@ impl Batch5 {
     fn issue(&self, pass: &mut wgpu::RenderPass<'_>, list: &[Command], indirect: Option<&indirect::Encoded>, gpu:bool) {
         let stream=self.driven.as_ref().filter(|_|gpu);
         if stream.is_none() && list.is_empty() { return; }
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.set_vertex_buffer(1, self.instances.slice(..));
-        pass.set_vertex_buffer(2, self.calibration.gpu.slice(..));
-        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        if let Some(stream)=stream {stream.issue(pass,&self.mats);return;}
-        if let Some(draws)=indirect {
-            draws.draw(pass,&self.mats);
-            return;
-        }
-        let mut active = usize::MAX;
-        for cmd in list {
-            if active != cmd.material {
-                pass.set_bind_group(1, &self.mats[cmd.material], &[]);
-                active = cmd.material;
+        self.geometry.with(stream.is_some() || indirect.is_some(), list.iter().map(|c| &c.indices), |mesh| {
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_vertex_buffer(1, self.instances.slice(..));
+            pass.set_vertex_buffer(2, self.calibration.gpu.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if let Some(stream)=stream {stream.issue(pass,&self.mats);return;}
+            if let Some(draws)=indirect {
+                draws.draw(pass,&self.mats);
+                return;
             }
-            pass.draw_indexed(cmd.indices.clone(), 0, cmd.instances.clone());
-        }
+            let mut active = usize::MAX;
+            for cmd in list {
+                if active != cmd.material {
+                    pass.set_bind_group(1, self.mats[cmd.material].bind(), &[]);
+                    active = cmd.material;
+                }
+                pass.draw_indexed(mesh.range(&cmd.indices), 0, cmd.instances.clone());
+            }
+        });
     }
 }
 

@@ -213,7 +213,41 @@ fn stage_overlay(r: &Run, shared: &Shared, ram: &[u8], field: u64, overlay: bool
     }
 }
 
+fn send_picture(r: &Run, shared: &Shared, tx: &SyncSender<FieldIn>, fi: FieldIn, ps2: bool, held: bool, guarded: bool) -> bool {
+	let field = fi.field;
+	let has_picture = !fi.jobs.is_empty();
+	if ps2 && has_picture { shared.first_world.seen(); }
+	let first = fi.overlay && r.state.is_some() && has_picture && !held;
+	let publish = || if guarded { publish_field(tx, fi, shared, r) } else { tx.send(fi).is_ok() };
+	// Only a picture can acknowledge a presentation.
+	if first { shared.first_world.send(shared, field, publish) } else { publish() }
+}
+
+struct FormRun(u64);
+
+impl FormRun {
+	fn begin() -> Self {
+		rac_engine::viewer::studio::ahead::shot::cancel_regular();
+		Self(rac_engine::serve::generation())
+	}
+
+	fn check(&mut self) {
+		let generation = rac_engine::serve::generation();
+		if self.0 != generation {
+			rac_engine::viewer::studio::ahead::shot::cancel_regular();
+			self.0 = generation;
+		}
+	}
+}
+
+impl Drop for FormRun {
+	fn drop(&mut self) {
+		rac_engine::viewer::studio::ahead::shot::cancel_regular();
+	}
+}
+
 fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
+	let mut forms = FormRun::begin();
 	crate::split_view::boot();
 	let Some((mut m, rx)) = start(r) else {return};
 	let sh = shared.clone();
@@ -235,6 +269,7 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 	let (mut field, mut last, mut qsave) = (rac_engine::serve::run_base(), r.fields, crate::states::SaveGate::default());
 	let (mut unwind_wait, mut travel) = (0u32, crate::travel::Travel::from_env());
 	let mut p4 = crate::p4::P4::new();
+	let mut still = crate::held_field::Held::default();
 	// The longest field so far (seconds, its number): a stop by the field timeout is told from a slow field by it.
 	let mut longest = (0f64, 0u64);
 	let mut quit_gate = crate::quit::QuitGate::default();
@@ -242,7 +277,13 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 		c4fp: Default::default(), wkeys: Default::default(), dash: Default::default() };
 	let jobs_in = crate::native_hud::Jobs::new(rx);
 	while !shared.quit.load(Ordering::Relaxed) && (last == 0 || field < last || crate::serve::more(field, &mut last, &mut controls, r, shared)) {
-		if !shared.quit_req.load(Ordering::Relaxed) && crate::director::wait() { std::thread::sleep(Duration::from_millis(4)); next=Instant::now(); continue; }
+		forms.check();
+		crate::held_field::feed(field);
+		// Held (Debug mode, P). Not while a save is asked for: it is made at the end of a field that counts (F5, a lost graphics card).
+		let again = !shared.quit_req.load(Ordering::Relaxed) && !shared.save_req.load(Ordering::Relaxed) && !qsave.waiting() && crate::director::wait();
+		if !again { still.over(&mut m); }
+		else if !still.again(&m, shared.emu.load(Ordering::Relaxed)) { std::thread::sleep(Duration::from_millis(4)); next=Instant::now(); continue; }
+		if again && let Err(e) = still.build(&mut m, field, &jobs_in, tracker.as_ref(), shared) { eprintln!("rac3-play: held field {field}: {e}"); break; }
 		crate::hang_phase::PHASE.set(crate::hang_phase::PRE); // [b76 SY]
 		let tick = rac_engine::diag::on().then(Instant::now);
 		let ps2 = crate::ps2_view::field(shared, field + 1); // F1, before the retail UI's lock of this field
@@ -285,7 +326,7 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 		}
 		field += 1;
         let cpu: &mut ee_oracle::cpu::Cpu = &mut m.cpu;
-        crate::pc_save::observe(&mut cpu.mc, &cpu.mem.ram, field, native);
+        if !again { crate::pc_save::observe(&mut cpu.mc, &cpu.mem.ram, field, native); }
 		crate::orbit_passage::finish(&m.cpu.mem.ram, field);
         crate::retail_ui::end(&m.cpu.mem.ram, field);
         if crate::pause_root::draw::enabled() && !crate::retail_ui::locked(field) {
@@ -293,8 +334,9 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
         }
 		beat.field(field);
 		shared.field.store(field, Ordering::Relaxed);
-		let ready = tracker.as_mut().is_some_and(|t| t.track(field, &m.cpu.mem.ram, m.cpu.g(28) as u32, shared));
-		if let Some(a) = audio.as_mut() {
+		let ready = tracker.as_mut().is_some_and(|t| t.track(field, if again { still.ram() } else { &m.cpu.mem.ram }, m.cpu.g(28) as u32, shared));
+		if again { let _ = rac_engine::spumix::drain(&mut m); }
+		else if let Some(a) = audio.as_mut() {
 			let b = crate::nm1_hush::hushed(rac_engine::spumix::drain(&mut m)); // [b33 NM1] retail's bank sounds dropped under a native page
 			rac_engine::spumix::field(a, b); // [b159 R4-2] attach + push, shared by every pack
 			crate::nm1_hush::bank::drain(&m, a); // R3 menu samples from the loaded 989snd bank
@@ -306,17 +348,19 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 			m.cpu.rec_unwind = true;
 		}
 		// Find-out runs: RAC3_TRAVEL asks the level code for another level (travel.rs).
+		if !again { // the game's time stands: nothing of ours that counts it
 		travel.field(&mut m, field);
 		p4.field(&mut m, field); // [b24 P4] fast travel / debug mode / probe (p4.rs)
 		crate::ach::field(&m.cpu.mem.ram, field); // [b25 A] achievements (ach.rs)
 		crate::upgrade::field(&m.cpu.mem.ram, field, audio.as_mut(), &shared.quit); // [b71 A] weapon upgrade reveal: a V rise starts it, the game holds while it plays
 		crate::mods_omni::tick(&mut m.cpu); // [b32 OM] events + the mods' on_frame (inert without mods)
 		crate::ls_timer::field(&m.cpu.mem.ram, field); crate::ammo_max::field(&mut m.cpu.mem.ram[..], field); crate::god_mode::field(&mut m.cpu.mem.ram[..]); // [b30 LS] speedrun timer / splits, Ammo Max
+		}
 		if log && field % 250 == 0 {
 			eprintln!("rac3-play: field {field} at {:.1}s pc {:08x} icount {} longest field {:.2} s at {}", t0.elapsed().as_secs_f64(), m.cpu.pc, m.cpu.icount, longest.0, longest.1);
 		}
 		// [R3Q] F5 / RAC3_QSAVE_AT: a quick save of this field's end; the GS pipe is asked before the field is sent.
-		if qsave.poll(shared.save_req.swap(false, Ordering::Relaxed) || crate::states::save_at() == Some(field), m.cpu.mc.busy(), field) {
+		if !again && qsave.poll(shared.save_req.swap(false, Ordering::Relaxed) || crate::states::save_at() == Some(field), m.cpu.mc.busy(), field) {
 			crate::states::save(&mut m, field, &r.gs);
 		}
 		let overlay = pic == crate::native::Picture::Native && !ps2 && ready && shared.native_live.load(Ordering::Acquire) && tracker.as_ref().is_some_and(|t| t.live())
@@ -337,27 +381,23 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 		if film_hud { r.gs.software_hud_through(fi.field); }
 		let send = tick.map(|_| Instant::now());
         let guarded = crate::shared::review_waits();
-        let has_picture = !fi.jobs.is_empty();
-        if ps2 && has_picture { shared.first_world.seen(); }
-        let publish = || if guarded { publish_field(&tx, fi, shared, r) } else { tx.send(fi).is_ok() };
-        // Restoring in a movie or part-way through a draw can yield no image
-        // on the first field. Only a picture can acknowledge a presentation.
-        let sent = if overlay && r.state.is_some() && has_picture && !held {
-            shared.first_world.send(shared,field,publish)
-        } else {publish()};
-        if !sent {
-			break;
-		}
+		if !send_picture(r, shared, &tx, fi, ps2, held, guarded) { break; }
 		crate::frame_metrics::game(tick, tf, frame_end, send);
 		if !capture_ready(field, shared, r, guarded) {
 			eprintln!("rac3-play: capture timed out on field {field}");
 			break;
 		}
 		if stop_after(field, shared, &mut quit_gate, &m) { break; }
+		if again { still.back(&mut m, ps2); }
 		if !fast {
 			crate::load_pace::pace(&mut next, field, field_time());
 		}
 	}
+	drop(forms);
+	finish_run(r, &m, log, field, t0, longest);
+}
+
+fn finish_run(r: &Run, m: &Machine, log: bool, field: u64, t0: Instant, longest: (f64, u64)) {
 	// Find-out runs: the console's main memory at the end of the run (RAC3_DUMP=file).
 	dump_ram(&m.cpu.mem.ram);
 	if log { crate::code_sites::report(); }

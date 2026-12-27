@@ -8,10 +8,12 @@ impl Gpu {
 		SceneCtx { charts: self.waterfx.flow_textures().map(|(v, s)| (v.clone(), s.clone())), studio_level: std::cell::Cell::new(usize::MAX), device: self.device.clone(), queue: GatedQueue::immediate(self.queue.sync().clone()), sampler: self.sampler.clone(), wrap_samplers: self.wrap_samplers.clone(), tex_layout: self.tex_layout.clone(), tex_log: std::cell::RefCell::new(None), repl: Default::default(), repl_pending: Default::default(), repl_cap: Default::default(), repl_origs: Default::default(), orig_on: Default::default(), extra_origs: Default::default(), bindless_layout: self.bindless.as_ref().map(|b| b.layout.clone()), paced: false }
 	}
 
+	#[track_caller]
 	pub fn upload(&self, t: Option<&Texture>, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
 		self.ctx().upload(t, sampler)
 	}
 
+	#[track_caller]
 	pub fn upload_texture(&self, t: Option<&Texture>) -> wgpu::BindGroup {
 		self.ctx().upload_texture(t)
 	}
@@ -20,6 +22,7 @@ impl Gpu {
 		self.ctx().upload_chain(chain, sampler)
 	}
 
+	#[track_caller]
 	pub(in crate::viewer) fn batch(&self, meshes: &[&Mesh], colours: Option<&[Vec<[f32; 4]>]>, ordered: bool, textures: &HashMap<u32, Texture>, bind: &mut Vec<wgpu::BindGroup>, slots: &mut HashMap<u32, usize>) -> (Batch, [f32; 3], [f32; 3], Vec<Vertex>) {
 		self.ctx().batch(meshes, colours, ordered, textures, bind, slots)
 	}
@@ -207,6 +210,17 @@ pub fn register_runtime_chain(key: u32, chain: Option<Vec<Texture>>) {
 	}
 }
 
+/// A moved texture must sample the same pixels at every distance.
+pub fn same_runtime_levels(a: u32, b: u32) -> bool {
+	let Ok(chains) = RUNTIME_CHAINS.lock() else { return false };
+	let Some(m) = chains.as_ref() else { return true };
+	match (m.get(&a), m.get(&b)) {
+		(None, None) => true,
+		(Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| p.w == q.w && p.h == q.h && p.rgba == q.rgba),
+		_ => false,
+	}
+}
+
 /// Does face key `key` draw with a moby texture's TEX1 K level choice (the moby key group, or a key with a run-time chain)?
 pub(super) fn k_slot(key: u32) -> bool {
 	(key & crate::mobies::KEY_MASK) >> 16 == 1 || RUNTIME_CHAINS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&(key & crate::mobies::KEY_MASK)))
@@ -296,50 +310,37 @@ impl SceneCtx {
 		}
 	}
 
+	#[track_caller]
 	pub(in crate::viewer) fn upload_texture(&self, t: Option<&Texture>) -> wgpu::BindGroup {
 		self.upload(t, &self.sampler)
 	}
 
+	#[track_caller]
 	pub(in crate::viewer) fn upload(&self, t: Option<&Texture>, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
+		self.upload_mips(t, sampler, None)
+	}
+
+	/// `upload` with the smaller levels (`mip_chain`) already made.
+	#[track_caller]
+	pub(in crate::viewer) fn upload_mips(&self, t: Option<&Texture>, sampler: &wgpu::Sampler, mips: Option<Vec<(u32, u32, Vec<[u8; 4]>)>>) -> wgpu::BindGroup {
 		let fallback = Texture { w: 1, h: 1, rgba: vec![[200, 0, 200, 255]] };
 		let t = t.unwrap_or(&fallback);
 		let size = wgpu::Extent3d { width: t.w as u32, height: t.h as u32, depth_or_array_layers: 1 };
 		// Mipmaps for the scene sampler only (HUD art is drawn near 1:1 with `nearest`).
-		let mips = if *sampler == self.sampler { mip_chain(t) } else { Vec::new() };
-		let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-			label: None, // effects keep some over the levels: what a level load makes is known by its thread (vram_stores.rs)
-			size,
-			mip_level_count: 1 + mips.len() as u32,
-			sample_count: 1,
-			dimension: wgpu::TextureDimension::D2,
-			format: wgpu::TextureFormat::Rgba8Unorm,
-			usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-			view_formats: &[],
-		});
-		self.queue.write_texture(
-			tex.as_image_copy(),
-			bytemuck::cast_slice(&t.rgba),
-			wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.w as u32 * 4), rows_per_image: Some(t.h as u32) },
-			size,
-		);
-		for (i, (w, h, px)) in mips.iter().enumerate() {
-			self.queue.write_texture(
-				wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: i as u32 + 1, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-				bytemuck::cast_slice(px),
-				wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(*h) },
-				wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
-			);
-		}
-		tex_pace(t.rgba.len() * 4 * 4 / 3);
-		let view = tex.create_view(&Default::default());
-		let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: None,
-			layout: &self.tex_layout,
-			entries: &[
-				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-			],
-		});
+		let mips = if *sampler == self.sampler { mips.unwrap_or_else(|| mip_chain(t)) } else { Vec::new() };
+		let site = std::panic::Location::caller();
+		let file = site.file().rsplit(['/', '\\']).next().unwrap_or("scene");
+		let label = match file {
+			"pack_feed.rs" => "runtime material slots".into(),
+			"props_layout.rs" => "actor materials".into(),
+			"residency.rs" => "P5 colour".into(),
+			"hud_art.rs" => "HUD art".into(),
+			"layer_fx.rs" => "live effect layers".into(),
+			"metal.rs" => "metal reflections".into(),
+			"scene_build.rs" => format!("scene materials at {file}:{}", site.line()),
+			_ => format!("RGBA8 {file}:{}", site.line()),
+		};
+		let (bind, view) = Self::rgba(&self.device, &self.queue, &self.tex_layout, sampler, t, size, mips, &label);
 		// bindless.rs: `load_scene` collects the views of the scene's slots (any sampler: the array shader picks the shrub wrap
 		// sampler itself; a missing view turned the array path off on levels with clamped shrub materials).
 		if let Some(log) = self.tex_log.borrow_mut().as_mut() {
@@ -348,15 +349,60 @@ impl SceneCtx {
 		bind
 	}
 
+	pub(super) fn rgba(device: &wgpu::Device, queue: &GatedQueue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, t: &Texture, size: wgpu::Extent3d, mips: Vec<(u32, u32, Vec<[u8; 4]>)>, label: &str) -> (wgpu::BindGroup, wgpu::TextureView) {
+		let tex = device.create_texture(&wgpu::TextureDescriptor {
+			label: Some(label),
+			size,
+			mip_level_count: 1 + mips.len() as u32,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: wgpu::TextureFormat::Rgba8Unorm,
+			usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+			view_formats: &[],
+		});
+		queue.write_texture(
+			tex.as_image_copy(),
+			bytemuck::cast_slice(&t.rgba),
+			wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.w as u32 * 4), rows_per_image: Some(t.h as u32) },
+			size,
+		);
+		for (i, (w, h, px)) in mips.iter().enumerate() {
+			queue.write_texture(
+				wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: i as u32 + 1, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+				bytemuck::cast_slice(px),
+				wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(*h) },
+				wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
+			);
+		}
+		tex_pace(t.rgba.len() * 4 * 4 / 3);
+		let view = tex.create_view(&Default::default());
+		let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: None,
+			layout,
+			entries: &[
+				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+			],
+		});
+		(bind, view)
+	}
+
 	/// Faces grouped by texture (sorted by key), or in mesh order when `ordered` (sky shells blend in
 	/// sequence). `colours` gives per-mesh vertex colours; otherwise white.
+	#[track_caller]
 	pub(in crate::viewer) fn batch(&self, meshes: &[&Mesh], colours: Option<&[Vec<[f32; 4]>]>, ordered: bool, textures: &HashMap<u32, Texture>, bind: &mut Vec<wgpu::BindGroup>, slots: &mut HashMap<u32, usize>) -> (Batch, [f32; 3], [f32; 3], Vec<Vertex>) {
 		self.batch_spare(meshes, colours, ordered, textures, bind, slots, (0, 0))
 	}
 
 	/// `batch` with buffers `spare` (vertices, indices) larger than the data: the prop slots append grown retail pools
 	/// there (`append_props`).
+	#[track_caller]
 	pub(super) fn batch_spare(&self, meshes: &[&Mesh], colours: Option<&[Vec<[f32; 4]>]>, ordered: bool, textures: &HashMap<u32, Texture>, bind: &mut Vec<wgpu::BindGroup>, slots: &mut HashMap<u32, usize>, spare: (usize, usize)) -> (Batch, [f32; 3], [f32; 3], Vec<Vertex>) {
+		self.batch_data(meshes, colours, ordered, textures, bind, slots, spare, None)
+	}
+
+	#[track_caller]
+	pub(super) fn batch_data(&self, meshes: &[&Mesh], colours: Option<&[Vec<[f32; 4]>]>, ordered: bool, textures: &HashMap<u32, Texture>, bind: &mut Vec<wgpu::BindGroup>, slots: &mut HashMap<u32, usize>, spare: (usize, usize), world: Option<&mut Option<Vec<u32>>>) -> (Batch, [f32; 3], [f32; 3], Vec<Vertex>) {
 		// [PC] perf: the props batch (`spare` > 0) is returned as `Scene::props_model`, which `append_props` extends: room
 		// for a quarter more vertices, so a pool growth (a respawn adds ~15 %) appends in place instead of copying the whole array
 		// (130 MB, ~20 ms on the render thread). The room is address space until it is written.
@@ -409,10 +455,15 @@ impl SceneCtx {
 			indices.extend(idx);
 		}
 		if spare.0 > 0 { crate::loadlog::say(|| "bs: draws+indices".into()); }
-		let vbuf = sized_buffer(&self.device, "vertices", (verts.len() + spare.0) * std::mem::size_of::<Vertex>(), wgpu::BufferUsages::VERTEX);
-		self.wb(&vbuf, 0, bytemuck::cast_slice(&verts));
+		let names = if world.is_some() { ("world vertices", "world indices") }
+			else if spare.0 > 0 { ("actor vertices", "actor indices") }
+			else { ("vertices", "indices") };
+		let packed = world.and_then(|out| super::world_vertices::pack(self.studio_level.get(), &verts, &mut indices, out));
+		let upload = packed.as_deref().unwrap_or(&verts);
+		let vbuf = sized_buffer(&self.device, names.0, (upload.len() + spare.0) * std::mem::size_of::<Vertex>(), wgpu::BufferUsages::VERTEX);
+		self.wb(&vbuf, 0, bytemuck::cast_slice(upload));
 		if spare.0 > 0 { crate::loadlog::say(|| format!("bs: vbuf written ({} verts)", verts.len())); }
-		let ibuf = sized_buffer(&self.device, "indices", (indices.len() + spare.1) * 4, wgpu::BufferUsages::INDEX);
+		let ibuf = sized_buffer(&self.device, names.1, (indices.len() + spare.1) * 4, wgpu::BufferUsages::INDEX);
 		self.wb(&ibuf, 0, bytemuck::cast_slice(&indices));
 		(Batch { vbuf, ibuf, draws }, lo, hi, verts)
 	}
@@ -422,7 +473,7 @@ impl SceneCtx {
 	pub(in crate::viewer) fn upload_chain(&self, chain: &[Texture], sampler: &wgpu::Sampler) -> wgpu::BindGroup {
 		let t = &chain[0];
 		let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-			label: Some("of-level texture"),
+			label: Some("of-level authored mip chains"),
 			size: wgpu::Extent3d { width: t.w as u32, height: t.h as u32, depth_or_array_layers: 1 },
 			mip_level_count: chain.len() as u32,
 			sample_count: 1,
@@ -461,7 +512,8 @@ impl SceneCtx {
 	/// meshes, but every mesh keeps its own draws, one per (mesh, texture) in ascending texture key, in mesh order. Returns
 	/// the batch (its `draws` are that static list), the bounds, the vertices as uploaded, and per mesh its range in
 	/// `draws` and its vertex range.
-	pub(in crate::viewer) fn batch_instances(&self, meshes: &[&Mesh], textures: &HashMap<u32, Texture>, bind: &mut Vec<wgpu::BindGroup>, slots: &mut HashMap<u32, usize>, terrain: Option<&TerrainRule>, shrub_chains: &[Option<Vec<Texture>>], mut alpha: Option<&mut crate::viewer::tie_alpha::Slots>, extra: wgpu::BufferUsages) -> (Batch, [f32; 3], [f32; 3], Vec<Vertex>, Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>) {
+	#[track_caller]
+	pub(in crate::viewer) fn batch_instances(&self, meshes: &[&Mesh], textures: &HashMap<u32, Texture>, bind: &mut Vec<wgpu::BindGroup>, slots: &mut HashMap<u32, usize>, terrain: Option<&TerrainRule>, shrub_chains: &[Option<Vec<Texture>>], mut alpha: Option<&mut crate::viewer::tie_alpha::Slots>, extra: wgpu::BufferUsages, ties: bool) -> (Batch, [f32; 3], [f32; 3], Vec<Vertex>, Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>) {
 		let mut verts: Vec<Vertex> = Vec::new();
 		let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
 		// [PC] buffer_fit.rs: a batch over the device's buffer limit keeps the leading meshes that fit (the others get empty ranges).
@@ -522,9 +574,15 @@ impl SceneCtx {
 			}
 		}
 		if crate::loadlog::on() { crate::loadlog::say(|| format!("gpu: instance batch {} meshes, {} vertices ({} MB), {} indices, max {} per mesh", all, verts.len(), verts.len() * std::mem::size_of::<Vertex>() >> 20, indices.len(), counts.iter().map(|c| c.0).max().unwrap_or(0))); }
-		let vbuf = buffer(&self.device, "instance vertices", bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX | extra);
-		self.wb(&vbuf, 0, bytemuck::cast_slice(&verts));
-		let ibuf = buffer(&self.device, "instance indices", bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX);
+		let names = if ties { ("tie vertices", "tie indices") }
+			else if terrain.is_some() { ("terrain LOD vertices", "terrain LOD indices") }
+			else { ("shrub vertices", "shrub indices") };
+		let vbuf = buffer(&self.device, names.0, bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX | extra);
+		// The tie batch writes all vertices after copying the near LOD's light.
+		if !ties || crate::devtune::f32("vram_tie_write", 0.) <= 0.5 {
+			self.wb(&vbuf, 0, bytemuck::cast_slice(&verts));
+		}
+		let ibuf = buffer(&self.device, names.1, bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX);
 		self.wb(&ibuf, 0, bytemuck::cast_slice(&indices));
 		(Batch { vbuf, ibuf, draws }, lo, hi, verts, ranges)
 	}

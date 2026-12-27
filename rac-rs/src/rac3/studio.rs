@@ -60,12 +60,12 @@ pub(super) fn form(cast:&mut studio::Casting, unit:u32, base:&mut MobyClass)->Op
 		|| base.mesh.name.starts_with("costume/") || alias(unit)==unit {return None}
 	cast.make(alias(unit),base)
 }
-pub(super) fn choose(cast:&mut studio::Casting, g:&Gpu, list:&[MobyRec])->Option<Vec<MobyRec>> {
+pub(super) fn choose(cast:&mut studio::Casting, g:&Gpu, list:&[MobyRec], eye:Option<[f32;3]>)->Option<Vec<MobyRec>> {
 	let [x,y,z,_]=g.studio_anchor;
 	let items=list.iter().filter(|v| !v.additive && v.alpha>=64).map(|v|studio::Instance{
 		alias:alias(v.class), id:v.addr, position:v.pos, scale:v.scale
 	});
-	if !cast.aim(g.level,g.fog_film,g.studio_viewpoint(),[x,y,z],items){return None}
+	if !cast.aim(g.level,g.fog_film,eye,[x,y,z],items){return None}
 	Some(list.iter().cloned().map(|mut v| {
 		let alt=alias(v.class);
 		if cast.applies(alt,v.addr) && !v.additive && v.alpha>=64 {v.class=alt;}

@@ -34,7 +34,55 @@ struct Bodies {
 
 static BODIES: Mutex<Option<Arc<Bodies>>> = Mutex::new(None);
 /// Companion pages being read or read: None inside = the file broke after the check of its header.
-static LOADS: Mutex<Option<HashMap<(u64, TexName), Arc<OnceLock<Option<Pixels>>>>>> = Mutex::new(None);
+static LOADS: Mutex<Option<HashMap<(u64, TexName), Load>>> = Mutex::new(None);
+
+struct Load {
+	page: Arc<OnceLock<Option<Pixels>>>,
+	/// Counts up: the oldest go first.
+	turn: u64,
+	/// Read ahead and not asked for yet. Nobody may ever ask.
+	ahead: bool,
+}
+/// Pages being read ahead at one time (each is a thread), and the bytes of those that nobody took.
+const AHEAD_READS: usize = 8;
+const AHEAD_BYTES: usize = 64 << 20;
+/// The bytes of all pages that lie here finished: a body can be asked for and never be drawn.
+const ALL_BYTES: usize = 256 << 20;
+
+/// The oldest finished pages go until the rest fits.
+fn shed(l: &mut HashMap<(u64, TexName), Load>, ahead: bool, most: usize) {
+	let mut idle: Vec<_> = l.iter().filter(|(_, v)| v.ahead || !ahead).filter_map(|(k, v)| Some((v.turn, *k, v.page.get()?.as_ref().map_or(0, |p| p.len() * 4)))).collect();
+	let mut bytes: usize = idle.iter().map(|x| x.2).sum();
+	if bytes <= most {
+		return;
+	}
+	idle.sort_unstable_by_key(|x| x.0);
+	for (_, k, n) in idle {
+		if bytes <= most {
+			break;
+		}
+		l.remove(&k);
+		bytes -= n;
+	}
+}
+
+/// May one more be read ahead? The oldest that nobody took go first.
+fn room() -> bool {
+	let mut l = LOADS.lock().unwrap_or_else(|e| e.into_inner());
+	let Some(l) = l.as_mut() else { return true };
+	if l.values().filter(|v| v.ahead && v.page.get().is_none()).count() >= AHEAD_READS {
+		return false;
+	}
+	shed(l, true, AHEAD_BYTES);
+	true
+}
+
+/// A level is left, or other packs came: all of it goes. Who still waits for a page asks again.
+pub fn level_left() {
+	if let Some(l) = &mut *LOADS.lock().unwrap_or_else(|e| e.into_inner()) {
+		l.clear();
+	}
+}
 
 fn on() -> bool {
 	static ON: OnceLock<bool> = OnceLock::new();
@@ -161,6 +209,7 @@ fn of(p: &Arc<super::Packs>) -> (Arc<Bodies>, bool) {
 
 /// The packs were just listed (`texpack::packs`, `refresh`, `reload`).
 pub(super) fn start(p: &Arc<super::Packs>) {
+	level_left(); // pages of other packs
 	if on() && let (b, true) = of(p) {
 		b.each(false);
 	}
@@ -222,27 +271,55 @@ fn stack(c: Texture, m: Option<&Pixels>, who: &str) -> Texture {
 	}
 }
 
-/// `layer_repl::replace_body`: the page of a body, with its companion below when it has one. `colour` asks the registry and is called only
-/// once the companion is there, because the registry gives a decoded picture away.
+/// Start both reads without taking either result. Leave bodies with many paints to the normal lookup.
+pub fn expect(id: u64) {
+	if !super::hudrepl::enabled() { return }
+	let Some(p) = super::packs() else { return };
+	let names: Vec<_> = p.bodies.keys().filter(|k| k.0 == id).map(|k| k.1).take(7).collect();
+	if names.is_empty() || names.len() > 6 { return }
+	let paired = has(id);
+	for name in names {
+		let _ = super::hudrepl::lookup_body(id, &name);
+		if paired && room() { load(id, &name, true); }
+	}
+}
+
+fn load(id: u64, name: &TexName, warm: bool) -> Arc<OnceLock<Option<Pixels>>> {
+		let mut l = LOADS.lock().unwrap_or_else(|e| e.into_inner());
+		let l = l.get_or_insert_default();
+		if !l.contains_key(&(id, *name)) {
+			shed(l, false, ALL_BYTES);
+		}
+		l.entry((id, *name))
+			.and_modify(|v| v.ahead &= warm)
+			.or_insert_with(|| {
+				static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+				let cell = Arc::new(OnceLock::new());
+				let (out, path) = (cell.clone(), super::packs().and_then(|p| p.bodies.get(&(id, *name)).map(|f| f.path.clone())));
+				let job = move || {
+					let _ = out.set(path.as_deref().and_then(read));
+					// Publish first. A draw never waits for speculative mip levels.
+					#[cfg(feature = "scene-winner")]
+					if warm && let Some(Some(m)) = out.get() {
+						crate::viewer::studio::winner::pages::prepare_companion(m);
+					}
+					#[cfg(not(feature = "scene-winner"))]
+					let _ = warm;
+				};
+				if std::thread::Builder::new().name("body page".into()).spawn(job).is_err() {
+					let _ = cell.set(None);
+				}
+				Load { page: cell, turn: TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ahead: warm }
+			})
+			.page.clone()
+}
+
+/// Take the colour only when the companion is available.
 pub fn page(id: u64, name: &TexName, colour: impl FnOnce() -> Option<Repl>) -> Option<Repl> {
 	if !has(id) {
 		return colour();
 	}
-	let load = {
-		let mut l = LOADS.lock().unwrap_or_else(|e| e.into_inner());
-		l.get_or_insert_default()
-			.entry((id, *name))
-			.or_insert_with(|| {
-				let cell = Arc::new(OnceLock::new());
-				let (out, path) = (cell.clone(), super::packs().and_then(|p| p.bodies.get(&(id, *name)).map(|f| f.path.clone())));
-				let job = move || drop(out.set(path.as_deref().and_then(read)));
-				if std::thread::Builder::new().name("body page".into()).spawn(job).is_err() {
-					let _ = cell.set(None);
-				}
-				cell
-			})
-			.clone()
-	};
+	let load = load(id, name, false);
 	let Some(m) = load.get() else { return Some(Repl::Pending) };
 	let r = colour()?;
 	let Repl::Done(c) = r else { return Some(r) };

@@ -226,7 +226,25 @@ fn module_inner(d: &Device, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
     unsafe { d.create_shader_module_trusted(desc, checks) }
 }
 
-pub(crate) fn shader(d: &Device, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
+pub(crate) fn shader(d: &Device, mut desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
+    use crate::viewer::{few_rays, shader_room, studio::trace::no_rays};
+    let amd = shader_room::amd(d);
+    if amd && let ShaderSource::Wgsl(s) = &desc.source {
+        let text = few_rays::text(s).into_owned();
+        desc.source = ShaderSource::Wgsl(text.into());
+    }
+    if no_rays::off() && let ShaderSource::Wgsl(s) = &desc.source {
+        // rt_off_shadow: 1 = shadows of the sun and the lamps stay, 0 = no ray at all
+        let text = no_rays::without(s, crate::devtune::f32("rt_off_shadow", 1.) > 0.5).into_owned();
+        desc.source = ShaderSource::Wgsl(text.into());
+    }
+    let large = matches!(&desc.source, ShaderSource::Wgsl(s) if amd && shader_room::large(d, s));
+    let m = shared(d, desc);
+    if large { shader_room::note(&m); }
+    m
+}
+
+fn shared(d: &Device, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
     let Some(r) = live(d) else {
         let _factory = crate::viewer::framecsv::events::event("shader", desc.label.unwrap_or("unnamed"), 1);
         return module(d, desc); // [b159 Q4-3]
@@ -245,6 +263,24 @@ pub(crate) fn shader(d: &Device, desc: ShaderModuleDescriptor<'_>) -> ShaderModu
     )
 }
 
+/// RAC_TUNE=one_shader=1 (off): one pipeline after another in the whole program, each named in the log as it begins and ends. AMD's Windows
+/// driver takes gigabytes of main memory while the start's large pipelines are built beside each other (report DC-R3-AMD).
+struct One(Option<std::sync::MutexGuard<'static, ()>>, String, std::time::Instant);
+fn one_by_one(kind: &str, name: &str, entry: Option<&str>) -> Option<One> {
+    if crate::devtune::f32("one_shader", 0.) < 0.5 { return None; }
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let what = format!("{kind} {name:?} {entry:?}");
+    eprintln!("one shader: begin {what} at={:.2}", crate::loadlog::secs());
+    Some(One(Some(g), what, std::time::Instant::now()))
+}
+impl Drop for One {
+    fn drop(&mut self) {
+        eprintln!("one shader: end {} ms={} at={:.2}", self.1, self.2.elapsed().as_millis(), crate::loadlog::secs());
+        self.0.take();
+    }
+}
+
 // Keep the actual layout and module handles. Only value fields enter the
 // in-process state string. Keep render labels for the glass backend hook. Omit cache pointers.
 fn creation<T>(kind: &str, name: &str, entry: Option<&str>, site: &std::panic::Location<'_>, make: impl FnOnce() -> T) -> T {
@@ -254,6 +290,7 @@ fn creation<T>(kind: &str, name: &str, entry: Option<&str>, site: &std::panic::L
     let _factory = crate::viewer::framecsv::events::event(kind, name, 1);
     let late = sealed();
     if late { DIRTY.store(true, Release); }
+    let _one = one_by_one(kind, name, entry);
     let start = std::time::Instant::now();
     let value = make();
     if start.elapsed().as_millis() > 300 { *BUILT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now()); }
@@ -302,6 +339,7 @@ pub(crate) fn render(d: &Device, desc: &RenderPipelineDescriptor<'_>) -> RenderP
         desc.label.or(v.entry_point).unwrap_or("render"),
         || {
             let cache = super::pipewarm::cache();
+            let _room = super::shader_room::wait(f.map_or(&v.module, |s| &s.module));
             let p = creation("render", name, entry, site, || d.create_render_pipeline(&RenderPipelineDescriptor {
                 cache: desc.cache.or_else(|| cache.as_ref().map(|c| &c.cache)),
                 ..desc.clone()
@@ -332,6 +370,7 @@ pub(crate) fn compute(d: &Device, desc: &ComputePipelineDescriptor<'_>) -> Compu
         desc.label.or(desc.entry_point).unwrap_or("compute"),
         || {
             let cache = super::pipewarm::cache();
+            let _room = super::shader_room::wait(desc.module);
             creation("compute", name, desc.entry_point, site, || d.create_compute_pipeline(&ComputePipelineDescriptor {
                 cache: desc.cache.or_else(|| cache.as_ref().map(|c| &c.cache)),
                 ..desc.clone()

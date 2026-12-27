@@ -2,6 +2,7 @@
 //! consistently for the model, per-instance materials, split view and late shadow pass.
 use super::*;
 use rac_engine::viewer::pose_cache::{Job, PoseSkins, SlotTokens};
+use rac_engine::viewer::studio::trace::Trace;
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -82,7 +83,7 @@ impl Frame {
         f
     }
 
-    pub fn send_pose(&self,g:&mut Gpu,pool:&Props,list:&[MobyRec]){
+    pub fn send_pose(&self,g:&mut Gpu,pool:&Props,list:&[MobyRec],eye:Option<[f32;3]>){
         // The largest solid body gives a film its light (a ship in space).
         g.film_body = self.placed.iter().filter(|_| g.fog_film).filter_map(|&(record, slot)| {
             let m = list.iter().find(|m| m.addr == record).filter(|m| m.alpha == 128 && !m.additive)?;
@@ -99,7 +100,7 @@ impl Frame {
         } else {Vec::new()};
         // What stands right before the eye comes first as well: with a full pool the bodies that came in last (the figures of a film) lost their
         // place and were drawn by the old draw. In a film a long lens brings them nearer.
-        let eye=g.studio_viewpoint().filter(|_|rac_engine::devtune::f32("cast_near",1.)>0.5);
+        let eye=eye.filter(|_|rac_engine::devtune::f32("cast_near",1.)>0.5);
         let lens=if g.fog_film {rac_engine::view_cull::zoom()} else {1.};
         let close=|slot:usize|eye.is_some_and(|e|{
             let c=self.centres[slot];
@@ -156,20 +157,22 @@ impl Frame {
         shot.finish(g)
     }
 
-    pub fn skin(&mut self, cache: &mut PoseSkins) {
-        cache.fill(self.jobs.drain(..), &mut self.fx_posed, &mut self.tokens);
+    pub fn skin_scene(&mut self, cache: &mut PoseSkins, trace: Option<&mut Trace>) -> bool {
+        let cleared = cache.fill_for_scene(self.jobs.drain(..), &mut self.fx_posed, &mut self.tokens, trace);
         for (i, pose) in self.stretches.drain(..).chain(self.panes.drain(..)) {
             self.tokens.invalidate(i);
             self.fx_posed.insert(i, pose);
         }
+        cleared
     }
 
-    pub fn trace(&self, g:&mut Gpu, pool:&Props, list:&[MobyRec]) {
+    pub fn trace(&self, g: &mut Gpu, pool: &Props, list: &[MobyRec],
+        eye: Option<[f32; 3]>, cleared: bool) {
         if !rac_engine::viewer::studio::active(g.level) {return}
         let anchor = g.studio_anchor;
-        let eye = g.studio_viewpoint().filter(|_| rac_engine::view_cull::on());
+        let eye = eye.filter(|_| rac_engine::view_cull::on());
         let Some(trace)=g.studio_dynamic() else { return };
-        {let _s=rac_engine::viewer::profile::span("tr_clear"); trace.clear();}
+        if !cleared {let _s=rac_engine::viewer::profile::span("tr_clear"); trace.clear();}
         let roles=trace.profile_roles();
         let body=roles.then(||list.iter().filter(|m|m.class==m.hdr && m.pose.as_ref().is_some_and(|p|p.len()==111))
             .map(|m|m.addr).min()).flatten();

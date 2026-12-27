@@ -113,6 +113,22 @@ pub(in crate::viewer) struct OmniMom {
 }
 
 impl OmniMom {
+	pub(super) fn retarget(&mut self, device: &wgpu::Device, atlas: &wgpu::TextureView) {
+		let Some(p) = &mut self.passes else { return };
+		let mip = self._tex.create_view(&wgpu::TextureViewDescriptor {
+			dimension: Some(wgpu::TextureViewDimension::D2Array), mip_level_count: Some(1), ..Default::default()
+		});
+		let tv = wgpu::BindingResource::TextureView;
+		p.binds[0] = device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: Some("flit moments"), layout: &p.conv.get_bind_group_layout(0),
+			entries: &[
+				wgpu::BindGroupEntry { binding: 0, resource: self.ubuf.as_entire_binding() },
+				wgpu::BindGroupEntry { binding: 1, resource: tv(atlas) },
+				wgpu::BindGroupEntry { binding: 2, resource: tv(&mip) },
+			],
+		});
+	}
+
 	/// The cube array and its passes; `atlas` = the fire maps' depth atlas layer (omni.rs, the sun map's layer CASCADES).
 	pub(in crate::viewer) fn new(device: &wgpu::Device, atlas: &wgpu::TextureView) -> OmniMom {
 		let tex = device.create_texture(&wgpu::TextureDescriptor {

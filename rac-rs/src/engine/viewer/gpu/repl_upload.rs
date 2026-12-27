@@ -156,6 +156,7 @@ impl SceneCtx {
 
 	/// The bind group of one texture slot: the original (`chain` = its authored mip chain if it has one), or the pack's replacement
 	/// when `allow` and it is loaded. A replacement still loading is recorded and swapped in later.
+	#[track_caller]
 	pub(in crate::viewer) fn upload_slot(&self, key: u32, orig: Option<&Texture>, chain: Option<&[Texture]>, wrap: u32, allow: bool) -> wgpu::BindGroup {
 		let sampler = if wrap != 0 { &self.wrap_samplers[wrap as usize - 1] } else { &self.sampler };
 		let state = if allow { self.repl_state(key, orig) } else { State::No };
@@ -238,7 +239,7 @@ impl SceneCtx {
 		// `chain::MAX_SIDE` already): a bad chain is one log line and the slot keeps the original, never a texture write past its texture.
 		t.check(self.device.limits().max_texture_dimension_2d)?;
 		let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-			label: Some("of-level texture"),
+			label: Some("of-level texture replacements"),
 			size: wgpu::Extent3d { width: t.mips[0].w, height: t.mips[0].h, depth_or_array_layers: 1 },
 			mip_level_count: t.mips.len() as u32,
 			sample_count: 1,

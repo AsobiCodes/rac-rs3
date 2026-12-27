@@ -53,7 +53,7 @@ pub(crate) mod post; pub(crate) mod volclouds; pub mod volfog; pub mod sea_air; 
 pub mod sunshadow;
 pub(crate) mod waterfx;
 pub mod aspect_box; pub mod resolution; pub mod picture_adjust; pub mod under_choice; pub mod metal_detail; pub mod under_detect; pub mod underwater;
-pub(crate) mod icefx; pub(crate) mod texfilter; pub(crate) mod metalfx; pub(crate) mod metalenv; pub(crate) mod metalpipe; pub(crate) mod pipewarm; pub mod build_gate; pub(crate) mod metaldraw; pub(crate) use metaldraw::MetalDraw;
+pub(crate) mod icefx; pub(crate) mod texfilter; pub(crate) mod metalfx; pub(crate) mod metalenv; pub(crate) mod metalpipe; pub(crate) mod pipewarm; mod few_rays; mod shader_room; pub mod build_gate; pub(crate) mod metaldraw; pub(crate) use metaldraw::MetalDraw;
 pub use metalenv::set_pack_knobs as set_metal_knobs; // [b20 F1] a pack's own defaults of the metal look's knobs (R&C3)
 pub use metalfx::texture_hash as metal_texture_hash; // the metal look's texture identity (`Pack::metal_textures`), for a pack's identity dumps
 pub(crate) mod mirror;
@@ -1011,14 +1011,13 @@ pub struct Batch {
 	ibuf: wgpu::Buffer,
 	draws: Vec<Draw>,
 }
-
 pub struct Scene {
 	pub p5: Option<gpu::p5::LayerSet>, pub solid: lavafx::cover::Solid, pub tie_closed: Vec<Vec<u32>>, pub tie_front: Vec<rac_formats::tie_front::Front>, // LitTie::closed, ::front by tie
 	pub(crate) ground: groundfx::surface::Surface, world: Batch, // [PC] Snow & sand: the listed ground (groundfx `collect`)
 	/// [PC] Metal On: the level's flat metal floors (metalplanar.rs, the planar floor reflection).
 	metal_floors: metalenv::Floors,
-	/// The world vertices as uploaded, and the dynamic-light assignment over them (`Gpu::relight`).
-	pub world_verts: Vec<Vertex>,
+	pub world_verts: Vec<Vertex>, // Original order for lights and coverage.
+	world_sources: Option<Vec<u32>>, // Original vertex of each packed GPU vertex.
 	lit: dynlight::LitWorld,
 	/// BRIDGE-29 per-instance ties (our notes REN-CULL-TIE): all three LOD meshes of every instance in
 	/// `ties`, whose `draws` `Gpu::cull_ties` rebuilds each frame from the static per (instance, LOD, texture) `tie_draws`

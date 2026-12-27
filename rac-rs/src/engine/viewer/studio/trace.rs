@@ -56,7 +56,7 @@ pub(in crate::viewer) fn device_request(adapter: &wgpu::Adapter, desc: &mut wgpu
 		&& limits.max_blas_geometry_count >= 1
 		&& limits.max_acceleration_structures_per_shader_stage >= 1;
 	need(adapter, supported);
-	let requested = !std::env::var("RAC_STUDIO_RT").is_ok_and(|v| v == "0");
+	let requested = !no_rays::off();
 	// [P85 FIRST START] A list of our own in the look folder stands for maps that are still being downloaded.
 	let ready = (profile.dir.join("shader_rooms.txt").is_file() || profile.presets.values().any(|p|crate::slim::is_file(p.dir.join("room.rt")))) && profile.dir.join("rays.wgsl").is_file();
 	if adapter.get_info().backend == wgpu::Backend::Vulkan {
@@ -64,8 +64,9 @@ pub(in crate::viewer) fn device_request(adapter: &wgpu::Adapter, desc: &mut wgpu
 		crate::ui::live::set_dim("p30cast", !supported || !ready);
 	}
 	eprintln!("studio: Vulkan ray queries requested {requested}, adapter support {supported}, room data {ready}");
-	STATE.store(if !requested || !supported {2} else if !ready {3} else {1}, std::sync::atomic::Ordering::Release);
-	if !requested || !supported || !ready {
+	STATE.store(if !supported {2} else if !ready {3} else if !requested {2} else {1}, std::sync::atomic::Ordering::Release);
+	// Off keeps the device and the renderer built on it; only the rays end (`no_rays`).
+	if !supported || !ready {
 		return;
 	}
 	desc.required_features |= feature;
@@ -189,6 +190,7 @@ mod far_rocks;
 #[cfg(feature="scene-winner")]
 mod moved;
 pub(in crate::viewer) mod meter;
+pub(in crate::viewer) mod no_rays;
 
 #[cfg(feature="scene-winner")]
 pub(in crate::viewer) mod shadow_map;
@@ -323,10 +325,17 @@ impl Trace {
         self.roles[slot]=role.min(2);
     }
     pub fn profile_roles(&self)->bool {crate::devtune::f32("studio_roles",0.)>0.5}
-	pub fn clear(&mut self) {
+	fn begin_clear(&mut self) {
         self.omitted=0;
         self.roles.clear();
 		self.previous.begin(&mut self.pos, &mut self.tri, &mut self.slots);
+	}
+	#[cfg(not(feature="scene-winner"))]
+	pub(in crate::viewer) fn clear_beside<R>(&mut self, work: impl FnOnce() -> R) -> (R, bool) {
+		(work(), false)
+	}
+	pub fn clear(&mut self) {
+		self.begin_clear();
 		#[cfg(feature="scene-winner")]
 		self.add_moved();
 		#[cfg(not(feature="scene-winner"))]

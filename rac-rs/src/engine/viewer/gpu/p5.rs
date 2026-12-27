@@ -421,6 +421,7 @@ fn norm(v: [f32; 3]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
+mod residency;
 struct Batch5 {
     #[cfg(feature="scene-winner")]
     inventory: visible::residual::Inventory,
@@ -428,11 +429,10 @@ struct Batch5 {
     cards: cards::Draws,
     calibration: bands::Calibration,
     transforms: Vec<Matrix>,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    geometry: residency::Geometry,
     instances: wgpu::Buffer,
     boxes: Vec<([f32; 3], [f32; 3])>,
-    mats: Vec<wgpu::BindGroup>,
+    mats: Vec<residency::Page>,
     parts: Vec<Part>,
     runs: Vec<Run>,
 }
@@ -446,7 +446,7 @@ pub struct LayerSet {
     pub growth: bool,
 }
 impl Draft {
-    fn upload(self, ctx: &SceneCtx, textures: &HashMap<u32, Texture>, pages: &mut HashMap<u32, wgpu::BindGroup>) -> Option<Batch5> {
+    fn upload(mut self, ctx: &SceneCtx, textures: &HashMap<u32, Texture>, pages: &mut HashMap<u32, residency::Page>, policy: residency::Policy) -> Option<Batch5> {
         let limit = ctx.device.limits().max_buffer_size;
         let init = |label, usage, contents: &[u8]| {
             if contents.is_empty() || contents.len() as u64 > limit {
@@ -461,22 +461,10 @@ impl Draft {
                     }),
             )
         };
-        let mats = self
-            .mats
-            .iter()
-            .map(|m| {
-                let t = m.pixels.as_ref().or_else(|| textures.get(&m.page))?;
-                if t.w * t.h != t.rgba.len() || t.w == 0 || t.h == 0 {
-                    return None;
-                }
-                // Only references into the immutable scene map share a texture.
-                // Embedded pixels can differ even when their page numbers match.
-                if m.pixels.is_none() {
-                    return Some(pages.entry(m.page).or_insert_with(|| ctx.upload(Some(t), &ctx.sampler)).clone());
-                }
-                Some(ctx.upload(Some(t), &ctx.sampler))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        #[cfg(feature="scene-winner")]
+        let inventory = visible::residual::Inventory::new(&self, textures);
+        let mats = residency::pages(&mut self.mats, ctx, textures, pages, policy)?;
+        let geometry = residency::Geometry::new(ctx, self.vertices, self.indices, policy)?;
         // Preserve the original sphere for tier selection. Test the actual geometry's
         // transformed bounds separately, including the independent far PAL part.
         let mut boxes = vec![([0.; 3], [f32::INFINITY; 3]); self.matrices.len()];
@@ -490,22 +478,13 @@ impl Draft {
         }
         Some(Batch5 {
             #[cfg(feature="scene-winner")]
-            inventory:visible::residual::Inventory::new(&self,textures),
+            inventory,
             driven: None,
             cards: cards::Draws::new(ctx, &self.parts, self.matrices.len()),
             calibration: bands::Calibration::new(ctx, &self.matrices, &self.parts),
             transforms: if self.parts.iter().any(|p| p.groups.is_some() || p.adaptive.is_some()) { self.matrices.clone() } else { Vec::new() },
             boxes,
-            vertices: init(
-                "P5 vertices",
-                wgpu::BufferUsages::VERTEX,
-                bytemuck::cast_slice(&self.vertices),
-            )?,
-            indices: init(
-                "P5 indices",
-                wgpu::BufferUsages::INDEX,
-                bytemuck::cast_slice(&self.indices),
-            )?,
+            geometry,
             instances: init(
                 "P5 instances",
                 wgpu::BufferUsages::VERTEX,
@@ -733,6 +712,7 @@ fn staged(
     let (mut was,mut done)=(vec![0u8; if rule.is_some() {count} else {0}],Vec::new());
     let mut layers = Vec::new();
     let mut pages = HashMap::new();
+    let policy = residency::Policy::new(level);
     let mut growth = false;
     // Never renumber missing layers. The surface table uses a fixed slot per layer.
     for (layer, (owner, name)) in [
@@ -807,7 +787,7 @@ fn staged(
             #[cfg(feature="scene-winner")]
             d.hold();
             let out=std::mem::take(&mut d.done);
-            Some((d.upload(ctx, textures, &mut pages)?, local,had,out))
+            Some((d.upload(ctx, textures, &mut pages, policy)?, local,had,out))
         };
         let mut result = load([mid.as_deref(), far.as_deref()]);
         if result.is_none() && far.is_some() && mid.is_some() {

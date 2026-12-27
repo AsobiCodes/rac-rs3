@@ -361,6 +361,14 @@ impl GatedQueue {
 		Self { q: self.sync().clone(), gate: self.gate.clone(), pending: None }
 	}
 
+	/// Only the drawing thread hands frames over. While it has the gate
+	/// open, direct_batch can drain older writes without a submit wait.
+	#[cfg(feature = "scene-winner")]
+	pub(super) fn try_direct_batch(&self) -> Option<Self> {
+		self.deferring()?;
+		(!self.gate.pending.load(Ordering::Acquire)).then(|| self.direct_batch())
+	}
+
 	/// The wgpu queue, for a submit, a read-back or any use that must come after every earlier write: waits for the previous frame's
 	/// deferred submit (as the old `Deref` did), then applies the pending writes in order.
 	pub(super) fn sync(&self) -> &wgpu::Queue {
@@ -376,6 +384,18 @@ impl GatedQueue {
 	/// init paths, so the `sync` they pay for (gate wait + flush) costs nothing per frame.
 	fn deferring(&self) -> Option<&Arc<PendingWrites>> {
 		self.pending.as_ref().filter(|_| !super::pipe_guard::in_scope())
+	}
+
+	pub(super) fn defers_writes(&self) -> bool {
+		self.deferring().is_some()
+	}
+
+	/// True only after the entire range has been listed once.
+	#[cfg(feature = "scene-winner")]
+	pub(in crate::viewer) fn try_stage_tie(&self, dst: &wgpu::Buffer,
+	    offset: u64, bytes: &[u8]) -> bool {
+		let Some(pending) = self.deferring() else { return false };
+		pending.stage_tie(dst, offset, bytes)
 	}
 
 	/// Drops the still-listed writes to `tex` (this frame's, not yet handed over) because a LATER write covers the whole texture and is made

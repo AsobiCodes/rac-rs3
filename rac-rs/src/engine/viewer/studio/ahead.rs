@@ -1,30 +1,128 @@
-//! Detailed bodies read before they are needed (no retail counterpart). The file of a body was unpacked, checked and taken apart on the render
-//! thread in the picture in which the body first came into view: 18 to 110 ms. The pack says which bodies a level has (`want`); one
-//! thread of its own reads them, `form` and `file` hand them out once. Not there yet = read on the spot, as before.
+//! Bodies read before their first use. A miss always uses the synchronous reader.
 use super::{casting, detail};
+use crate::viewer::{framecsv::events, profile};
 use rac_formats::mobies::MobyClass;
+use shot::regular::{self, Ticket};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
+pub mod shot;
 
-/// Main memory for bodies read ahead that nobody has asked for yet.
 const ROOM: usize = 320 << 20;
+const STEP_ROOM: usize = 32 << 20;
+type Key = (PathBuf, u64, bool);
 
 #[derive(Default)]
 struct Shelf {
-	/// Counts the levels: work for a level that was left is dropped.
 	level: u64,
 	bytes: usize,
-	forms: HashMap<(PathBuf, u64, bool), detail::Form>,
+	forms: HashMap<Key, detail::Form>,
 	files: HashMap<PathBuf, Vec<u8>>,
-	/// How often a body was made in this level.
-	made: HashMap<(PathBuf, u64, bool), u32>,
+	made: HashMap<Key, u32>,
+	step: Cache,
 }
 
-fn shelf() -> std::sync::MutexGuard<'static, Shelf> {
+#[derive(Default)]
+struct Cache {
+	epoch: regular::Epoch,
+	bytes: usize,
+	forms: HashMap<Key, Entry>,
+	files: HashMap<PathBuf, Vec<u8>>,
+}
+
+struct Entry {
+	field: u64,
+	ready: Instant,
+	form: detail::Form,
+	hull: Option<Vec<u8>>,
+}
+
+struct Prepared {
+	key: Key,
+	form: detail::Form,
+	hull: Option<Vec<u8>>,
+}
+
+impl Prepared {
+	fn bytes(&self) -> usize {
+		self.form.bytes() + self.hull.as_ref().map_or(0, Vec::len)
+	}
+}
+
+impl Shelf {
+	fn reset_step(&mut self, epoch: regular::Epoch) -> Cache {
+		std::mem::replace(&mut self.step, Cache { epoch, ..Cache::default() })
+	}
+
+	fn fits(&self, cost: usize) -> bool {
+		cost <= ROOM.saturating_sub(self.bytes + self.step.bytes)
+	}
+
+	fn occupied(&self, key: &Key) -> bool {
+		self.forms.contains_key(key) || self.made.contains_key(key) || self.step.forms.contains_key(key)
+	}
+
+	fn publish(&mut self, t: Ticket, p: Prepared) -> Result<(), &'static str> {
+		if t.level != self.level || !t.live() {
+			return Err("expired");
+		}
+		if self.step.epoch != t.epoch {
+			self.reset_step(t.epoch);
+		}
+		if self.occupied(&p.key) {
+			return Err("late");
+		}
+		let cost = p.bytes();
+		if !self.fits(cost) || self.step.bytes + cost > STEP_ROOM {
+			return Err("limit");
+		}
+		if p.hull.is_some() {
+			let path = p.key.0.with_extension("hull");
+			if self.files.contains_key(&path) || self.step.files.contains_key(&path) {
+				return Err("hull");
+			}
+		}
+		if !t.live() {
+			return Err("expired");
+		}
+		self.step.bytes += cost;
+		self.step.forms.insert(p.key, Entry { field: t.field, ready: Instant::now(), form: p.form, hull: p.hull });
+		Ok(())
+	}
+
+	fn take_step(&mut self, key: &Key) -> Option<Entry> {
+		if self.step.epoch != regular::Epoch::now() {
+			return None;
+		}
+		let mut e = self.step.forms.remove(key)?;
+		self.step.bytes -= e.form.bytes();
+		if let Some(hull) = e.hull.take() {
+			self.step.files.insert(key.0.with_extension("hull"), hull);
+		}
+		Some(e)
+	}
+
+	fn discard(&mut self, key: &Key) -> Option<Entry> {
+		let e = self.step.forms.remove(key)?;
+		self.step.bytes -= e.form.bytes() + e.hull.as_ref().map_or(0, Vec::len);
+		Some(e)
+	}
+}
+
+fn store() -> &'static Mutex<Shelf> {
 	static SHELF: OnceLock<Mutex<Shelf>> = OnceLock::new();
-	SHELF.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+	SHELF.get_or_init(Default::default)
+}
+
+fn shelf() -> MutexGuard<'static, Shelf> {
+	store().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn access(step: bool) -> Option<MutexGuard<'static, Shelf>> {
+	if step { store().try_lock().ok() } else { Some(shelf()) }
 }
 
 /// RAC_TUNE bodies_ahead=1 = on (off until seen in a game).
@@ -34,6 +132,7 @@ pub fn on() -> bool {
 
 /// Another level: what was read for the old one goes.
 pub fn level() {
+	shot::cancel_regular();
 	let mut s = shelf();
 	*s = Shelf { level: s.level + 1, ..Shelf::default() };
 }
@@ -47,7 +146,7 @@ pub fn want(class: MobyClass) {
 			crate::hot::idle();
 			for (level, class) in from {
 				if shelf().level == level {
-					read(level, &class);
+					prefetch(level, &class, false);
 				}
 			}
 		};
@@ -59,59 +158,178 @@ pub fn want(class: MobyClass) {
 	}
 }
 
-fn read(level: u64, class: &MobyClass) {
-	for (path, id, figure) in detail::equipment_files(class).into_iter().chain(casting::form_file(class)) {
-		let key = (path, id, figure);
+fn prefetch(level: u64, class: &MobyClass, shot: bool) {
+	let Ok(p) = read(level, class, shot, None) else { return };
+	let cost = p.bytes();
+	let shell = p.key.0.with_extension("hull");
+	let step = regular::enabled();
+	let mut s = shelf();
+	if s.level != level || (shot && (s.forms.contains_key(&p.key) || s.made.contains_key(&p.key))) {
+		return;
+	}
+	if (step || shot) && s.bytes + cost > ROOM {
+		return;
+	}
+	// Never deny a film its room because of speculative models.
+	let epoch = regular::Epoch::now();
+	let evicted = (s.step.bytes != 0 && (s.step.epoch != epoch || !s.fits(cost))).then(|| s.reset_step(epoch));
+	if step && s.step.forms.contains_key(&p.key) {
+		return;
+	}
+	s.bytes += cost;
+	s.forms.insert(p.key, p.form);
+	if let Some(h) = p.hull {
+		s.files.insert(shell, h);
+	}
+	drop(s);
+	drop(evicted);
+}
+
+fn read(level: u64, class: &MobyClass, shot: bool, ticket: Option<Ticket>) -> Result<Prepared, &'static str> {
+	let check = || if ticket.is_none_or(Ticket::live) { Ok(()) } else { Err("expired") };
+	check()?;
+	let equipment = detail::equipment_files(class);
+	check()?;
+	for key in equipment.into_iter().chain(casting::form_file(class)) {
+		check()?;
 		{
-			let s = shelf();
-			if s.level != level || s.bytes > ROOM || s.forms.contains_key(&key) {
-				return;
+			let s = access(ticket.is_some()).ok_or("busy shelf")?;
+			if s.level != level {
+				return Err("expired");
+			}
+			if s.bytes > ROOM {
+				return Err("limit");
+			}
+			if shot && s.made.contains_key(&key) {
+				return Err("late");
+			}
+			if s.forms.contains_key(&key) {
+				return Err("cached");
+			}
+			if s.step.epoch == regular::Epoch::now() {
+				if s.step.forms.contains_key(&key) {
+					return Err("cached");
+				}
+				if ticket.is_some() && s.step.bytes >= STEP_ROOM {
+					return Err("limit");
+				}
 			}
 		}
-		let Some(form) = detail::Form::parse(class, &key.0, id, figure) else { continue };
-		let shell = key.0.with_extension("hull");
-		let hull = if figure { crate::slim::read(&shell).ok() } else { None };
-		let mut s = shelf();
-		if s.level != level {
-			return;
+		check()?;
+		let Some(form) = detail::Form::parse(class, &key.0, key.1, key.2) else { continue };
+		check()?;
+		let hull = if key.2 {
+			let shell = key.0.with_extension("hull");
+			if ticket.is_none() || crate::slim::size(&shell).is_ok_and(|n| (40..=8_388_608).contains(&n)) {
+				check()?;
+				crate::slim::read(&shell).ok()
+			} else {
+				None
+			}
+		} else {
+			None
+		};
+		return Ok(Prepared { key, form, hull });
+	}
+	check()?;
+	Err("unavailable")
+}
+
+// read_inner calls again immediately after a successful synchronous parse.
+thread_local! {
+	static SYNC: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub(super) fn form(path: &Path, id: u64, figure: bool) -> Option<detail::Form> {
+	let key = (path.to_path_buf(), id, figure);
+	let step = regular::enabled();
+	if step {
+		SYNC.set(None);
+	}
+	let start = (step && profile::on()).then(Instant::now);
+	if let Some(mut s) = access(step) {
+		if let Some(f) = s.forms.remove(&key) {
+			s.bytes = s.bytes.saturating_sub(f.bytes());
+			return Some(f);
 		}
-		s.bytes += form.bytes() + hull.as_ref().map_or(0, Vec::len);
-		s.forms.insert(key, form);
-		if let Some(h) = hull {
-			s.files.insert(shell, h);
+		if step && let Some(e) = s.take_step(&key) {
+			drop(s);
+			if let Some(start) = start {
+				profile::span_add("form_take_hit", start.elapsed().as_secs_f32() * 1000.);
+			}
+			regular::hit(e.field, e.ready, e.form.bytes());
+			return Some(e.form);
+		}
+	}
+	if step {
+		if events::enabled() {
+			let label = regular::label(regular::field(), "sync");
+			drop(events::event("form_sync", &label, 1));
+		}
+		SYNC.set(profile::on().then(Instant::now));
+	}
+	None
+}
+
+/// Keep the unbound form from the second build on.
+pub(super) fn again(path: &Path, id: u64, figure: bool, form: &detail::Form) {
+	let step = regular::enabled();
+	if step && let Some(start) = SYNC.take() {
+		profile::span_add("form_sync", start.elapsed().as_secs_f32() * 1000.);
+	}
+	let key = (path.to_path_buf(), id, figure);
+	let Some(mut s) = access(step) else {
+		// A busy shelf must not admit a late copy of this build.
+		shot::cancel_regular();
+		return;
+	};
+	let late = s.discard(&key);
+	let n = s.made.entry(key.clone()).or_default();
+	*n += 1;
+	let repeat = *n >= 2 && s.bytes <= ROOM;
+	if !step {
+		if repeat && crate::devtune::f32("form_again", 1.) > 0.5 {
+			s.bytes += form.bytes();
+			s.forms.insert(key, form.clone());
 		}
 		return;
 	}
-}
-
-/// The body of this file as `parse` makes it, when it is there; it is given away.
-pub(super) fn form(path: &Path, id: u64, figure: bool) -> Option<detail::Form> {
-	let mut s = shelf();
-	let f = s.forms.remove(&(path.to_path_buf(), id, figure))?;
-	s.bytes = s.bytes.saturating_sub(f.bytes());
-	Some(f)
-}
-
-/// This body was made just now. From the second time on (the game moves the texture words of a film figure whenever it blinks) its form stays
-/// here for the next time instead of being unpacked again in a picture of the game. RAC_TUNE form_again=0: off.
-pub(super) fn again(path: &Path, id: u64, figure: bool, form: &detail::Form) {
-	let mut s = shelf();
-	let key = (path.to_path_buf(), id, figure);
-	let n = s.made.entry(key.clone()).or_default();
-	*n += 1;
-	if *n >= 2 && s.bytes <= ROOM && crate::devtune::f32("form_again", 1.) > 0.5 {
-		s.bytes += form.bytes();
-		s.forms.insert(key, form.clone());
-	}
-}
-
-/// The bytes of this file, read ahead or now.
-pub(super) fn file(path: &Path) -> std::io::Result<Vec<u8>> {
-	let mut s = shelf();
-	if let Some(b) = s.files.remove(path) {
-		s.bytes = s.bytes.saturating_sub(b.len());
-		return Ok(b);
-	}
+	let level = s.level;
+	let epoch = regular::Epoch::now();
+	let keep = repeat && s.bytes + form.bytes() <= ROOM && !s.forms.contains_key(&key);
 	drop(s);
+	if let Some(e) = late {
+		regular::late(e.field);
+	}
+	if !keep || crate::devtune::f32("form_again", 1.) <= 0.5 {
+		return;
+	}
+	let copy = form.clone();
+	let Ok(mut s) = store().try_lock() else { return };
+	if level != s.level || epoch != regular::Epoch::now() || s.forms.contains_key(&key) || s.bytes + copy.bytes() > ROOM {
+		return;
+	}
+	let evicted = (!s.fits(copy.bytes())).then(|| s.reset_step(epoch));
+	s.bytes += copy.bytes();
+	s.forms.insert(key, copy);
+	drop(s);
+	drop(evicted);
+}
+
+pub(super) fn file(path: &Path) -> std::io::Result<Vec<u8>> {
+	let step = regular::enabled();
+	if let Some(mut s) = access(step) {
+		if let Some(b) = s.files.remove(path) {
+			s.bytes = s.bytes.saturating_sub(b.len());
+			return Ok(b);
+		}
+		if step
+			&& s.step.epoch == regular::Epoch::now()
+			&& let Some(b) = s.step.files.remove(path)
+		{
+			s.step.bytes -= b.len();
+			return Ok(b);
+		}
+	}
 	crate::slim::read(path)
 }

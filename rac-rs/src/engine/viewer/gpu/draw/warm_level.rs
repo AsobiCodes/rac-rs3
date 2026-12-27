@@ -36,6 +36,18 @@ impl Gpu {
 		}
 		// Do not synchronously build optional shadow variants on the upload ticket.
 		self.swap_available(true);
+		#[cfg(feature="scene-winner")]
+		if crate::vram_stores::before_play()
+			&& let (Some(stage), Some(scene)) = (&mut self.metalenv.studio.winner, &self.scene) {
+			stage.warm_layers(scene, self.queue.sync());
+		}
+		// Finish the loader's copies before empty upload blocks start being kept.
+		if crate::vram_stores::before_play() && crate::devtune::f32("vram_drain", 0.) > 0.5 {
+			let submitted = self.queue.sync().submit(std::iter::empty());
+			let _ = crate::viewer::gpu_lost::poll(&self.device, wgpu::PollType::Wait {
+				submission_index: Some(submitted), timeout: None,
+			});
+		}
 		eprintln!("native warm: level {} post {post} cards {warm_cards} {:.1} ms", self.level, started.elapsed().as_secs_f64()*1000.);
 	}
 

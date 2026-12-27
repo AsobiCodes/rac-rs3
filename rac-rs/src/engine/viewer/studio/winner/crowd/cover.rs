@@ -28,14 +28,19 @@ pub(super) fn open(texels: &[[u8; 4]]) -> f32 {
 
 /// The search for a solid texel ends at the first one.
 pub(super) fn cover(texels: &[[u8; 4]]) -> Cover {
+	sampled(texels).0
+}
+
+pub(super) fn sampled(texels: &[[u8; 4]]) -> (Cover, f32) {
 	if texels.iter().any(|p| p[3] > SOLID) {
-		return if open(texels) > 0.02 { Cover::Cut } else { Cover::Solid };
+		let gap = open(texels);
+		return if gap > 0.02 { (Cover::Cut, gap) } else { (Cover::Solid, 0.) };
 	}
-	if texels.iter().all(|p| p[3] == 0) { Cover::Solid } else { Cover::Soft }
+	(if texels.iter().all(|p| p[3] == 0) { Cover::Solid } else { Cover::Soft }, 0.)
 }
 
 /// The pages behind an answer, each with its class at that time.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Pages(pub(super) Vec<(u32, Cover)>);
 
 impl Pages {
@@ -61,6 +66,10 @@ mod tests {
 		let page = |alpha: &[u8]| cover(&alpha.iter().map(|&a| [9, 9, 9, a]).collect::<Vec<_>>());
 		let (full, cut, soft, empty) = (page(&[255, 255]), page(&[0, 255]), page(&[0, 250]), page(&[0, 0]));
 		assert_eq!((full, cut, soft, empty), (Cover::Solid, Cover::Cut, Cover::Soft, Cover::Solid));
+		assert_eq!(sampled(&[[0; 4], [255; 4]]), (Cover::Cut, 0.5));
+		let mut edge = [[255; 4]; 50];
+		edge[0][3] = 7;
+		assert_eq!(sampled(&edge), (Cover::Solid, 0.));
 		let kept = Pages(vec![(7, full), (8, soft)]);
 		// The stand-in was solid, the decoded picture is glass; and the other way round.
 		assert_eq!(kept.turned(7, soft), Some(Cover::Solid));

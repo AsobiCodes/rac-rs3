@@ -67,7 +67,11 @@ impl Gpu {
 				verts[first + k].colour = [c[0] / 128.0, c[1] / 128.0, c[2] / 128.0, verts[first + k].colour[3]];
 			}
 			let range = first..first + r.colours.len();
-			self.queue.write_buffer(buf, (first * std::mem::size_of::<Vertex>()) as u64, bytemuck::cast_slice(&verts[range]));
+			if space == VertexSpace::World && let Some(src) = &scene.world_sources {
+				super::world_vertices::relight(&self.queue, buf, verts, src, range);
+			} else {
+				self.queue.write_buffer(buf, (first * std::mem::size_of::<Vertex>()) as u64, bytemuck::cast_slice(&verts[range]));
+			}
 		}
 	}
 

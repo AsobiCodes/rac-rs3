@@ -177,7 +177,7 @@ impl Lang {
 
 #[path = "pcopts_keep.rs"]
 mod keep;
-pub use keep::{changes, start_text, with, Changes};
+pub use keep::{changes, good_text, start_text, with, Changes};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PcOptions {
@@ -587,7 +587,8 @@ impl PcOptions {
 		Self::parse_for(text, false)
 	}
 
-	fn parse_for(text: &str, pack_controls: bool) -> PcOptions {
+	/// `pack_controls`: the game keeps its own camera and mouse speed (`Pack::own_controls`).
+	pub fn parse_for(text: &str, pack_controls: bool) -> PcOptions {
 		let mut o = PcOptions::default();
 		for line in text.lines() {
 			let line = line.trim_start_matches('\u{feff}').trim();

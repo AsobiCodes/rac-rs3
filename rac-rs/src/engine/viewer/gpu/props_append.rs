@@ -50,7 +50,17 @@ pub(super) fn new_slots(meshes: &[&Mesh], v0: usize) -> NewSlots {
 /// Every face of every mesh uses a texture the scene has uploaded (slots of one class share their mesh: each is checked once).
 pub(super) fn meshes_known(meshes: &[&Mesh], tex_slots: &HashMap<u32, usize>) -> bool {
 	let mut seen: std::collections::HashSet<*const Mesh> = std::collections::HashSet::new();
-	meshes.iter().filter(|&&m| seen.insert(m as *const Mesh)).all(|m| m.faces.iter().all(|&(t, _)| tex_slots.contains_key(&(t & crate::mobies::SLOT_MASK))))
+	meshes.iter().filter(|&&m| seen.insert(m as *const Mesh)).all(|m| {
+		// Faces of one texture follow each other: it is looked up once for all of them.
+		let mut last = None;
+		m.faces.iter().all(|&(t, _)| {
+			let key = t & crate::mobies::SLOT_MASK;
+			last == Some(key) || {
+				last = Some(key);
+				tex_slots.contains_key(&key)
+			}
+		})
+	})
 }
 
 /// A class's clippable faces as the faces of a slot whose vertices start at index 0 (`clip::replay_faces`).

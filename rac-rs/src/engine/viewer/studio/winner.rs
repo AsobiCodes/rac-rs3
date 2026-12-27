@@ -58,7 +58,7 @@ pub(super) fn scenery(d:&Device,art:Option<&super::Preset>,lights:&[u8],xyz:&[u8
         _=>None,
     }
 }
-fn selected(level:usize)->bool{
+pub(in crate::viewer) fn selected(level:usize)->bool{
     let Some(list)=std::env::var_os("RAC_STUDIO_WINNER_MAPS") else {
         return std::env::var("RAC_TEST_WINDOW").is_ok_and(|v|v=="hidden");
     };
@@ -260,6 +260,28 @@ const BAD_DATA:&str="winner: the scenery data of the map has a fault, the other 
 fn bad_data(level:usize,terrain:usize,why:&str) {
     eprintln!("winner: map {level} terrain {terrain}: stopped at {}: {why}",crate::refused::last());
     crate::refused::note(Path::new("the level's packet"),&format!("map {level}, terrain {terrain}: {why}"));
+}
+
+/// Why the last map had no renderer: 0 = an error, 1 = memory, 2 = its files.
+static WHY:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+#[derive(PartialEq,Clone,Copy,Debug)]
+pub(in crate::viewer) enum Missing {No,Again,Over(u8)}
+/// Every picture of a map in play, in an installed game (`gpu_lost::new_look_only`): no other renderer steps in for a map that has this one. It is
+/// loaded once more after 2 s; when it is still not there after 2 more, the game says why and ends.
+static SINCE:std::sync::Mutex<Option<(usize,std::time::Instant,bool)>>=std::sync::Mutex::new(None);
+/// A scene goes in or a map is left: the count begins anew.
+pub(in crate::viewer) fn scene_in() { *SINCE.lock().unwrap_or_else(|e|e.into_inner())=None; }
+pub(in crate::viewer) fn missing(level:usize,there:bool)->Missing {
+    let mut s=SINCE.lock().unwrap_or_else(|e|e.into_inner());
+    if there || !selected(level) {*s=None; return Missing::No;}
+    let now=std::time::Instant::now();
+    let (since,again)=match *s {Some((l,t,a)) if l==level=>(t,a), _=>{*s=Some((level,now,false)); return Missing::No;}};
+    if now.duration_since(since)<std::time::Duration::from_secs(2) {return Missing::No;}
+    if again {return Missing::Over(WHY.load(std::sync::atomic::Ordering::Relaxed));}
+    *s=Some((level,now,true));
+    WHY.store(0,std::sync::atomic::Ordering::Relaxed);
+    eprintln!("winner: map {level} has no renderer, loaded once more");
+    Missing::Again
 }
 
 fn take_ahead(level:usize,terrain:usize,crc:u32)->Option<Loaded> {
@@ -529,6 +551,14 @@ impl Stage {
     /// The renderer of a level. When the card runs out all the same, everything of the try is dropped and the next smaller step is taken: the
     /// slow road for a whole level only after the last one, and never without a word (`vram::slow`).
     pub(super) fn new(d:&Device,q:&Queue,p:Option<&super::Preset>,trace:Option<&super::trace::Trace>,terrain:usize,views:[(&wgpu::TextureView,Option<u32>);2],charts:Option<(&wgpu::TextureView,&wgpu::Sampler)>)->Option<Self> {
+        let mut short=false;
+        let r=Self::sized(d,q,p,trace,terrain,views,charts,&mut short);
+        // This may be a load on speculation or one that is not wanted any more: only `missing` decides, for the map in play.
+        if r.is_none() && short {WHY.store(1,std::sync::atomic::Ordering::Relaxed);}
+        r
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sized(d:&Device,q:&Queue,p:Option<&super::Preset>,trace:Option<&super::trace::Trace>,terrain:usize,views:[(&wgpu::TextureView,Option<u32>);2],charts:Option<(&wgpu::TextureView,&wgpu::Sampler)>,short:&mut bool)->Option<Self> {
         let mut least=crate::vram::least();
         loop {
             let mut tried=None;
@@ -545,7 +575,8 @@ impl Stage {
             let _=crate::viewer::gpu_lost::poll(&d, wgpu::PollType::wait_indefinitely());
             let level=p.map_or(0,|p|p.level);
             if step>=backend::upload::STEPS {
-                crate::vram::slow(level);
+                *short=true;
+                if !crate::viewer::gpu_lost::new_look_only() {crate::vram::slow(level);}
                 return None;
             }
             eprintln!("memory: map {level}: trying page step {}",step+1);
@@ -571,6 +602,7 @@ impl Stage {
         let Some((chunk,mut input,actors,_))=take_ahead(p.level,terrain,crc).or_else(||input(d,p,Some(crc),terrain,None)) else {
             static WARN:std::sync::Once=std::sync::Once::new();
             WARN.call_once(||eprintln!("winner: missing or invalid packet for level {}, retaining resident draws",p.level));
+            WHY.store(2,std::sync::atomic::Ordering::Relaxed);
             return None;
         };
         // Applied only after the unchanged selection and packet checks.
@@ -660,7 +692,8 @@ impl Stage {
         *tried=Some(step);
         // The sea round the level is a part of the try: no room for it = the next smaller step, not an error in every picture.
         let build=|| {
-            let renderer=backend::Renderer::with_currents(d,q,input,top,hits,shared,mesh,charts);
+            let renderer=wgpu::hal::vulkan::rac_pools::named("packet", ||
+                backend::Renderer::with_currents(d,q,input,top,hits,shared,mesh,charts));
             let sea=sea.map(|s|s.build(d,q));
             let bay=if sea.is_some() {None}else{bay::Bay::load(d,q,p.level)};
             (renderer,sea,bay)
@@ -684,6 +717,13 @@ impl Stage {
             direct_strips:area_strips && backend::tier::current()==backend::tier::Tier::Low,
             response:response::Response::read(p.level),present:None,film:false,active:false,actors,shadows:None,ordered:Default::default()})
     }
+    // Only the static ownership table is ready at handover. Moved ties still follow the frame.
+    pub(in crate::viewer) fn warm_layers(&mut self, scene: &crate::viewer::Scene, q: &Queue) {
+        let Some(layers) = scene.p5.as_ref().filter(|l| l.chunk == self.chunk && l.deferred()) else { return };
+        self.recess.sync(scene, &self.renderer, q);
+        layers.route_static(scene, &mut self.coverage, &self.renderer, q, &self.recess.draws);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::viewer) fn record(&mut self,d:&Device,q:&Queue,enc:&mut wgpu::CommandEncoder,
         cam:&Camera,seconds:f32,far:f32,format:TextureFormat,depth:&wgpu::TextureView,allow:bool,jitter:[f32;2],scene:&crate::viewer::Scene,volumes:bool,pg:&crate::viewer::gpuskin::PropsGpu,projection_matrix:[[f32;4];4]) {
@@ -707,7 +747,7 @@ impl Stage {
         if length<1e-6{return;}
         // [P85 SIZE] Calculated at the size the game draws its scene at, any shape. Over the limit: smaller, the merge enlarges it.
         let size=backend::extent::fit(tex.width(),tex.height(),f64::from(crate::devtune::f32("winner_max_pixels",3840.*2160.)));
-        if self.renderer.resize(d,q,size) {
+        if wgpu::hal::vulkan::rac_pools::named("packet frame", || self.renderer.resize(d,q,size)) {
             eprintln!("winner: pictures {} x {} for a scene of {} x {}",size.0,size.1,tex.width(),tex.height());
             self.present=None;
             if self.bay.is_some() {self.bay=bay::Bay::load(d,q,self.map_id);}

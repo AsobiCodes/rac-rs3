@@ -1,6 +1,7 @@
 //! [P85 BODY-MAT] The page places of a body with a companion page (`studio/body_page.rs`) in the second renderer: colour and companion take
 //! one layer each of the 512 bank, the page record names both. Same bank, same record, no new binding.
 use super::{Crowd, backend};
+use super::super::pages::early;
 use crate::viewer::studio::body_page::{FIGURE, TAG, face_on_page, paged};
 use rac_formats::{level::Texture, mesh::Mesh};
 
@@ -26,7 +27,7 @@ pub(super) fn has(mesh: &Mesh) -> bool {
 }
 
 /// Colour and companion. The companion's alpha is halved because `pages::upload` doubles it once more.
-pub(super) fn halves(t: &Texture) -> Option<[Texture; 2]> {
+pub(in crate::viewer::studio::winner) fn halves(t: &Texture) -> Option<[Texture; 2]> {
 	let n = t.w * t.w;
 	if t.w == 0 || t.h != 2 * t.w || t.rgba.len() != 2 * n {
 		return None;
@@ -43,12 +44,18 @@ impl Crowd {
 		let two = match (self.layers.get(&key), self.layers.get(&(key | DATA))) {
 			(Some(&a), Some(&b)) => [a, b],
 			_ => {
-				let two = halves(t).ok_or("companion page")?;
+				let ready = early::take(key, true, t).filter(|v| v.len() == 2);
+				let two = if ready.is_some() { None } else { Some(halves(t).ok_or("companion page")?) };
 				let a = self.take_layer().ok_or("material layer capacity")?;
 				// Entered at once: a place is only free as long as it stands nowhere.
 				let Some(b) = self.take_after(key, a) else { return Err("material layer capacity") };
-				for (layer, half) in [a, b].into_iter().zip(&two) {
-					if let Err(why) = Self::upload_layer(q, r, layer, half) {
+				for (k, layer) in [a, b].into_iter().enumerate() {
+					let done = match (&ready, &two) {
+						(Some(v), _) => super::super::pages::upload_levels(q, &r.bank1, layer, &v[k]).ok_or("bank1 upload failed"),
+						(_, Some(two)) => Self::upload_layer(q, r, layer, &two[k]),
+						_ => Err("companion page"),
+					};
+					if let Err(why) = done {
 						self.layers.remove(&key);
 						[a, b].map(|l| self.give_layer(l));
 						return Err(why);

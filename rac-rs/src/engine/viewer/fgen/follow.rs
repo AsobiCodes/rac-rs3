@@ -159,6 +159,8 @@ pub const RESTART_NOTE: crate::ui::T5 = [
 	"Se aplica al reiniciar",
 	"Si applica dopo il riavvio",
 ];
+/// Behind a value that needs a restart.
+const RESTART_WORD: crate::ui::T5 = ["restart game", "red\u{e9}marrer", "Neustart", "reiniciar", "riavvia"];
 /// The row's note while every value on offer applies at once.
 pub const AT_ONCE_NOTE: crate::ui::T5 = [
 	"Applies at once",
@@ -336,6 +338,14 @@ pub fn refresh() {
 	let (u, chosen, run) = (upscaler(), choice::chosen_raw(), running());
 	for v in 1..choice::KINDS.len() as i32 {
 		crate::ui::live::offer(choice::KEY, v, offered_with(v, u, &cap));
+	}
+	// Players took "nothing happens" for a fault (report DC-R3-FRAMEGEN): the value itself says that it waits for a new start.
+	for (v, name) in [(1, "FSR 2x"), (2, "DLSS 2x"), (3, "DLSS 3x"), (4, "DLSS 4x")] {
+		if needs_restart(v, run) && !forced() {
+			crate::ui::live::set(choice::KEY, v, format!("{name} ({})", crate::ui::rows::pick(&RESTART_WORD, crate::ui::keycaps::last_lang())));
+		} else {
+			crate::ui::live::clear(choice::KEY, v);
+		}
 	}
 	let n = note(chosen, u, &cap, run, choice::no_card(), choice::missing());
 	crate::ui::live::set_note(choice::KEY, Some(note_text(n)));

@@ -22,6 +22,8 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 /// [0.6.2 J] The game's shop is open or a box of the game waits for an answer, whoever draws it. Without this the menu keys were there only
 /// while our own page or a frozen picture was up: a shop page of the game's got the play keys, Esc was Start and nothing left it.
 static ASKS: AtomicBool = AtomicBool::new(false);
+/// The shop is open or a box waits for an answer.
+pub fn asks() -> bool { ASKS.load(Ordering::Relaxed) }
 static STACK: Mutex<Option<crate::pause_root::stack::Finder>> = Mutex::new(None);
 
 /// Game thread, once per field (weapon_keys.rs `step`): is a pause page on the stack?

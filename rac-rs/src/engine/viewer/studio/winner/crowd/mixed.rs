@@ -3,6 +3,7 @@
 //! from the source image or from the chain actually bound in this frame.
 use super::{Live, Scene};
 
+#[derive(Clone)]
 pub(super) struct Materials {
     pages: Vec<(u32,bool)>,
     indices: usize,

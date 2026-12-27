@@ -80,6 +80,13 @@ impl Drop for Turn {
 	}
 }
 
+/// An installed R&C3 draws its maps with the new renderer alone. The sets nobody has asked for are those of the one before: 600 to 860 pipelines at
+/// every start, 30 to 45 s of a processor core during play. They wait for the next loading page, menu or film. RAC_TUNE=shader_in_play=1: as before.
+fn wanted_only() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| super::gpu_lost::new_look_only() && crate::devtune::f32("shader_in_play", 0.) < 0.5)
+}
+
 /// Waits until a job may begin. None: the program ends. `asked`: a frame wants this set.
 pub(crate) fn enter(asked: bool) -> Option<Turn> {
 	loop {
@@ -90,7 +97,7 @@ pub(crate) fn enter(asked: bool) -> Option<Turn> {
 			RUNNING.fetch_add(1, Ordering::AcqRel);
 			return Some(Turn(Instant::now()));
 		}
-		if (asked || super::pipewarm::idle()) && free() && RUNNING.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+		if (asked || super::pipewarm::idle() && !wanted_only()) && free() && RUNNING.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
 			STATE.lock().unwrap_or_else(|e| e.into_inner()).last = Some(Instant::now());
 			return Some(Turn(Instant::now()));
 		}

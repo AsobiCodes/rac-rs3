@@ -1,31 +1,29 @@
-# Known faults in 0.6.2
+# Known issues in 0.6.3
 
-## Seen
-- **The game can stop responding when you open a vendor.** A player saw it twice on an earlier build. We could not make it happen again. Save before you use a vendor.
-- **The frame rate differs a lot between levels.** Some are much slower than others. Lower the preset or switch single effects off if a level is too slow.
-- **The first start after an update or a new graphics driver can take many minutes**, while the graphics are prepared.
-- Old quick saves can show old key names in some hints.
-- On one desert planet, parts of the ground look like straw instead of sand, and a few corals float a little above the ground.
-- Some leaves on Florana are paler than they should be.
-- Infinite health does not help against falls and lava.
-- On one story screen, Sasha shows as the old PS2 model.
-- The Modern 1.0 and 2.0 menus still show the PS2 health and weapon display. Only Modern 3.0 has its own.
-- With the button swap switched on, the shop still shows Cross for Buy and Yes.
-- In the log, "FAULT hook ... is not in the game library" is harmless when "interpreted" follows.
+## Startup and performance
 
-## Not tested yet
-- AMD and Intel graphics cards.
-- Controllers: the new button symbols have not been checked with a real controller.
-- Arsenal Mastery: it has not been played through. Copy the folder `player` before you switch it on. If you switch it off again, keep an older quick save.
-- Vehicles, turrets, the ship and vendor keys, and changing weapons during a fight with the new controls.
+- The first launch after an update or driver change can take several minutes. On PCs with 16 GB of RAM or less, some AMD drivers can run out of memory and cause the game to close. The Radeon RX 9000 shader change is unverified on hardware. If startup fails, please share `player\log.txt`.
+- Restart the game after enabling DLSS frame generation.
+- Frame rates vary by level. Try a lower preset or turn off individual effects. You may still notice pauses at the start of cutscenes or when many characters appear.
+
+## During play
+
+- Save before opening a vendor. A player reported two freezes on an earlier build. We couldn't reproduce them.
+- Some pillars on Marcadia disappear as you turn. Some Florana leaves look pale. On one desert planet, sand can look like straw and some coral floats.
+- In free camera mode, press P to pause. The PS2 view then hides health and weapons. With Arsenal Mastery on, that view doesn't follow the paused camera.
+- Older quick saves can show outdated key names. Even with swapped buttons, the shop shows Cross for Buy and Yes.
+- Infinite health doesn't protect against falls or lava.
+- One story screen uses Sasha's PS2 model. Modern 1.0 and 2.0 use the PS2 health and weapon display.
+- A log message saying a hook is missing from the game library is harmless if followed by "interpreted".
+
+## Untested
+
+- Intel graphics, FSR, multiple monitors and physical controllers and their button icons.
+- New controls for vehicles, turrets, the ship, vendors and weapon switching in combat.
 - French, German, Spanish and Italian.
-- FSR, frame generation and more than one monitor.
-- Installing on a hard disk (not an SSD).
-- A power cut while the installed files are being made smaller. We only tried it by ending the program.
+- A full Arsenal Mastery playthrough. Back up `player` before enabling it and keep an older quick save.
+- Hard drive installation and power loss during compression.
 
-## Does not work
-- USA and Japanese discs.
-- Linux.
-- Graphics cards without Vulkan ray tracing.
-- DirectX 12 has no ray tracing and is untested.
-- HDR.
+## Unsupported
+
+US and Japanese discs, Linux, HDR and cards without Vulkan ray tracing. The game uses Vulkan even if you select DirectX 12 in launcher 0.2.2.

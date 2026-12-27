@@ -3,7 +3,7 @@
 //! The game thread asks for the console's picture field by field (`field`; engine gsfull/beside.rs draws it beside the overlay of the same
 //! field), the window keeps the last ones with the game's camera of their field (`arrived`) and hands the engine the two the shown picture lies
 //! between (`frame`): its split_given.rs brings both to the shown camera, so the two halves show the same moment at the same place.
-//! Out while there is no world of ours (films, loading, title), with F1 on, with the free camera, and until the card has its programs (some
+//! Out while there is no world of ours (films, loading, title), with F1 on, with the free camera while a mod runs and the game is held or where the follow camera does not draw (films, rides), and until the card has its programs (some
 //! seconds at the first F10 ever on a PC): the whole window is then the one picture there is. Pause: the last picture stays.
 //! `RAC_TUNE split_smooth=0`: no picture between two fields on either side (both at the game's even 50).
 use crate::addrs::View;
@@ -25,6 +25,8 @@ struct Kept {
 	field: u64,
 	view: View,
 	pic: FinePic,
+	/// Drawn from the free camera.
+	air: bool,
 }
 
 thread_local! {
@@ -70,7 +72,7 @@ pub fn arrived(shared: &Shared, field: u64, pic: FinePic) {
 	KEPT.with(|k| {
 		let mut k = k.borrow_mut();
 		k.retain(|x| x.field < field); // a load begins its fields anew
-		k.push_back(Kept { field, view, pic });
+		k.push_back(Kept { field, view, pic, air: crate::director::handed(view.eye) });
 		while k.len() > 2 {
 			k.pop_front();
 		}
@@ -84,12 +86,15 @@ pub fn smooth() -> bool {
 
 /// Window, before `Gpu::draw`: the left half of this picture (`cam`: our world is in it, seen from `shown`; `making`: the card's programs are).
 pub fn frame(g: &mut Gpu, field: u64, shown: Option<&View>, cam: Option<&Camera>, frozen: bool, making: bool) {
-	let given = shown.zip(cam).filter(|_| splitview::active() && !rac_engine::devcam::flying()).and_then(|(v, c)| {
+	let given = shown.zip(cam).filter(|_| splitview::active()).and_then(|(v, c)| {
 		KEPT.with(|k| {
 			let k = k.borrow();
 			let new = k.back().filter(|n| frozen || (n.field..=n.field + LATE).contains(&field))?;
+			// The free camera: only pictures drawn from it (director.rs `hand`), none of them any more once it is off, and with a mod none while the game is held (held_field.rs).
+			let fly = rac_engine::devcam::flying();
+			if fly != new.air || fly && rac_engine::devcam::frozen() && crate::held_field::out() { return None; }
 			let t = crate::smooth::fraction().filter(|_| new.field == field);
-			let old = t.and_then(|_| k.iter().find(|o| o.field + 1 == new.field));
+			let old = t.and_then(|_| k.iter().find(|o| o.field + 1 == new.field && o.air == new.air));
 			let t = if old.is_some() { t.unwrap_or(1.0) } else { 1.0 };
 			Some(SplitGiven { newer: side(new, v), older: old.map(|o| side(o, v)), t, at: field as f64 + t as f64, tan_half: c.tan_half })
 		})
@@ -98,7 +103,8 @@ pub fn frame(g: &mut Gpu, field: u64, shown: Option<&View>, cam: Option<&Camera>
 		_ if !splitview::active() => (OFF, ""),
 		Some(_) => ("PS2 picture left, ours right", ""),
 		None if cam.is_none() || shown.is_none() => ("out, no world of ours in the picture", ""),
-		None if rac_engine::devcam::flying() => ("out, free camera", ""),
+		None if rac_engine::devcam::flying() && rac_engine::devcam::frozen() && crate::held_field::out() => ("out, free camera with the game held and a mod on", "PS2: NOT WITH A MOD WHILE THE GAME IS HELD"),
+		None if rac_engine::devcam::flying() => ("out, free camera without a follow camera", ""),
 		None if crate::ps2_view::on() => ("out, F1 shows the PS2 picture alone", ""),
 		None if making => ("waits, the graphics card makes its programs", "PS2: ONE MOMENT"),
 		None => ("waits for the PS2 picture", ""), // a pause page covers the window, a load takes two or three fields

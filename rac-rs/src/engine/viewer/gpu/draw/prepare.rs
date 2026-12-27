@@ -18,6 +18,14 @@ impl Gpu {
 	/// load may be cancelled, and its texture slot numbers can differ after streaming.
 	pub fn studio_select(&mut self, level: usize, textures: &std::collections::HashMap<u32,rac_formats::level::Texture>) {
 		crate::vram::window(self.config.width, self.config.height);
+		#[cfg(feature="scene-winner")]
+		crate::viewer::studio::winner::scene_in();
+		// The loading screen may have drawn with the previous level's light.
+		if crate::vram_stores::before_play() && ((crate::looks::get().sunless)(level) || !crate::gfx::graphics().shadows)
+			&& self.sun.targets(&self.device, false, false, true) {
+			rebind_metal(&self.device, &self.volfog.soft, &self.sun, &self.metalenv, (&mut self.pbind, &self.pbuf), (&mut self.mirror, &mut self.bed));
+			self.ubind = level_bind(&self.device, &self.volfog.soft, &self.sun, &self.ubuf, &self.metalenv);
+		}
 		let chosen=crate::viewer::studio::preset(level,textures);
 		let which=chosen.map(|_|level);
         // The installed scene owns the terrain key. A level can share its
@@ -34,10 +42,28 @@ impl Gpu {
 		self.studio_slots(level,which.is_some());
 	}
 
+	/// Every picture of an installed game: the map in play has no renderer of the new look (winner.rs `missing`).
+	#[cfg(feature="scene-winner")]
+	fn level_without_renderer(&mut self) {
+		use crate::viewer::studio::winner::{Missing,missing};
+		let (Some(level),true)=(self.metalenv.studio.level,crate::viewer::gpu_lost::new_look_only()) else {return;};
+		match missing(level,self.metalenv.studio.winner.is_some()) {
+			Missing::No => {}
+			Missing::Over(why) => crate::viewer::gpu_lost::give_up(why),
+			Missing::Again => {
+				let Some(p)=crate::viewer::studio::preset_of(level) else {return;};
+				let chunk=self.metalenv.studio.chunk;
+				self.studio_put(Some(p),chunk);
+				self.studio_slots(level,true);
+			}
+		}
+	}
+
 	/// [P89 MEMORY] The card runs short in play: the level's light data again, its pages one step smaller. A pause of some seconds instead of the end.
 	pub fn shrink_level(&mut self) {
 		#[cfg(feature="scene-winner")]
 		{
+			self.level_without_renderer();
 			let (Some(level),true)=(self.metalenv.studio.level,self.metalenv.studio.winner.is_some()) else {return;};
 			if !crate::vram::take_shrink(crate::viewer::studio::winner::STEPS) {return;}
 			let Some(p)=crate::viewer::studio::preset_of(level) else {return;};
@@ -80,7 +106,10 @@ impl Gpu {
 	pub fn leave_level(&mut self) {
 		let t = std::time::Instant::now();
 		let level = self.metalenv.studio.level;
+		#[cfg(feature="scene-winner")]
+		crate::viewer::studio::winner::scene_in();
 		crate::vram_stores::playing(false);
+		self.sun.targets(&self.device, false, false, true);
 		drop(self.scene.take());
 		self.studio_ready = None;
 		crate::vram::level_left();
@@ -90,6 +119,7 @@ impl Gpu {
 		self.studio_free();
 		eprintln!("memory: level {level:?} left in {} ms: {}{}", t.elapsed().as_millis(), crate::vram::kinds(&self.device), crate::vram_stores::left_over());
 		crate::texpack::hudrepl::level_left();
+		crate::texpack::body_mat::level_left();
 		crate::vram_stores::tidy_ram();
 	}
 
@@ -125,7 +155,11 @@ impl Gpu {
 		let gfx = crate::gfx::graphics();
 		let post_on = crate::splitview::fx(gfx.enhanced() && self.modern_ok && !super::super::pipe_guard::off(super::super::pipe_guard::Effect::Post)); // [PC] split view: the one gate of every Enhanced pass below (pipe_guard.rs: off when the driver refused the post shaders)
 		let sp_sun = super::profile::span("d_sun");
-		let sun = match super::sunshadow::casts(post_on, gfx.shadows, scene.warp_shown, self.ship_fight, (crate::looks::get().sunless)(self.level)) {
+		let sunless = (crate::looks::get().sunless)(self.level);
+		let casts = super::sunshadow::casts(post_on, gfx.shadows, scene.warp_shown, self.ship_fight, sunless);
+		let points = post_on && !scene.warp_shown && gfx.shadows && self.sun.fire_maps(gfx.gi_q, true) > 0;
+		let changed = self.sun.targets(&self.device, casts, points, false);
+		let sun = match casts && !super::super::pipe_guard::off(super::super::pipe_guard::Effect::SunShadow) {
 			true => {
 				let rows = self.sun_rows();
 				let id = scene.world_verts.len() ^ (scene.radius.to_bits() as usize) << 20;
@@ -147,7 +181,7 @@ impl Gpu {
 		crate::viewer::metalpipe::set_on(u.keep_tail[1] > 0.0);
 		// [PC] Metal: the first On frame makes the real sources (metalenv.rs), a new render size a new reflection source; then the groups
 		// that hold the old ones are rebound. Off allocates none. Before the uniforms: a remade source is not read this frame.
-		if self.metalenv.alloc(u.keep_tail[1] > 0.0, self.config.width, self.config.height) {
+		if self.metalenv.alloc(u.keep_tail[1] > 0.0, self.config.width, self.config.height) || changed {
 			rebind_metal(&self.device, &self.volfog.soft, &self.sun, &self.metalenv, (&mut self.pbind, &self.pbuf), (&mut self.mirror, &mut self.bed));
 			self.ubind = level_bind(&self.device, &self.volfog.soft, &self.sun, &self.ubuf, &self.metalenv);
 		}

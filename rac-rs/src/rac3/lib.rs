@@ -42,6 +42,8 @@ mod vendor_net; // [P83] a shop that takes no key gets its input back
 mod level_gate; // [P84 GATE] maps whose files are still coming
 mod game_code; // [P83 INSTALL] linked, or the library made from the disc
 mod prepare; // [P83 INSTALL] --prepare: the shaders alone
+mod held_field; // [063] the PS2 picture while the game is held
+mod first_card; // the first preset by the card's memory
 mod install_start; // [P83 INSTALL] folders and switches of an installed game
 mod plain_page; // [P83 OWN-PAGE]
 mod prop_stretch;

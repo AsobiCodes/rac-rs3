@@ -148,7 +148,7 @@ impl SunTiles {
 		let passes = on.then(|| Self::passes(device, map, &raw_v, &view)).flatten();
 		if passes.is_some() {
 			let _ = STATE.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-		} else {
+		} else if res == super::RES {
 			STATE.store(2, Ordering::Relaxed);
 		}
 		SunTiles { _raw: raw, _tex: tex, view, side, passes }

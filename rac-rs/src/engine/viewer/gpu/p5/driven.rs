@@ -68,9 +68,9 @@ impl Stream {
         eprintln!("studio GPU layer: {n} ordered candidates, {} material runs",t.runs.len());
         Some(Self {args,bind,runs:t.runs,groups:n.div_ceil(64)})
     }
-    pub(super) fn issue(&self,p:&mut wgpu::RenderPass<'_>,mats:&[wgpu::BindGroup]) {
+    pub(super) fn issue(&self,p:&mut wgpu::RenderPass<'_>,mats:&[crate::viewer::gpu::p5::residency::Page]) {
         for &(mat,offset,n) in &self.runs {
-            p.set_bind_group(1,&mats[mat],&[]);
+            p.set_bind_group(1,mats[mat].bind(),&[]);
             p.multi_draw_indexed_indirect(&self.args,offset,n);
         }
     }

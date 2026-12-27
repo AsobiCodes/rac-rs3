@@ -9,6 +9,7 @@ use crate::addrs::{Addrs, NEXT_LEVEL, View, u32_at};
 use crate::shared::Shared;
 use crate::world::World;
 use rac_engine::viewer::gpu::arrival;
+use rac_engine::viewer::studio::ahead::shot;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -64,7 +65,8 @@ pub struct NativeState {
 	/// (field, the game's camera at the end of that field).
 	pub views: VecDeque<(u64, View)>,
 	near: VecDeque<(u64,usize,f32)>,
-	fog: VecDeque<(u64, usize, Option<crate::live_fog::Fog>, bool)>,
+	// Field, level, fog, film lighting, explicit cutscene mark.
+	fog: VecDeque<(u64, usize, Option<crate::live_fog::Fog>, bool, bool)>,
 	/// A newly loaded level, for the window to take.
 	pub(crate) world: Option<scene_load::Ready>,
 	pub(crate) scene_ctx: Option<rac_engine::viewer::gpu::SceneCtx>,
@@ -245,6 +247,43 @@ impl NativeState {
 	}
 }
 
+// Classes are appended or replaced in place. TEX0 moves keep the model number.
+fn visible_models(
+	old: &[Arc<crate::scene::RamClass>],
+	new: &[Arc<crate::scene::RamClass>],
+	list: &[crate::scene::MobyRec],
+) -> Vec<Arc<rac_formats::mobies::MobyClass>> {
+	let stamp = |c: &Arc<crate::scene::RamClass>| (c.hdr, c.model);
+	let slots = first_models(old.iter().map(stamp), new.iter().map(stamp), list.iter().filter(|m| m.alpha != 0).map(|m| m.class));
+	slots.into_iter().flatten().map(|i| new[i].class.clone()).collect()
+}
+
+fn first_models(
+	mut old: impl Iterator<Item = (u32, u32)>,
+	new: impl Iterator<Item = (u32, u32)>,
+	visible: impl Iterator<Item = u32> + Clone,
+) -> [Option<usize>; 4] {
+	let mut first = [(usize::MAX, None); 4];
+	for (i, model) in new.enumerate() {
+		if old.next() == Some(model) { continue }
+		let Some(pos) = visible.clone().take(first[3].0).position(|unit| unit == model.0) else { continue };
+		let at = first.partition_point(|&(n, _)| n < pos);
+		first[at..].rotate_right(1);
+		first[at] = (pos, Some(i));
+	}
+	first.map(|(_, i)| i)
+}
+
+#[test]
+fn visible_units_skip_tex0_changes_and_follow_the_new_weapon() {
+	let gun = 0x19_1ed0;
+	let old = [(1, 0), (gun, 7)];
+	let new = [(1, 0), (gun, 8), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)];
+	let visible = [1, 6, 6, gun, 4, 2, 5, 3];
+	assert_eq!(first_models(old.into_iter(), new.into_iter(), visible.into_iter()), [Some(6), Some(1), Some(4), Some(2)]);
+	assert_eq!(first_models(old.into_iter(), old.into_iter(), visible.into_iter()), [None; 4]);
+}
+
 /// The game thread's side: one `field` call after every field.
 pub struct Tracker {
 	/// A new scene supersedes the old scene's start-of-field readiness.
@@ -324,6 +363,14 @@ impl Tracker {
 		let ready = sh.native_live.load(Ordering::Acquire);
 		self.field(field, ram, gp, sh);
 		self.arrived.unwrap_or(ready)
+	}
+
+	/// The game is held (held_field.rs): the picture of the next field is drawn from the camera that stands in `ram` now, not from the one kept for `field`.
+	pub fn seen_from(&self, field: u64, ram: &[u8], sh: &Shared) {
+		let Some(v) = self.addrs.as_ref().and_then(|a| View::read(ram, a)) else { return };
+		if let Ok(mut s) = sh.native.lock() && let Some(k) = s.views.iter_mut().rev().find(|k| k.0 == field) {
+			k.1 = v;
+		}
 	}
 
 	/// During travel the level word changes before the previous camera and
@@ -439,8 +486,9 @@ impl Tracker {
 				while s.near.len() > KEEP { s.near.pop_front(); }
 				if s.fog.back().is_some_and(|p| p.0 >= field) { s.fog.clear(); }
 				let was = s.fog.back().is_some_and(|p| p.0 < field && p.3);
-				let film = (crate::omni_bind::cutscene(ram) || crate::live_fog::far_view(ram, field, eye, was)) && rac_engine::devtune::f32("film_air", 1.) > 0.5;
-				s.fog.push_back((field, self.level as usize, crate::live_fog::read(ram, self.level, a.basis, film), film));
+				let cut = crate::omni_bind::cutscene(ram);
+				let film = (cut || crate::live_fog::far_view(ram, field, eye, was)) && rac_engine::devtune::f32("film_air", 1.) > 0.5;
+				s.fog.push_back((field, self.level as usize, crate::live_fog::read(ram, self.level, a.basis, film), film, cut));
 				while s.fog.len() > KEEP { s.fog.pop_front(); }
 				s.live = true;
 				s.note_ties(field, hid);
@@ -485,39 +533,54 @@ impl Tracker {
 				crate::moby_fade::apply(ram, gp, key, &v, &mut list); // the game's distance fade (moby_fade.rs)
 				camera = self.unobstructed(ram, field, &v, &mut list);
 			}
-			if let Ok(mut s) = st.lock() {
-				if let (Some(eye), Some((n, drawn))) = (camera, s.views.back_mut()) {
-					if *n == field { drawn.eye = eye; }
-				}
-				if s.moby_level != self.mobies.level {
-					s.mobies.clear();
-					s.residual.clear();
-					s.moby_level = self.mobies.level;
-					s.moby_classes.clear(); // [P89 SWITCH] the old level's guns
-					s.moby_before.clear();
-				}
-				// [R3W7] A re-decoded class (TEX0 words moved) replaces its entry in place: compare the entries, not only the count.
-				if s.moby_classes.len() != self.mobies.classes.len() || s.moby_classes.iter().zip(&self.mobies.classes).any(|(a, b)| !Arc::ptr_eq(a, b)) {
-					// [P89 SWITCH] Other contents under the same header count from this field on.
-					let old: Vec<_> = s.moby_classes.iter().zip(&self.mobies.classes).filter(|(a, b)| a.hdr == b.hdr && a.model != b.model).map(|(a, _)| (field, a.clone())).collect();
-					s.moby_before.extend(old);
-					s.moby_classes = self.mobies.classes.clone();
-				}
-				s.moby_before.retain(|b| field.saturating_sub(b.0) < KEEP as u64);
-				s.mobies.push_back((field, Arc::new(list)));
-				if !self.mobies.residual.is_empty() {
-					s.residual.push_back((field, Arc::new(std::mem::take(&mut self.mobies.residual))));
-				}
-				while s.residual.front().is_some_and(|(f, _)| field.saturating_sub(*f) >= KEEP as u64) {
-					s.residual.pop_front();
-				}
-				while s.mobies.len() > KEEP {
-					s.mobies.pop_front();
-				}
-			}
+			self.publish_mobies(field, sh, camera, list);
 		}
         self.request_world(field, ram, sh, core);
     }
+
+	fn publish_mobies(&mut self, field: u64, sh: &Shared, camera: Option<[f32; 3]>, list: Vec<crate::scene::MobyRec>) {
+		let step = cfg!(panic = "unwind") && rac_engine::devtune::f32("form_step", 0.) > 0.5;
+		let mut incoming = Vec::new();
+		let mut regular = Vec::new();
+		if let Ok(mut s) = sh.native.lock() {
+			if let (Some(eye), Some((n, drawn))) = (camera, s.views.back_mut()) {
+				if *n == field { drawn.eye = eye; }
+			}
+			if s.moby_level != self.mobies.level {
+				s.mobies.clear();
+				s.residual.clear();
+				s.moby_level = self.mobies.level;
+				s.moby_classes.clear(); // [P89 SWITCH] the old level's guns
+				s.moby_before.clear();
+			}
+			// [R3W7] A re-decoded class (TEX0 words moved) replaces its entry in place: compare the entries, not only the count.
+			if s.moby_classes.len() != self.mobies.classes.len() || s.moby_classes.iter().zip(&self.mobies.classes).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+				// [P89 SWITCH] Other contents under the same header count from this field on.
+				let old: Vec<_> = s.moby_classes.iter().zip(&self.mobies.classes).filter(|(a, b)| a.hdr == b.hdr && a.model != b.model).map(|(a, _)| (field, a.clone())).collect();
+				s.moby_before.extend(old);
+				let view = s.fog.back().filter(|p| p.0 == field);
+				if view.is_some_and(|p| p.3) && shot::on() {
+					incoming = crate::first_picture::incoming(&s.moby_classes, &self.mobies.classes);
+				} else if view.is_some_and(|p| !p.3 && !p.4) && step {
+					regular = visible_models(&s.moby_classes, &self.mobies.classes, &list);
+				}
+				s.moby_classes = self.mobies.classes.clone();
+			}
+			s.moby_before.retain(|b| field.saturating_sub(b.0) < KEEP as u64);
+			s.mobies.push_back((field, Arc::new(list)));
+			if !self.mobies.residual.is_empty() {
+				s.residual.push_back((field, Arc::new(std::mem::take(&mut self.mobies.residual))));
+			}
+			while s.residual.front().is_some_and(|(f, _)| field.saturating_sub(*f) >= KEEP as u64) {
+				s.residual.pop_front();
+			}
+			while s.mobies.len() > KEEP {
+				s.mobies.pop_front();
+			}
+		}
+		shot::want(incoming);
+		if !regular.is_empty() { shot::want_regular(field, regular); }
+	}
 
     /// A restored save already has a camera. Complete the existing first-upload
     /// handshake before the EE paints field one. Do not advance actors or FX.
@@ -559,6 +622,7 @@ impl Tracker {
 		if (self.tried != Some(key) || again || moved) && self.level != 0 && !self.loading.load(Ordering::Acquire) {
 			self.tried = Some(key);
 			self.retry_at = 0;
+			if moved { shot::cancel_regular(); }
 			self.asked = want;
 			self.loading.store(true, Ordering::Relaxed);
 			let renderer = if moved {
@@ -729,12 +793,13 @@ impl Tracker {
 /// loaded world still waits to be taken (its tie indices are not the engine's yet). `field` = the game field the picture shows;
 /// `hold` = that picture is a frozen screen (the vendor, the pause menu): the world behind it is the one the game froze, so the
 /// ties it hides while the menu is up (level 7's vendor: 996 of 1478) stay as they were [C: state l7_5140, runs b12_7cn / b12_7ct].
-pub fn tie_frame(g: &mut rac_engine::viewer::Gpu, sh: &Shared, field: u64, hold: bool) {
+pub fn tie_frame(g: &mut rac_engine::viewer::Gpu, sh: &Shared, field: u64, hold: bool, cut: &mut bool) {
 	let Ok(mut s) = sh.native.lock() else { return };
 	g.tie_near = s.near.iter().rev().find(|p| p.0 <= field)
 		.filter(|p| s.live && p.1 == g.level && field - p.0 < KEEP as u64).map_or(0.0, |p| p.2);
 	let fog = s.fog.iter().rev().find(|p| p.0 <= field).filter(|p| s.live && p.1 == g.level && field - p.0 < KEEP as u64);
 	(g.fog_live, g.fog_film) = fog.map_or((None, false), |p| (p.2, p.3));
+	*cut = fog.is_some_and(|p| p.4);
 	if s.world.is_some() {
 		return;
 	}

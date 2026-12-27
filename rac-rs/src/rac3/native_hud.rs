@@ -387,6 +387,13 @@ impl Jobs {
         true
     }
 
+    /// The jobs of a field nobody is to see (held_field.rs).
+    pub(crate) fn skip(&self) {
+        let mut queue = locked(&self.queue);
+        queue.1 = None;
+        queue.0.try_iter().for_each(drop);
+    }
+
     pub(crate) fn drain(&self, ram: &[u8], overlay: bool, restored: bool,
                         pipe: &rac_engine::gsfull::ovl_pipe::GsPipe) -> (Vec<Job>, bool) {
         let world = if enabled() { locked(&WORLD).take() } else { None };

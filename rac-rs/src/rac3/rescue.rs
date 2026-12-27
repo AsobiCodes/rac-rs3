@@ -26,7 +26,7 @@ pub(crate) enum Saved {
 	Title,
 }
 
-const WHY: [[&str; 5]; 3] = [
+const WHY: [[&str; 5]; 4] = [
 	["The graphics driver was reset.", "Le pilote graphique a \u{e9}t\u{e9} r\u{e9}initialis\u{e9}.", "Der Grafiktreiber wurde zur\u{fc}ckgesetzt.",
 		"El controlador gr\u{e1}fico se ha reiniciado.", "Il driver grafico \u{e8} stato reimpostato."],
 	["The graphics card ran out of memory.", "La carte graphique n'a plus de m\u{e9}moire.", "Der Speicher der Grafikkarte ist voll.",
@@ -34,6 +34,11 @@ const WHY: [[&str; 5]; 3] = [
 	["The game's picture stopped because of a graphics error.", "L'image du jeu s'est arr\u{ea}t\u{e9}e \u{e0} cause d'une erreur graphique.",
 		"Das Bild des Spiels ist durch einen Grafikfehler stehen geblieben.", "La imagen del juego se detuvo por un error gr\u{e1}fico.",
 		"L'immagine del gioco si \u{e8} fermata per un errore grafico."],
+	["Files of this planet are missing or damaged. Use Repair in the launcher.",
+		"Des fichiers de cette plan\u{e8}te manquent ou sont endommag\u{e9}s. Utilisez Repair dans le lanceur.",
+		"Dateien dieses Planeten fehlen oder sind besch\u{e4}digt. Benutze Repair im Launcher.",
+		"Faltan archivos de este planeta o est\u{e1}n da\u{f1}ados. Usa Repair en el launcher.",
+		"Mancano file di questo pianeta o sono danneggiati. Usa Repair nel launcher."],
 ];
 const YES: [&str; 5] = ["Your game was saved.", "Votre partie a \u{e9}t\u{e9} sauvegard\u{e9}e.", "Dein Spiel wurde gespeichert.", "Tu partida se ha guardado.", "La partita \u{e8} stata salvata."];
 const APART: [&str; 5] = [

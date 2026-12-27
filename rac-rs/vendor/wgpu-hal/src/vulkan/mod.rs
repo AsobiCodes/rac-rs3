@@ -27,6 +27,7 @@ Otherwise, we manage a pool of `VkFence` objects behind each `hal::Fence`.
 mod adapter;
 pub mod rac_pools; // rac-rs: README_RAC_RS.txt
 pub mod rac_split; // rac-rs: README_RAC_RS.txt
+mod rac_ray_null; // rac-rs: README_RAC_RS.txt
 mod command;
 pub mod conv;
 mod descriptor;

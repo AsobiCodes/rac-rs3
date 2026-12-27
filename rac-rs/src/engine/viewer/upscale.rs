@@ -17,8 +17,9 @@ use super::*;
 use std::sync::OnceLock;
 
 pub(in crate::viewer) mod motion;
+mod inputs;
 pub mod choice;
-mod first_choice; // [P85] `auto`
+pub(crate) mod first_choice; // [P85] `auto`
 pub(in crate::viewer) mod dlss;
 pub mod dlss_preset;
 mod dlss_frame;
@@ -233,13 +234,8 @@ impl Prep {
 		self.view = Some(view);
 		self.gpu.get_or_insert_with(|| motion::MotionGpu::new(device, format)).prepare(device, depth, view.render);
 		self.vel.get_or_insert_with(|| velocity::VelocityGpu::new(device));
-		if self.opaque.as_ref().map_or(true, |o| o.0 != view.render) {
-			self.opaque = Some((view.render, opaque_target(device, format, view.render)));
-		}
-		if !(self.ffx_on && self.slot_on) {
-			self.alpha = None;
-		} else if self.alpha.as_ref().map_or(true, |a| a.0 != view.render) {
-			self.alpha = Some((view.render, opaque_target(device, format, view.render)));
+		if !inputs::on_demand() {
+			self.make_inputs(device, format);
 		}
 	}
 
@@ -275,7 +271,10 @@ impl Prep {
 	/// [PC] At the end of the level pass's opaque part (passes.rs, Particles Enhanced path, before the particles): the MSAA scene so
 	/// far resolved into the render-size opaque picture, the input of an upscaler's reactive mask (what the particles and
 	/// see-through effects add on top). An empty pass whose resolve is the copy; nothing while the inputs are off.
-	pub(in crate::viewer) fn opaque_copy(&self, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView) {
+	pub(in crate::viewer) fn opaque_copy(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView) {
+		if self.marks_wanted() && inputs::on_demand() {
+			self.make_inputs(device, format);
+		}
 		// Only the FSR reactive mask samples this copy. DLSS takes color, motion and depth.
 		let Some((_, view)) = self.opaque.as_ref().filter(|_| self.on && self.ffx_on) else { return };
 		self.opaque_fresh.set(true);
@@ -384,10 +383,10 @@ impl Prep {
 }
 
 /// The render-size single-sample picture `opaque_copy` resolves into (the MSAA colour's format).
-fn opaque_target(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> wgpu::TextureView {
+fn opaque_target(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32), label: &str) -> wgpu::TextureView {
 	let size = wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 };
 	let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | crate::viewer::scene_msaa::copy_usage();
-	device.create_texture(&wgpu::TextureDescriptor { label: Some("upscale opaque"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] }).create_view(&Default::default())
+	device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] }).create_view(&Default::default())
 }
 
 /// [PC] The Upscaler row's FidelityFX value (ui/live.rs): the version's short name ("FSR 3.1"), offered; `None` (no runtime or
@@ -510,6 +509,9 @@ impl Gpu {
 			Mode::Off if super::gpu::split_given() => Mode::Still,
 			m => m,
 		};
+		if enhanced {
+			self.upscale.release_unused(m);
+		}
 		if m == Mode::Off || !enhanced {
 			self.upscale.on = false;
 			return;

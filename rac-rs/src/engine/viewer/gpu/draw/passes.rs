@@ -51,7 +51,7 @@ impl Gpu {
 		// the ribbons at run 0 stay out) on the smoke and, in post, the scene; its fire + weapon rows light the level pass (flit.rs).
 		// [PC] tb4 fix S3: the light shadow maps follow the Dynamic shadows row (Off = no light shadow pass; the lights still light).
 		// Unlike the sun's (`sunshadow::casts`) they also draw on sunless levels and in the ship fight: they need no sun, and their
-		// atlas is a layer of the sun map, which `SunShadow::new` always allocates (4 layers, also at Low / the 1x1 fallback).
+		// atlas can stand alone on a level with no sun.
 		cuts.cut(&self.device, enc, "f_sky"); // [PC] enc-finish part: sky, metal env/planar, volclouds march (presenter.rs `Cuts`)
 		drop(sky_time);
         let shadow_time=super::profile::span("pre_shadow");
@@ -103,7 +103,7 @@ impl Gpu {
 			if let (true, Some(resolve), Some(glow)) = (part_on, self.post.scene(), self.post.glow()) {
 				drop(pass); crate::viewer::scene_msaa::flush(enc); // resolve copies at 1 sample
 				if post_on && !warp { let body = self.metalenv.studio.winner.as_ref().filter(|s| s.active()).map(|s| &s.coverage); self.retail_glow.take_reach(&self.queue, self.level); self.retail_glow.follow_ties(&self.queue, scene, |t| body.map_or(0., |c| c.lowered(t))); self.retail_glow.shine_core(&self.device, &self.queue, enc, &self.msaa, resolve, &self.depth, crate::viewer::post::BLOOM_FORMAT, u, self.metalenv.studio.winner.as_ref().filter(|s| s.active()).map(|s| s.lamp_front())); } // the game's lit surfaces (lamp_shine.rs)
-				self.upscale.opaque_copy(enc, crate::viewer::scene_msaa::pre_color(&self.msaa, Some(resolve))); // [PC] RAC_UPSCALE_PREP: the opaque scene before the particles (reactive mask)
+				self.upscale.opaque_copy(&self.device, self.config.format, enc, crate::viewer::scene_msaa::pre_color(&self.msaa, Some(resolve))); // [PC] RAC_UPSCALE_PREP: the opaque scene before the particles (reactive mask)
 				cuts.cut(&self.device, &mut enc, "f_lvl");
 				let generation = self.post.water_inputs().map_or(0, |w| w.3);
 				let (sim_env, size) = (super::firefx::FireEnv { device: &self.device, queue: &self.queue, pipeline: &self.pipeline, partfx: &self.partfx, format: self.config.format, depth_format: self.depth_format, view_proj: u.view_proj }, resolve.texture().size());

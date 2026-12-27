@@ -267,6 +267,7 @@ fn wants_box(code: u32) -> bool {
 /// The crash filter, after the crash lines are written (waits for the box; the filter hands on afterwards). `code`: the exception
 /// code (a stack overflow gets no box); `module`: the file name of the module the exception happened in ("" when in none).
 pub fn on_crash(code: u32, module: &str, log: fn(&str)) {
+	if crate::viewer::gpu_lost::new_look_only() { return; } // no DirectX 12 to offer
 	match crash_entry(code, GATE.boxed.load(Ordering::SeqCst), BOXING_HERE.with(|b| b.get())) {
 		Entry::Park { say } => {
 			if say {
@@ -296,6 +297,7 @@ fn freeze_due(asked: &AtomicBool, crash_box_up: bool, window_open: bool, main_cp
 /// The start-up watchdog, after a long stall of the open window or of the start (`window_open`): once, and only with a window and a
 /// blocked main thread (`main_cpu`, see `main_blocked`).
 pub fn on_freeze(window_open: bool, main_cpu: Option<f64>, log: fn(&str)) {
+	if crate::viewer::gpu_lost::new_look_only() { return; }
 	if freeze_due(&FROZEN_ASKED, GATE.boxed.load(Ordering::SeqCst), window_open, main_cpu) {
 		handle(None, log);
 	}

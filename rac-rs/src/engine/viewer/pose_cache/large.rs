@@ -10,14 +10,28 @@ use super::{MobyClass, Posed};
 use rac_formats::anim;
 use rayon::prelude::*;
 
-pub(super) fn skin(c:&MobyClass, mats:&[[f32;12]],mut spare:Option<Posed>,form:Option<&super::lean::Form>) -> Posed {
-    let len=c.skin.len().min(c.normals.len()).min(c.mesh.positions.len());
-    if let Some(f)=form && let Some((mut pos,mut normals))=spare.take_if(|s|s.0.len()==len && s.1.len()==len) {
+pub(super) const SPLIT_MIN: usize = 32768;
+
+pub(super) fn len(c: &MobyClass) -> usize {
+    c.skin.len().min(c.normals.len()).min(c.mesh.positions.len())
+}
+
+pub(super) fn fits(spare: &Posed, len: usize) -> bool {
+    spare.0.len() == len && spare.1.len() == len
+}
+
+pub(super) fn skin(c: &MobyClass, mats: &[[f32; 12]], mut spare: Option<Posed>,
+    form: Option<&super::lean::Form>, serial_parts: bool) -> Posed {
+    let len = len(c);
+    if let Some(f) = form && let Some((mut pos, mut normals)) = spare.take_if(|s| fits(s, len)) {
         let _span=crate::viewer::profile::span("pose_lean");
-        for (&i,(p,n)) in f.extra.at.iter().zip(f.extra.bend(mats,c.scale/1024.)) {pos[i]=p;normals[i]=n;}
+        for (&i, (p, n)) in f.extra.at.iter().zip(f.extra.bend(mats, c.scale / 1024., serial_parts)) {
+            pos[i] = p;
+            normals[i] = n;
+        }
         return (pos,normals);
     }
-    if len<32768 || crate::devtune::f32("pose_split",1.)<0.5 {
+    if len < SPLIT_MIN || crate::devtune::f32("pose_split",1.)<0.5 {
         return anim::skin_all(c,mats);
     }
     let _span=crate::viewer::profile::span("pose_large");

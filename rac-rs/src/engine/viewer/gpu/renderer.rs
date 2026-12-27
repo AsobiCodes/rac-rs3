@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The player's choice from the options file: Some(true) = DirectX 12, Some(false) = Vulkan, None = not chosen (Vulkan first, then wgpu's own order).
 fn chosen() -> Option<bool> {
+	if crate::viewer::gpu_lost::new_look_only() {
+		return Some(false); // DirectX 12 has no ray tracing here: a `renderer=dx12` in the file counts as Vulkan
+	}
 	crate::pcopts::PcOptions::load(&crate::pcopts::file()).renderer
 }
 

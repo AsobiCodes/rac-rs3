@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// 3 GB), which Windows counts as used, and what comes after the packet are small things that go in there. The large pages get blocks of their own.
 pub fn reserve(d: &wgpu::Device) -> usize {
 	let screen = PIXELS.load(Ordering::Relaxed) as usize * 72;
-	let full = 1_350_000_000 + screen;
+	// A 6 GB card (5.5 GB for us): 1.6 to 1.9 GB came after the packet on Marcadia and Veldin, the map was loaded again 10 s into the game with the smallest pages and
+	// the game stood for 11.6 s. These pages at once.
+	let small = crate::devtune::f32("vram_small", 1.) > 0.5 && now().is_some_and(|c| c.budget < 6_600_000_000);
+	let full = 1_350_000_000 + screen + if small { 600_000_000 } else { 0 };
 	// The level in play is loaded again because the card ran short: what the reserve is for lies on the card already and is counted in `used`. Taken
 	// off a second time it gave a 6 GB card the smallest pages with 1.1 GB free. Only the packet's own pictures are made anew.
 	if least() > 0 && crate::devtune::f32("vram_again", 1.) > 0.5 {
@@ -239,8 +242,24 @@ pub fn kinds(d: &wgpu::Device) -> String {
 	}
 	let mut list: Vec<_> = kinds.into_iter().collect();
 	list.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
-	let text: Vec<String> = list.iter().take(16).map(|(k, (n, c))| format!("{} {} ({c})", if k.is_empty() { "-" } else { k }, n / 1_000_000)).collect();
-	format!("{card}ours {} MB in blocks of {} MB, by kind in MB (number): {}", r.total_allocated_bytes / 1_000_000, r.total_reserved_bytes / 1_000_000, text.join(", "))
+	let text: Vec<String> = list.iter().take_while(|(_, (n, _))| *n >= 10_000_000).map(|(k, (n, c))| format!("{} {} ({c})", if k.is_empty() { "-" } else { k }, n / 1_000_000)).collect();
+	// A partly used block and a block held open for reuse need different cures.
+	let mut gaps = BTreeMap::<u64, (u64, usize)>::new();
+	for block in &r.blocks {
+		let used: u64 = r.allocations[block.allocations.clone()].iter().map(|a| a.size).sum();
+		let free = block.size.saturating_sub(used);
+		if free > 0 {
+			let group = gaps.entry(block.size).or_default();
+			group.0 += free;
+			group.1 += 1;
+		}
+	}
+	let sizes = gaps.iter().filter(|(_, (n, _))| *n >= 1_000_000)
+		.map(|(size, (n, count))| format!("{} MB in {count} x {} MiB", n / 1_000_000, size >> 20))
+		.collect::<Vec<_>>().join(", ");
+	let held = wgpu::hal::vulkan::rac_pools::HELD.load(Ordering::Relaxed) / 1_000_000;
+	let slack = r.total_reserved_bytes.saturating_sub(r.total_allocated_bytes) / 1_000_000;
+	format!("{card}ours {} MB in blocks of {} MB, by kind in MB (number): {} | gaps {slack} MB ({sizes}), kept allocations {held} MB", r.total_allocated_bytes / 1_000_000, r.total_reserved_bytes / 1_000_000, text.join(", "))
 }
 
 /// Some seconds after a level is in: one line.
@@ -251,4 +270,20 @@ pub fn report(d: &wgpu::Device, level: usize) {
 		CHOSEN.store(true, Ordering::Release);
 		eprintln!("memory: level {level}: {}", kinds(&d));
 	});
+}
+
+/// The memory of the graphics card the game will use, in MB, before a device is made.
+pub fn card_memory_mb() -> Option<u64> {
+	#[cfg(windows)]
+	return crate::viewer::fgen::sl_card::preferred_mb();
+	#[cfg(not(windows))]
+	None
+}
+
+/// How fast that card is: 3 = about an RTX 4080 or faster, 2 = about an RTX 4070, 1 = the rest and every unknown card.
+pub fn card_class() -> u8 {
+	#[cfg(windows)]
+	return crate::viewer::fgen::sl_card::preferred_name().map_or(1, crate::viewer::upscale::first_choice::class);
+	#[cfg(not(windows))]
+	1
 }

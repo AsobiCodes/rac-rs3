@@ -3,7 +3,10 @@
 //! still missing many after a while stays with the overlay, tex_wait.rs), and each field's records become props in a pool of slots per class (R&C2's
 //! props.rs pool, without its parts, tints, screen spots and texture refreshes). Draws use the current palette with the local skin cache.
 
+mod kept;
+mod lease;
 mod prop_frame;
+mod shot;
 use crate::scene::{MobyRec, RamClass};
 use rac_engine::gsfull::{texreq, texreq_mips};
 use rac_engine::prop::{Kind, Prop, Sched};
@@ -69,6 +72,8 @@ pub struct Props {
 	plain: crate::plain_page::Plain,
 	/// [P83 PAGE-WAIT] Detailed bodies held back until their pages are decoded.
 	page_wait: Vec<crate::plain_page::Waiting>,
+	/// Weapons whose pages are being read: (class, its page keys). They are drawn meanwhile, but not in a first picture.
+	gear_wait: Vec<(u32, Vec<(u32, Option<u64>)>)>,
 	p5_parents: HashMap<u32,u64>,
     p9_identity: HashMap<u32,u64>,
 	skins: rac_engine::viewer::pose_cache::PoseSkins,
@@ -114,7 +119,7 @@ pub struct Props {
 	lt: Option<Arc<crate::file_tex::LevelTex>>,
 }
 
-static PROPS: Mutex<Option<Props>> = Mutex::new(None);
+static PROPS: lease::Pool = lease::Pool::new();
 /// [b13 W3] Class unit -> the model generation (`RamClass::model`) whose mesh the window draws (scene.rs leaves the packets of
 /// every other class to the overlay: a class still waiting for its textures, a faceless one, a weapon not built yet).
 /// [b14 R m1] With the level generation (`Reader::level`) the set belongs to: after a level change the old level's units are no
@@ -177,9 +182,9 @@ fn residual_at(s: &crate::native::NativeState, field: u64, submitted: impl FnOnc
 /// decoded object classes. Rebind their textures and meshes on the first
 /// draw instead of discarding the set used to suppress duplicate GS draws.
 pub(crate) fn rebind(level: u64) -> bool {
+	let Some(mut guard) = PROPS.acquire() else { return false };
 	if crate::p6b_moby::on() { return false; }
-	let Ok(mut guard) = PROPS.lock() else { return false };
-	let Some(p) = guard.as_mut().filter(|p| p.level == level && !p.slots.is_empty()) else { return false };
+	let Some(p) = guard.slot().as_mut().filter(|p| p.level == level && !p.slots.is_empty()) else { return false };
 	p.stale = true;
 	p.metal = Default::default();
 	crate::fur::level_reset();
@@ -190,9 +195,7 @@ pub(crate) fn rebind(level: u64) -> bool {
 /// A new scene went into the renderer (take_world): every slot is gone.
 pub fn reset() {
 	prop_frame::clear();
-	if let Ok(mut p) = PROPS.lock() {
-		*p = None;
-	}
+	PROPS.reset();
 	clear_built();
 	rac_engine::viewer::gpu::menu_model::clear_menu_model(); // [b37 WX2] its texture slots were the old scene's
 }
@@ -203,26 +206,56 @@ pub fn reset() {
 /// ship and its moving exhaust then fight that copy in the depth test.
 /// Use only the normal texture readiness rules. No pose or GPU submission
 /// until the first actual native view, and no wait for missing textures.
-fn allocate_slots(g: &mut Gpu, p: &mut Props) -> bool {
-		p.tex.entry(WHITE_KEY).or_insert_with(|| Texture { w: 1, h: 1, rgba: vec![MISSING] });
-	let mut keys: Vec<u32> = p.meshes.values().flat_map(|m| m.faces.iter().map(|f| f.0 & rac_formats::mobies::SLOT_MASK)).collect();
-	keys.sort_unstable();
-	keys.dedup();
-	g.add_texture_slots(&keys, &p.tex);
+fn allocate_slots(g: &mut Gpu, p: &mut Props, in_frame: bool) -> bool {
+	p.tex.entry(WHITE_KEY).or_insert_with(|| Texture { w: 1, h: 1, rgba: vec![MISSING] });
+	add_textures(g, p, p.meshes.keys().copied(), in_frame);
 	g.regrow_props_reserved(&p.slots, &p.meshes, p.cast.reserve_points(g.level))
 }
 
+/// Texture slots for the meshes of `classes` (one may stand there often), and the pages of the new ones for the second draw.
+fn add_textures(g: &mut Gpu, p: &Props, classes: impl Iterator<Item = u32>, in_frame: bool) {
+	use rac_engine::viewer::studio::body_page;
+	let mut seen = std::collections::HashSet::new();
+	let (mut keys, mut pages) = (Vec::new(), Vec::new());
+	{
+		let _s = rac_engine::viewer::profile::span("grow_keys");
+		for m in classes.filter(|c| seen.insert(*c)).filter_map(|c| p.meshes.get(&c)) {
+			let own = body_page::paged(&m.uvs);
+			let mut last = None;
+			for &(k, f) in &m.faces {
+				let at = (k & rac_formats::mobies::SLOT_MASK, own && body_page::face_on_page(&m.uvs, f));
+				if last != Some(at) {
+					last = Some(at);
+					keys.push(at.0);
+					pages.push((k & rac_formats::mobies::KEY_MASK, at.1));
+				}
+			}
+		}
+		keys.sort_unstable();
+		keys.dedup();
+		pages.sort_unstable();
+		pages.dedup();
+	}
+	if in_frame {
+		g.add_body_textures(&keys, &pages, &p.tex);
+	} else {
+		g.add_texture_slots(&keys, &p.tex);
+		g.prepare_pages(&pages, &p.tex);
+	}
+}
+
 pub fn prepare_models(g: &mut Gpu, shared: &crate::shared::Shared) {
-	let Some((level, classes, field, list)) = shared.native.lock().ok().and_then(|s| {
+	let models = shared.native.lock().ok().and_then(|s| {
 		let (field, list) = s.mobies.back()?;
 		(s.live && s.world_ok).then(|| (s.moby_level, s.moby_classes.clone(), *field, list.clone()))
-	}) else { return };
-	let Ok(mut guard) = PROPS.lock() else { return };
+	});
+	let Some(mut guard) = PROPS.acquire() else { return };
+	let Some((level, classes, field, list)) = models else { return };
 	let mut p = Props { level, stale: true, ..Props::default() };
 	new_built_level(level);
 	crate::fur::level_reset();
-	{ let _phase=rac_engine::viewer::profile::span("props_decode"); p.take(&classes, field, true); }
-	crate::first_picture::settle(field + crate::field_lag::mobies(), classes.len(), p.waiting.len(), p.page_wait.len() + p.plain.calming()); // [P89] in the picture's numbers [P91]
+	{ let _phase=rac_engine::viewer::profile::span("props_decode"); p.take(&classes, field, true, false); }
+	p.settle(field, classes.len(), &list);
 	if std::env::var_os("RAC3_LAYERS_LOG").is_some() {
 		eprintln!("rac3: {} models ready before native handover at field {field}", p.meshes.len());
 	}
@@ -230,9 +263,9 @@ pub fn prepare_models(g: &mut Gpu, shared: &crate::shared::Shared) {
 	// No camera selection here: visibility and LOD remain decisions of the real frame.
 	p.grow(&list, &mut Default::default());
 	if !p.slots.is_empty() {
-		p.stale = !allocate_slots(g, &mut p);
+		p.stale = !allocate_slots(g, &mut p, false);
 	}
-	*guard = Some(p);
+	*guard.slot() = Some(p);
 }
 
 /// The GPU keeps late prop slots, volume counts and glow until overwritten.
@@ -245,52 +278,60 @@ fn no_records(g: &mut Gpu) {
 }
 
 /// Feeds this field's mobies to the engine (before `draw`).
-pub fn frame(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_formats::physics::World>) {
+pub(crate) fn frame(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_formats::physics::World>, shot: &mut crate::first_picture::Draw) {
+	frame_inner(g, shared, coll, shot);
+	g.finish_body_pages();
+}
+
+fn frame_inner(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_formats::physics::World>, shot: &mut crate::first_picture::Draw) {
 	let field = FIELD.load(std::sync::atomic::Ordering::Relaxed);
+	rac_engine::viewer::bgpool::note_scene_draw(field + crate::field_lag::mobies());
 	// [b15 P, review m3] Every way out before `glow::mobies` drops the previous field's moby glow faces (the engine keeps them
 	// otherwise: after a level change they would be tested against the new picture, during a regrow they stay at the old positions).
 	let packets = PACKET_FIELD.load(std::sync::atomic::Ordering::Relaxed);
-	let Some(((level, classes, list), residual)) = shared.native.lock().ok().and_then(|s| {
-		Some((s.mobies_at(field)?, residual_at(&s, packets, rac_engine::gsfull::orphan::submitted_at)))
+	let Some(((level, classes, list), residual, exact)) = shared.native.lock().ok().and_then(|s| {
+		Some((s.mobies_at(field)?, residual_at(&s, packets, rac_engine::gsfull::orphan::submitted_at), s.mobies.iter().rev().any(|m| m.0 == field)))
 	}) else { return no_records(g) };
 	let list = crate::smooth::mobies(shared, field, list); // [b16 O3b] frame smoothing: blended with the field before (smooth.rs)
 	// [b37 WX2] The menu model's record is drawn over the menu (wx2_menu.rs), never as a world moby.
 	let menu = list.iter().any(crate::wx2_menu::is_menu);
 	let list = if menu { Arc::new(list.iter().filter(|m| !crate::wx2_menu::is_menu(m)).cloned().collect::<Vec<_>>()) } else { list };
-	crate::first_picture::film(g.fog_film);
-	let Ok(mut guard) = PROPS.lock() else { return no_records(g) };
-	let p = guard.get_or_insert_with(Props::default);
+	shot.begin(g.fog_film);
+	let Some(mut guard) = PROPS.acquire() else { return no_records(g) };
+	let p = guard.slot().get_or_insert_with(Props::default);
 	if p.level != level {
-	prop_frame::clear();
+		prop_frame::clear();
 		*p = Props { level, stale: true, ..Props::default() };
 		new_built_level(level);
 		crate::glow::moby::none(g);
 		crate::fur::level_reset(); // [b19 M]
 	}
 	p.guard.field(field, &classes, &list);
-	{ let _phase=rac_engine::viewer::profile::span("props_decode"); p.take(&classes, field, p.slots.is_empty() || crate::first_picture::waits()); }
-	crate::first_picture::settle(field + crate::field_lag::mobies(), classes.len(), p.waiting.len(), p.page_wait.len() + p.plain.calming()); // [P89] in the picture's numbers [P91]
+	{ let _phase=rac_engine::viewer::profile::span("props_decode"); p.take(&classes, field, p.slots.is_empty() || crate::first_picture::waits(), g.fog_film); }
+	p.settle(field, classes.len(), &list);
+	if g.fog_film && !p.page_wait.is_empty() { p.prepare_shells(&list); }
 	if rac_engine::texcensus::on() { crate::tex_census::objects(field, p, &list); }
 	// Update resident slots first. A new slot built below sees the
     // finished image directly and cannot upload the same image twice.
-    { let _phase=rac_engine::viewer::profile::span("props_refresh"); p.refresh(g); }
+    { let _phase=rac_engine::viewer::profile::span("props_refresh"); p.refresh(g, &list); }
     let prep = rac_engine::viewer::profile::span("props_grow");
     let clock = crate::studio::track(g, field, &list);
-	let detailed = crate::studio::choose(&mut p.cast,g,&list);
+	let eye = shot::eye(g, shot.slots);
+	let detailed = crate::studio::choose(&mut p.cast,g,&list,eye);
+	let ready = shot.check && exact && residual.is_none() && detailed.is_some() && p.visible_ready(&list, eye);
 	// The helmet's glass, a record of its own behind the helmet's (visor.rs).
 	let plain = detailed.as_deref().unwrap_or(&list);
 	let worn = crate::visor::wear(plain, p.wardrobe.look(), |k| p.decoded.contains_key(&k));
 	let at = p.slots.len();
 	let mut recast = p.give_back();
-	let grew = p.grow(worn.as_deref().unwrap_or(plain), &mut recast);
+	let full = worn.as_deref().unwrap_or(plain);
+	let staged = p.stage(shot, ready, full);
+	let grew = p.grow(staged.as_deref().unwrap_or(full), &mut recast);
 	// [b159 P11b-3] Classes with another mesh first (the append below reads the class faces): their slots get the new vertices and the
 	// draws are laid out again. Refused (no room left, a missing texture) = the full rebuild below, with a line in the log.
 	let replace = std::mem::take(&mut p.replace);
 	if !p.stale && !replace.is_empty() {
-		let mut keys: Vec<u32> = replace.iter().filter_map(|c| p.meshes.get(c)).flat_map(|m| m.faces.iter().map(|f| f.0 & rac_formats::mobies::SLOT_MASK)).collect();
-		keys.sort_unstable();
-		keys.dedup();
-		g.add_texture_slots(&keys, &p.tex);
+		add_textures(g, p, replace.iter().copied(), true);
 		if !g.replace_props(&replace, &p.meshes) {
 			eprintln!("rac3: native: field {field}: classes {replace:x?} not replaced in place, every prop slot is built again");
 			p.stale = true;
@@ -298,10 +339,7 @@ pub fn frame(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_form
 	}
 	// Places of detailed bodies that changed hands: the other slots stay as they are.
 	if !p.stale && !recast.is_empty() {
-		let mut keys: Vec<u32> = recast.values().filter_map(|c| p.meshes.get(c)).flat_map(|m| m.faces.iter().map(|f| f.0 & rac_formats::mobies::SLOT_MASK)).collect();
-		keys.sort_unstable();
-		keys.dedup();
-		g.add_texture_slots(&keys, &p.tex);
+		add_textures(g, p, recast.values().copied(), true);
 		let moves: Vec<(usize, u32)> = recast.into_iter().collect();
 		if !g.recast_props(&moves, &p.meshes) {
 			eprintln!("rac3: native: field {field}: {} slots not given to others in place, every prop slot is built again", moves.len());
@@ -313,10 +351,7 @@ pub fn frame(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_form
 	// slots of the level, or when the engine cannot append. RAC3_PROP_APPEND=0 = build 75 (a full rebuild on every growth).
 	if grew && !p.stale && at > 0 && append_on() {
 		let new = p.slots[at..].to_vec();
-		let mut keys: Vec<u32> = new.iter().filter_map(|c| p.meshes.get(c)).flat_map(|m| m.faces.iter().map(|f| f.0 & rac_formats::mobies::SLOT_MASK)).collect();
-		keys.sort_unstable();
-		keys.dedup();
-		g.add_texture_slots(&keys, &p.tex);
+		add_textures(g, p, new.iter().copied(), true);
 		let order: Vec<usize> = (0..p.slots.len()).collect();
 		p.stale = !g.append_props(at, &new, &p.meshes, &order);
 	} else if grew {
@@ -330,7 +365,7 @@ pub fn frame(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_form
 	});
 	let display=filtered.as_deref().or(worn.as_deref()).unwrap_or(plain);
 	if p.stale && !p.slots.is_empty() {
-		if !allocate_slots(g, p) {
+		if !allocate_slots(g, p, true) {
 			return no_records(g);
 		}
 		p.stale = false;
@@ -372,13 +407,13 @@ pub fn frame(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_form
     let pose=rac_engine::viewer::profile::span("props_build");
     let mut frame = prop_frame::Frame::take(p, display, clock);
     g.planting_field(field,&p.tex);
+    shot.ready = ready;
     let shot=rac_engine::viewer::studio::snapshot::Snapshot::begin(field);
     if let Some(s)=&shot {if let Err(e)=frame.capture_palettes(s){eprintln!("palette capture: {e}");}}
     crate::moby_liquids::map_draws(g, display);
-    frame.send_pose(g,p,display);
+    frame.send_pose(g,p,display,eye);
     drop(pose);
-    { let _phase=rac_engine::viewer::profile::span("props_skin"); g.lean_ready(); frame.skin(&mut p.skins); g.lean_bodies(p.skins.lean()); }
-    { let _phase=rac_engine::viewer::profile::span("props_trace"); frame.trace(g,p,display); }
+    skin_and_trace(g, shared, &mut frame, p, display, eye);
     let (props, fx_posed) = (&frame.props, &frame.fx_posed);
 	// [b14 G] Clank's eyes and the moby lamps feed the retail glow (glow_moby.rs).
 	crate::glow::mobies(g, p.level, &p.decoded, &p.ram_tex, p.lt.as_deref(), props, fx_posed);
@@ -395,6 +430,27 @@ pub fn frame(g: &mut Gpu, shared: &crate::shared::Shared, coll: Option<&rac_form
 	frame.recycle();
 }
 
+fn skin_and_trace(g: &mut Gpu, shared: &crate::shared::Shared, frame: &mut prop_frame::Frame,
+	p: &mut Props, display: &[MobyRec], eye: Option<[f32; 3]>) {
+	use std::sync::atomic::Ordering::Relaxed;
+	let cleared = {
+		let _phase = rac_engine::viewer::profile::span("props_skin");
+		g.lean_ready();
+		let trace = if !shared.quit.load(Relaxed) && !shared.quit_req.load(Relaxed) && !shared.over.load(Relaxed)
+			&& rac_engine::devtune::f32("ray_side", 0.) > 0.5 && rac_engine::viewer::studio::active(g.level)
+		{
+			g.studio_dynamic()
+		} else {
+			None
+		};
+		let cleared = frame.skin_scene(&mut p.skins, trace);
+		g.lean_bodies(p.skins.lean());
+		cleared
+	};
+	let _phase = rac_engine::viewer::profile::span("props_trace");
+	frame.trace(g, p, display, eye, cleared);
+}
+
 impl Props {
 	/// Is a class or a picture still on its way (tex_census.rs)?
 	pub(crate) fn waits(&self) -> bool {
@@ -405,7 +461,7 @@ impl Props {
 	/// becomes a mesh.
 	/// While one plays (`all` false) no second body is made in a picture that spent `decode_ms` on them: the others keep waiting (the game's
 	/// picture shows them so long). Several bodies coming into view at once held a picture for 20 to 110 ms.
-	fn take(&mut self, classes: &[Arc<RamClass>], field: u64, all: bool) {
+	fn take(&mut self, classes: &[Arc<RamClass>], field: u64, all: bool, film: bool) {
 		let clock = std::time::Instant::now();
 		let room = rac_engine::devtune::f32("decode_ms", 0.);
 		let mut made = 0;
@@ -435,7 +491,11 @@ impl Props {
 			if rac_engine::devtune::f32("body_ahead", 1.) > 0.5 {
 				let id = rac_engine::viewer::studio::visual_identity(&c.class);
 				if self.expected.insert(id) {
-					rac_engine::gsfull::texreq_name::expect(id);
+					if film && rac_engine::viewer::studio::ahead::shot::pages() {
+						rac_engine::texpack::body_mat::expect(id);
+					} else {
+						rac_engine::gsfull::texreq_name::expect(id);
+					}
 				}
 			}
 			self.waiting.retain(|(w, _)| w.hdr != c.hdr);
@@ -495,7 +555,7 @@ impl Props {
 
 	/// [R3W8] GS textures whose texels changed in VRAM since their key was made (texreq version): new texels under the same key,
 	/// the engine re-uploads its slots in place (R&C2 props.rs `refresh_ram_textures`).
-	fn refresh(&mut self, g: &mut Gpu) {
+	fn refresh(&mut self, g: &mut Gpu, list: &[MobyRec]) {
 		let mut changed = Vec::new();
 		let packs = crate::p6b_moby::on();
 		for (&t0, e) in self.ram_tex.iter_mut() {
@@ -545,7 +605,7 @@ impl Props {
 		}
 		self.plain.refresh(&mut self.tex, &mut changed); // [P83 OWN-PAGE]
 		self.bare_bodies();
-		self.release_pages();
+		self.release_pages(list);
 		changed.append(&mut self.file_push);
         changed.sort_unstable();
         changed.dedup();
@@ -570,12 +630,21 @@ impl Props {
 		})
 	}
 
-	/// Each field: the detailed bodies whose pages are all there now may be drawn.
-	fn release_pages(&mut self) {
+	/// Each field: the detailed bodies whose pages are all there now may be drawn. Of those the game draws now (as the PS2 body) one a picture:
+	/// each takes 5 to 20 ms to put in, and the pages of a whole group arrive together. RAC_TUNE release_one=0: all at once.
+	fn release_pages(&mut self, list: &[MobyRec]) {
+		if self.page_wait.is_empty() {
+			return;
+		}
+		let one = rac_engine::devtune::f32("release_one", 1.) > 0.5 && !crate::first_picture::waits();
+		let shown: std::collections::HashSet<u32> = if one { list.iter().map(|m| crate::studio::alias(m.class)).collect() } else { Default::default() };
+		let mut came = false;
 		for (alias, keys, left) in std::mem::take(&mut self.page_wait) {
-			if left > 0 && self.pages_open(&keys) {
+			let seen = shown.contains(&alias);
+			if left > 0 && (seen && came || self.pages_open(&keys)) {
 				self.page_wait.push((alias, keys, left - 1));
 			} else {
+				came |= seen;
 				if left == 0 {
 					eprintln!("studio: body {alias:#x}: a page did not arrive in time, drawn without it");
 				}
@@ -679,7 +748,7 @@ impl Props {
 		}
         let (root,part)=crate::moby_parts::split(c.hdr);
         let identity=rac_engine::viewer::studio::visual_identity(&cl);
-        self.p9_identity.insert(c.hdr,identity);
+        let previous=self.p9_identity.insert(c.hdr,identity);
         self.p9_identity.insert(crate::studio::alias(c.hdr),identity);
         if part.is_none() {
             self.p5_parents.insert(root,identity);
@@ -699,7 +768,11 @@ impl Props {
 		let texels = |k: u32| level.and_then(|l| l.tex.get(&k)).map(|t| Texture { w: t.w, h: t.h, rgba: t.rgba.clone() });
 		if equipped {
 			self.plain.give(crate::plain_page::Set::Body(identity), &mut cl.mesh, &of, texels, &mut self.tex); // [P83 BODY-PAGES] weapons, Clank's arms
+			let keys = crate::plain_page::keys(&cl.mesh, &of);
+			self.gear_wait.retain(|w| w.0 != c.hdr);
+			if self.pages_open(&keys) { self.gear_wait.push((c.hdr, keys)); }
 		}
+		let mut high = None;
 		if !equipped && let Some(mut model)=crate::studio::form(&mut self.cast,c.hdr,&mut cl) {
 			self.plain.forget(alias, identity); // [P91]
 			if self.cast.own_page(alias) {
@@ -727,21 +800,34 @@ impl Props {
 				}
 				None => { crate::visor::key(alias).and_then(|k| self.decoded.remove(&k)); } // another body under this header
 			}
-			self.meshes.insert(alias, model.mesh.clone());
-			self.decoded.insert(alias, Arc::new(model));
+			high = Some(model);
 			// [P83 OWN-PAGE] From farther away the PS2 mesh is drawn: with its original page when the new one has another layout.
 			if self.cast.own_page(alias) {
 				self.plain.give(crate::plain_page::Set::Under, &mut cl.mesh, &of, texels, &mut self.tex);
 			}
 		}
 		crate::door_pane::add_tips(&mut cl, &self.tex);
-		self.replaced(alias);
-		self.meshes.insert(c.hdr, cl.mesh.clone());
-		self.decoded.insert(c.hdr, Arc::new(cl));
+		self.install(c, &last, cl, high, previous == Some(identity) && !local && !c.file);
 		self.models.insert(c.hdr, c.model);
 		set_built(c.hdr, Some(c.model));
-		self.replaced(c.hdr);
 		true
+	}
+
+	fn install(&mut self, c: &RamClass, last: &[u32], cl: MobyClass, high: Option<MobyClass>, candidate: bool) {
+		let alias = crate::studio::alias(c.hdr);
+		let kept = candidate
+			&& rac_engine::devtune::f32("class_kept", 1.) > 0.5
+			&& self.keep(c, last, &cl, high.as_ref());
+		if !kept {
+			if let Some(model) = high {
+				self.meshes.insert(alias, model.mesh.clone());
+				self.decoded.insert(alias, Arc::new(model));
+			}
+			self.replaced(alias);
+			self.meshes.insert(c.hdr, cl.mesh.clone());
+			self.decoded.insert(c.hdr, Arc::new(cl));
+			self.replaced(c.hdr);
+		}
 	}
 
 	/// [b159 P11b-3] The mesh of `class` is another one now: its slots, if it has any, are made again.

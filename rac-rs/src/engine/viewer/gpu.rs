@@ -41,6 +41,7 @@ mod device_plan; // [PC] v0.5.2 (#98): the device ladder (features / limits that
 mod dlss_vk; // [PC] DLSS: the window's Vulkan instance / device with NGX's extensions (upscale/dlss.rs)
 mod adapter_report;
 pub(in crate::viewer) mod scene_ctx;
+mod world_vertices;
 pub mod studio_ahead;
 pub mod p5;
 pub(in crate::viewer) mod buffer_fit;
@@ -60,6 +61,7 @@ pub(in crate::viewer) mod moby_add;
 pub(in crate::viewer) mod moby_fire;
 mod props_set;
 mod pack_feed;
+mod tex_ready; // a new texture slot's values, many beside each other
 pub(in crate::viewer) mod ov_depth;
 pub mod menu_art_anim;
 pub(in crate::viewer) mod tail_order;

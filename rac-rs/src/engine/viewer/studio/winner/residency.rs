@@ -56,12 +56,14 @@ impl Crowd {
         let mut start=self.base_v;
         let mut first=self.base_j;
         for key in keys {
+            let stamp=self.next_stamp();
             let item=self.slots.get_mut(&key).unwrap();
             let palette=&mut rows[first..first+item.len];
             palette.copy_from_slice(&old[item.first..item.first+item.len]);
             if item.start!=start || item.first!=first {
                 rebase(&mut item.bind,item.first,first);
                 for ix in &mut item.indices {*ix=*ix-item.start+start;}
+                item.stamp=stamp;
                 if item.start!=start {for row in palette {row[19]=-8192.;}}
                 item.start=start;
                 item.end=start+item.bind.len() as u32;

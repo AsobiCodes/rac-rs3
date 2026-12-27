@@ -58,6 +58,23 @@ pub fn frame_pool_init() {
 	}
 }
 
+thread_local! {
+    pub(super) static SCENE_DRAW: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static LOCAL_FRAME_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Only the owner of the local render pool may start extra frame work.
+pub fn local_frame_threads() -> usize {
+    LOCAL_FRAME_THREADS.with(std::cell::Cell::get)
+}
+
+/// Identify redraws even when the camera diagnostics are off.
+pub fn note_scene_draw(field: u64) {
+    if super::framecsv::events::enabled() {
+        SCENE_DRAW.with(|draw| draw.set((field, draw.get().1.wrapping_add(1))));
+    }
+}
+
 /// A responsive window owns the process-wide pool. Give the render
 /// thread a local registry so it can execute pose work while joining.
 /// Keep shader compilation and texture decoders on their own workers.
@@ -71,7 +88,11 @@ pub fn render_workers()->Option<rayon::ThreadPool> {
         .stack_size(8<<20).thread_name(|i|format!("pose-worker-{i}"))
         .start_handler(|_|crate::hot::thread()).build();
     match result {
-        Ok(p)=>{eprintln!("frame pool: {} local workers, including the render thread",p.current_num_threads());Some(p)}
+        Ok(p) => {
+            LOCAL_FRAME_THREADS.with(|n| n.set(p.current_num_threads()));
+            eprintln!("frame pool: {} local workers, including the render thread",p.current_num_threads());
+            Some(p)
+        }
         Err(e)=>{eprintln!("frame pool: local registration failed {e}");None}
     }
 }
@@ -99,6 +120,7 @@ mod tests {
 	#[test]
 	fn spawn_runs_on_its_own_thread_and_pool() {
 		let h = super::spawn("bgtest", 8 << 20, || {
+			assert_eq!(super::local_frame_threads(), 0);
 			let name = std::thread::current().name().map(str::to_string);
 			let v = (0..5000u32).into_par_iter().map(|x| x * 2).collect::<Vec<_>>();
 			let workers = (0..64u32).into_par_iter().map(|_| std::thread::current().name().unwrap_or("").to_string()).collect::<Vec<_>>();

@@ -34,3 +34,6 @@ Without it nothing differs from the original.
 src/vulkan/adapter.rs: two stores of card memory, one for what belongs to a level, one for what stays (blocks were held open by a few small things).
 src/vulkan/rac_pools.rs, adapter.rs: while a level is played an empty block is kept and used again, uploads lie in blocks of 64 MB (vkFreeMemory held every queue for 7 to 36 ms).
 How many are kept follows the card's size (`limits`; RAC_VRAM_GB=N counts as that size).
+
+2026-12-26: src/vulkan/rac_ray_null.rs (new), its `mod` line in src/vulkan/mod.rs and two `strip` lines in src/vulkan/device.rs: on AMD cards the stores of a
+null ray query that naga 30.0.1 writes for a query declared in a loop are taken out (not valid SPIR-V, AMD's LLPC driver ends the program on them).

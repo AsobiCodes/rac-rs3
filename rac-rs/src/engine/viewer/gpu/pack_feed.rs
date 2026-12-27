@@ -3,7 +3,37 @@
 //! uploaded them: their face keys get texture slots here, so `append_props` / `regrow_props` can then place those classes. And
 //! R&C2's ties take the colours the game sends each field (rac2/tiecol.rs) instead of colours baked at load.
 
+use super::tex_ready::Ready;
 use super::*;
+
+fn slot_for(key: u32) -> u32 {
+	let kcode = if super::k_slot(key) { key >> crate::mobies::K_CODE_SHIFT } else { 0 };
+	key & (crate::mobies::KEY_MASK | 3 << crate::shrubs::WRAP_SHIFT) | kcode << crate::mobies::K_CODE_SHIFT
+}
+
+#[cfg(any(feature = "scene-winner", test))]
+fn refreshing(keys: &[u32], old: &HashSet<u32>) -> bool {
+	!old.is_empty() && keys.iter().any(|&key| old.contains(&slot_for(key)))
+}
+
+fn slot_requests(keys: &[u32], textures: &HashMap<u32, Texture>, slots: &HashMap<u32, usize>, old: &mut HashSet<u32>) -> (Vec<(u32, u32)>, Vec<u32>) {
+	let mut again = Vec::new();
+	let mut fresh: Vec<(u32, u32)> = Vec::new();
+	for &key in keys {
+		let slot_key = slot_for(key);
+		let tex = key & crate::mobies::KEY_MASK;
+		if slots.contains_key(&slot_key) {
+			if old.remove(&slot_key) && textures.contains_key(&tex) && !again.contains(&tex) {
+				again.push(tex);
+			}
+			continue;
+		}
+		if !fresh.iter().any(|f| f.1 == slot_key) {
+			fresh.push((key, slot_key));
+		}
+	}
+	(fresh, again)
+}
 
 /// [b159 V2b-2] Writes the levels `SceneCtx::upload_slot` would make for `t` (its own `chain`, else the box mips of the scene sampler, none
 /// for a wrap sampler) into `tex`. False, nothing written: another size or number of levels.
@@ -36,32 +66,72 @@ impl Gpu {
 	/// moby draw word and see-through flag. Slots added here are not in the bindless array (ties and shrubs only) and take no
 	/// texture-pack replacement. Returns the number of slots added (0 without a scene).
 	pub fn add_texture_slots(&mut self, keys: &[u32], textures: &HashMap<u32, Texture>) -> usize {
-		let Some(mut scene) = self.scene.take() else { return 0 };
-		let ctx = self.ctx();
-		let mut n = 0;
-		let mut again = Vec::new();
-		for &key in keys {
-			let wrap = (key >> crate::shrubs::WRAP_SHIFT) & 3;
-			let moby = super::k_slot(key);
-			let kcode = if moby { key >> crate::mobies::K_CODE_SHIFT } else { 0 };
-			let slot_key = key & (crate::mobies::KEY_MASK | 3 << crate::shrubs::WRAP_SHIFT) | kcode << crate::mobies::K_CODE_SHIFT;
-			let tex = key & crate::mobies::KEY_MASK;
-			if scene.tex_slots.contains_key(&slot_key) {
-				if scene.old_slots.remove(&slot_key) && textures.contains_key(&tex) && !again.contains(&tex) {
-					again.push(tex);
+		self.feed_slots(keys, textures, |_, _| None)
+	}
+
+	pub fn add_body_textures(&mut self, keys: &[u32], pages: &[(u32, bool)], textures: &HashMap<u32, Texture>) -> usize {
+		#[cfg(feature = "scene-winner")]
+		{
+			use crate::viewer::studio::winner::pages::early::pair;
+			if pair::enabled() && self.metalenv.studio.winner.is_some() && self.scene.as_ref().is_some_and(|s| !refreshing(keys, &s.old_slots)) {
+				let generation = crate::serve::generation();
+				let mut made = None;
+				let n = self.feed_slots(keys, textures, |g, some| {
+					if !pair::current(generation) {
+						return None;
+					}
+					let stage = g.metalenv.studio.winner.as_ref()?;
+					let batch = stage.body_pages(pages, textures)?;
+					let level = g.metalenv.studio.level;
+					let (ready, result) = batch.join(some.len(), || Ready::all(level, some, textures));
+					made = Some(result);
+					Some(ready)
+				});
+				if !pair::current(generation) {
+					return n;
 				}
-				continue;
+				if let Some(batch) = made {
+					batch.publish();
+				} else {
+					self.prepare_pages(pages, textures);
+				}
+				return n;
 			}
-			let t = textures.get(&tex);
-			let chain = moby_chain(slot_key, t).filter(|_| kcode != 0);
-			scene.bind_groups.push(ctx.upload_slot(tex, t, chain.as_ref().map(|c| c.as_slice()), wrap, false));
-			scene.tex_slots.insert(slot_key, scene.bind_groups.len() - 1);
-            scene.tie_alpha.prop(scene.bind_groups.len()-1,t,chain.as_ref().map(|c|c.as_slice()));
-			scene.slot_words.push(moby_word(slot_key, t) | crate::viewer::studio::actor_surface(self.metalenv.studio.level,t));
-			let one: HashMap<u32, usize> = [(slot_key, 0)].into_iter().collect();
-			scene.clear_tex.push(clear_slots(&one, 1, textures)[0]);
-			n += 1;
 		}
+		let n = self.add_texture_slots(keys, textures);
+		self.prepare_pages(pages, textures);
+		n
+	}
+
+	fn feed_slots(&mut self, keys: &[u32], textures: &HashMap<u32, Texture>, first: impl FnOnce(&Self, &[(u32, u32)]) -> Option<Vec<Ready>>) -> usize {
+		let Some(mut scene) = self.scene.take() else { return 0 };
+		let (fresh, again) = slot_requests(keys, textures, &scene.tex_slots, &mut scene.old_slots);
+		if !fresh.is_empty() {
+			let _s = super::profile::span("tex_slots");
+			let ctx = self.ctx(); // waits for the present thread's submit
+			let mut first = Some(first);
+			for some in fresh.chunks(super::tex_ready::AT_ONCE) {
+				let ready = first.take().and_then(|f| f(self, some)).unwrap_or_else(|| {
+					let _s = super::profile::span("tex_ready");
+					Ready::all(self.metalenv.studio.level, some, textures)
+				});
+				let _gpu = super::profile::span("tex_slots_gpu");
+				for r in ready {
+					let tex = r.key & crate::mobies::KEY_MASK;
+					let sampler = if r.wrap != 0 { &ctx.wrap_samplers[r.wrap as usize - 1] } else { &ctx.sampler };
+					let bind = match &r.chain {
+						Some(c) => ctx.upload_chain(c, sampler),
+						None => ctx.upload_mips(textures.get(&tex), sampler, r.mips),
+					};
+					scene.bind_groups.push(bind);
+					scene.tex_slots.insert(r.slot_key, scene.bind_groups.len() - 1);
+					scene.tie_alpha.prop_bounds(scene.bind_groups.len() - 1, r.alpha);
+					scene.slot_words.push(r.word);
+					scene.clear_tex.push(r.clear);
+				}
+			}
+		}
+		let n = fresh.len();
 		self.scene = Some(scene);
 		for tex in again {
 			self.replace_texture_slots(tex, textures);
@@ -541,6 +611,23 @@ pub(in crate::viewer) fn turn_normal(m: &[[f64; 3]; 3], n: [f32; 3]) -> [f32; 3]
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn stale_slots_are_checked_before_removal_and_refreshed_in_order() {
+		let wrap = 2 << crate::shrubs::WRAP_SHIFT;
+		let k = 3 << crate::mobies::K_CODE_SHIFT;
+		let face = 0x10007 | k | wrap;
+		let slots = HashMap::from([(5, 0), (3, 1), (5 | wrap, 2), (9, 3)]);
+		let mut old = HashSet::from([5, 3, 5 | wrap, 9]);
+		let keys = [face, 5 | k, 3, face | crate::mobies::CULL_FRONT, 5 | wrap, 9, face ^ k];
+		let textures = [3, 5].map(|key| (key, Texture { w: 1, h: 1, rgba: vec![[0; 4]] })).into_iter().collect();
+		assert!(!refreshing(&[face], &old));
+		assert!(refreshing(&keys, &old));
+		let (fresh, again) = slot_requests(&keys, &textures, &slots, &mut old);
+		assert!(old.is_empty());
+		assert_eq!(again, [5, 3]);
+		assert_eq!(fresh, [(face, face), (face ^ k, face ^ k)]);
+	}
 
 	// A quarter turn about z then a move by (10, 20, 30).
 	const TURN: Affine = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 30.0];

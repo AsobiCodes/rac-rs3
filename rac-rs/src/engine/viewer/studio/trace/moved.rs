@@ -6,6 +6,8 @@ use crate::viewer::gpu::coverage::{Cell,Guest};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
+mod beside;
+
 struct Cut {soup:Vec<u8>,parts:Vec<Piece>}
 #[derive(Default)]
 pub(super) struct Moved {
@@ -52,11 +54,13 @@ impl Trace {
         let at=||m.guests.iter().map(|g|(g.tie,g.at));
         let groups=self.chunks.as_mut().map(|c|{let local=c.local();(&mut c.spans,local)});
         let mut out=kept::Out{pos:&mut self.pos,tri:&mut self.tri,groups};
-        kept::follow(&mut out,&m.parts,at(),m.era,&mut self.slots,crate::devtune::f32("moved_keep",1.)>0.5);
+        let keep=crate::devtune::f32("moved_keep",1.)>0.5;
+        let previous=(keep && crate::devtune::f32("moved_update",1.)>0.5).then(||self.previous.scenery());
+        kept::follow(&mut out,&m.parts,at(),m.era,&mut self.slots,keep,previous);
         if crate::devtune::f32("moved_check",0.)>0.5 {
             let (mut p,mut t,mut s,mut slots)=(Vec::new(),Vec::new(),Vec::new(),Vec::new());
             let local=out.groups.as_ref().map(|g|g.1);
-            kept::follow(&mut kept::Out{pos:&mut p,tri:&mut t,groups:local.map(|l|(&mut s,l))},&m.parts,at(),m.era,&mut slots,false);
+            kept::follow(&mut kept::Out{pos:&mut p,tri:&mut t,groups:local.map(|l|(&mut s,l))},&m.parts,at(),m.era,&mut slots,false,None);
             let same=bytemuck::cast_slice::<_,u8>(&p)==bytemuck::cast_slice::<_,u8>(out.pos) && t==*out.tri && out.groups.as_ref().is_none_or(|g|*g.0==s);
             static SEEN:[std::sync::atomic::AtomicU32;2]=[const{std::sync::atomic::AtomicU32::new(0)};2];
             let n=SEEN[usize::from(!same)].fetch_add(1,std::sync::atomic::Ordering::Relaxed);

@@ -269,6 +269,11 @@ pub struct SaveGate {
 }
 
 impl SaveGate {
+	/// A save is asked for and waits for the memory card: the game has to go on until it is made.
+	pub fn waiting(&self) -> bool {
+		self.pending
+	}
+
 	pub fn poll(&mut self, request: bool, card_busy: bool, field: u64) -> bool {
 		self.pending |= request;
 		if !self.pending {

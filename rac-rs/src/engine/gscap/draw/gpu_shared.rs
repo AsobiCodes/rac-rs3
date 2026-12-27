@@ -312,7 +312,7 @@ fn pick(want: &str) -> Option<Dev> {
 fn own_is_dx12() -> bool {
     match wgpu::Backends::from_env() {
         Some(b) => b == wgpu::Backends::DX12,
-        None => crate::pcopts::PcOptions::load(&crate::pcopts::file()).renderer_dx12(),
+        None => !crate::viewer::gpu_lost::new_look_only() && crate::pcopts::PcOptions::load(&crate::pcopts::file()).renderer_dx12(),
     }
 }
 

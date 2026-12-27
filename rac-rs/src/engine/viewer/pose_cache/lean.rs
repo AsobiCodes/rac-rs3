@@ -15,12 +15,17 @@ pub struct Part {
 	rows: Vec<([f32; 3], [f32; 3], Skin)>,
 }
 impl Part {
-	fn new(c: &MobyClass, at: Vec<usize>) -> Self {
+	pub(super) fn new(c: &MobyClass, at: Vec<usize>) -> Self {
 		Part { rows: at.iter().map(|&i| (c.mesh.positions[i], c.normals[i], c.skin[i])).collect(), at }
 	}
-	pub(super) fn bend(&self, mats: &[[f32; 12]], unit: f32) -> Vec<([f32; 3], [f32; 3])> {
+	pub(super) fn bend(&self, mats: &[[f32; 12]], unit: f32, serial: bool) -> Vec<([f32; 3], [f32; 3])> {
 		use rayon::prelude::*;
-		self.rows.par_iter().with_min_len(4096).map(|(p, n, s)| rac_formats::anim::skin_vertex(p, n, s, mats, unit)).collect()
+		let vertex = |(p, n, s): &([f32; 3], [f32; 3], Skin)| rac_formats::anim::skin_vertex(p, n, s, mats, unit);
+		if serial {
+			self.rows.iter().map(vertex).collect()
+		} else {
+			self.rows.par_iter().with_min_len(4096).map(vertex).collect()
+		}
 	}
 }
 /// The shell of a class: vertices of the class, faces over them.
@@ -38,8 +43,8 @@ pub struct Shell {
 	pub reach: f32,
 }
 impl Form {
-	pub(super) fn bend(&self, c: &MobyClass, mats: &[[f32; 12]]) -> Shell {
-		let pts: Vec<[f32; 3]> = self.corners.bend(mats, c.scale / 1024.).into_iter().map(|v| v.0).collect();
+	pub(super) fn bend(&self, c: &MobyClass, mats: &[[f32; 12]], serial: bool) -> Shell {
+		let pts: Vec<[f32; 3]> = self.corners.bend(mats, c.scale / 1024., serial).into_iter().map(|v| v.0).collect();
 		let reach = pts.iter().map(|p| p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).fold(0f32, f32::max).sqrt();
 		Shell { pts, reach }
 	}

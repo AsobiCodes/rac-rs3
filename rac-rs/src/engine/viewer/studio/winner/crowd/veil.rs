@@ -14,7 +14,11 @@ pub(in crate::viewer::studio::winner) fn fresh() -> bool {
 }
 
 pub(in crate::viewer::studio::winner) fn cover_of(t: &Texture) -> Cover {
-	if painted_pane(t) || crate::texpack::veil::framed(t) { Cover::Soft } else { cover(&t.rgba) }
+	if pane(t) { Cover::Soft } else { cover(&t.rgba) }
+}
+
+pub(super) fn pane(t: &Texture) -> bool {
+	painted_pane(t) || crate::texpack::veil::framed(t)
 }
 
 /// A line of the log for an answer thrown away; the first 200 of a run.
@@ -54,18 +58,23 @@ fn painted_pane(t: &Texture) -> bool {
 
 /// The veiled materials of a body, and the pages that were asked. A page that is not there: no glass, and that page alone.
 pub(super) fn keys(a: &Live<'_>) -> (Vec<u32>, Veil, Pages) {
+	keys_by(a, |_, t| cover_of(t))
+}
+
+pub(super) fn keys_by(a: &Live<'_>, mut read: impl FnMut(u32, &Texture) -> Cover) -> (Vec<u32>, Veil, Pages) {
 	let mesh = &a.class.mesh;
 	let mask = rac_formats::mobies::KEY_MASK;
 	let mut seen: Vec<(u32, bool)> = Vec::new();
 	let mut pages = Pages::default();
+	let keep_tail = !tails() && a.tint.is_some();
 	for &(material, face) in &mesh.faces {
 		let key = material & mask;
-		let tail = !tails() && a.tint.is_some() && face.iter().all(|&i| i as usize >= a.class.colour_start);
+		let tail = keep_tail && face.iter().all(|&i| i as usize >= a.class.colour_start);
 		let at = match seen.iter().position(|s| s.0 == key) {
 			Some(i) => i,
 			None => {
 				let Some(t) = a.textures.get(&key) else { return (Vec::new(), Veil::None, Pages(vec![(key, Cover::Missing)])) };
-				let class = cover_of(t);
+				let class = read(key, t);
 				pages.0.push((key, class));
 				seen.push((key, class == Cover::Soft));
 				seen.len() - 1
@@ -81,8 +90,12 @@ pub(super) fn keys(a: &Live<'_>) -> (Vec<u32>, Veil, Pages) {
 
 /// Suits, detailed bodies, weapons and figures have pages of their own whose alpha is no cover.
 pub(super) fn eligible(a: &Live<'_>) -> bool {
+	eligible_with(a, || paged::has(&a.class.mesh))
+}
+
+pub(super) fn eligible_with(a: &Live<'_>, paged: impl FnOnce() -> bool) -> bool {
 	let gear = a.class.mesh.uvs.first().is_some_and(|&[u, v]| (1105.0..1775.0).contains(&u) || (((1034.0..1069.0).contains(&u) || (10.0..45.0).contains(&u)) && (-45.0..-9.0).contains(&v)));
-	a.costume_crc == 0 && !a.detailed && a.alpha == 128 && !a.additive && !gear && !paged::has(&a.class.mesh) && crate::devtune::f32("winner_veil", 1.) > 0.5
+	a.costume_crc == 0 && !a.detailed && a.alpha == 128 && !a.additive && !gear && !paged() && crate::devtune::f32("winner_veil", 1.) > 0.5
 }
 
 /// A page of this body has holes the solid packet must leave open: the share of them. The same bodies as `split`; RAC_TUNE cast_holes=0: never.

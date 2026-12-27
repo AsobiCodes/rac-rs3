@@ -25,6 +25,21 @@ pub(crate) fn prepare(img:&Arc<HudImg>) {
         if map.len()<4096{map.insert(key(&img.rgba,w,h),(Arc::downgrade(img),id));}
     }
 }
+/// `identity` of a picture that no decoder prepared (a page with its companion, one the pack has let go of): kept by a sum over all its bytes,
+/// so that the same picture is not read byte by byte again (2.5 ns a texel). RAC_TUNE hash_kept=0: read each time.
+pub(super) fn kept(b:&[u8],w:usize,h:usize)->u64 {
+    static KEPT:LazyLock<Mutex<HashMap<(usize,usize,u32),u64>>>=LazyLock::new(Default::default);
+    if b.len()<65536 || crate::devtune::f32("hash_kept",1.)<0.5 {return identity(b,w,h);}
+    let at=(w,h,crc32fast::hash(b));
+    let had=KEPT.lock().ok().and_then(|m|m.get(&at).copied());
+    if let Some(id)=had {return id;}
+    let id=identity(b,w,h);
+    if let Ok(mut m)=KEPT.lock() {
+        if m.len()>=4096 {m.clear();}
+        m.insert(at,id);
+    }
+    id
+}
 pub(super) fn lookup(b:&[u8],w:usize,h:usize)->Option<u64> {
     if b.len()<65536{return None;}
     let (img,id)=READY.lock().ok()?.get(&key(b,w,h))?.clone();

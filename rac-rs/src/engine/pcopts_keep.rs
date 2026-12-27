@@ -105,6 +105,16 @@ fn has_settings(text: &str) -> bool {
 	text.trim_start_matches('\u{feff}').lines().map(str::trim).any(|l| l.contains('=') && !l.starts_with('#') && !l.starts_with("version="))
 }
 
+/// The player's settings as `start_text` will find them, nothing written: the file, or its last copy when it is damaged or gone. None: a new
+/// player, or a file that cannot be read now.
+pub fn good_text(path: &Path) -> Option<String> {
+	match find(path, 12) {
+		Found::Whole(t) => Some(t).filter(|t| has_settings(t)),
+		Found::Damaged | Found::Missing => old(path).filter(|t| has_settings(t)),
+		Found::Unread(_) => None,
+	}
+}
+
 /// The text an installed game starts with, before anything else reads the file, which is whole afterwards: the file itself, else its last
 /// copy, else `first` (a new player). A file that cannot be read stays as it is.
 pub fn start_text(path: &Path, first: &str) -> String {

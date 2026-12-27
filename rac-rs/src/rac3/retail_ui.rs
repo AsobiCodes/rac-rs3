@@ -318,11 +318,13 @@ pub fn draw(g: &mut Gpu, pic: u64, movie: bool) {
     // The wheel has already consumed its selected cell, text and XP.
     if g.ui_gpu.orbit.wheel_scheduled() { return; }
     if !pages::draw(g, pic) {
-        if !g.ui_gpu.orbit.scheduled() {
+        // Hide HUD (F4): the panels are gone, so nothing here may put their texts back as loose boxes (report DC-R3-HUDFREE).
+        let bare = crate::debug_keys::hidden() && !crate::menu_keys::paused() && !crate::menu_keys::asks();
+        if !bare && !g.ui_gpu.orbit.scheduled() {
             instruments::draw(g, pic);
         }
         screens::draw(g, pic);
-        if !screens::save_owned(pic) { text::draw(g, pic); }
+        if !bare && !screens::save_owned(pic) { text::draw(g, pic); }
     }
 }
 

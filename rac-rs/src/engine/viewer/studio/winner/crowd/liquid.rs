@@ -8,6 +8,7 @@ use rac_formats::mobies::KEY_MASK;
 /// Records of the companion layers end below this; the look's number stands above (host26_40/liquid.wgsl).
 const LOOKS: f32 = 2048.;
 
+#[derive(Clone)]
 pub(super) struct Window {
 	fill: Fill,
 	/// The page record; 0 = no corner met yet.

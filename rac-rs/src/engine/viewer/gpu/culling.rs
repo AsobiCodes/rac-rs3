@@ -1,6 +1,7 @@
 //! Per-frame culling of ties, shrubs and tfrags, the far draw level, and the ice tag.
 
 use super::*;
+mod upload;
 
 thread_local! {
     static TERRAIN_WORK: std::cell::RefCell<terrain::PoseWork> = std::cell::RefCell::new(terrain::PoseWork::default());
@@ -34,6 +35,7 @@ impl Gpu {
 	/// changed. A tie whose occlusion bytes fail the frame's mask (REN-CULL-OCC, skipped with no clip view) is not drawn.
 	pub(in crate::viewer) fn cull_ties(&mut self) {
 		let _s = super::profile::span("cull_ties");
+		let redraw = upload::redraw();
 		let far = self.far_draw();
 		let cull = self.culling();
 		let Some(scene) = &mut self.scene else { return };
@@ -94,32 +96,38 @@ impl Gpu {
 		}
 		{
 			let cpu = super::tie_rewrite::cpu(scene, &jobs, gcheck);
+			let rewrite = upload::counts(&cpu);
 			let ranges = super::pack_feed::with_writes(cpu, moved.as_mut());
 			let sp_wr = super::profile::span("ct_write");
-			// Adjacent ranges go up as one write (same bytes at the same offsets).
+			#[cfg(feature = "scene-winner")]
+			let winner = self.metalenv.studio.winner.is_some() && !check && !gcheck;
+			#[cfg(feature = "scene-winner")]
+			let direct = upload::batch(&self.queue, &ranges, winner);
+			#[cfg(feature = "scene-winner")]
+			let queue = direct.as_ref().unwrap_or(&self.queue);
+			#[cfg(not(feature = "scene-winner"))]
+			let queue = &self.queue;
 			let raw = ranges.len();
-			let mut writes = 0usize;
-			let mut covered = 0usize;
-			let mut cur: Option<std::ops::Range<usize>> = None;
-			let mut flush = |r: std::ops::Range<usize>| {
-				covered += r.len();
-				writes += 1;
-				self.queue.write_buffer(&scene.ties.vbuf, (r.start * std::mem::size_of::<Vertex>()) as u64, bytemuck::cast_slice(&scene.tie_verts[r]));
-			};
-			for vr in ranges.iter().cloned() {
-				match cur.take() {
-					Some(c) if c.end == vr.start => cur = Some(c.start..vr.end),
-					Some(c) => {
-						flush(c);
-						cur = Some(vr);
+			let mut issue = None;
+			let (writes, covered) = upload::merged(&ranges, |r| {
+				let offset = (r.start * std::mem::size_of::<Vertex>()) as u64;
+				let bytes: &[u8] = bytemuck::cast_slice(&scene.tie_verts[r]);
+				#[cfg(feature = "scene-winner")]
+				if winner && direct.is_none() && bytes.len() >= crate::viewer::qdefer::TIE_STAGE_MIN {
+					drop(issue.take());
+					if queue.try_stage_tie(&scene.ties.vbuf, offset, bytes) {
+						return;
 					}
-					None => cur = Some(vr),
 				}
-			}
-			if let Some(c) = cur {
-				flush(c);
-			}
+				// Time consecutive ordinary writes together.
+				issue.get_or_insert_with(|| super::profile::span("ct_issue"));
+				queue.write_buffer(&scene.ties.vbuf, offset, bytes);
+			});
+			drop(issue);
 			super::pack_feed::after_writes(sp_wr, moved, scene.tie_home.len(), writes);
+			if let Some(cpu) = rewrite {
+				upload::note(queue, redraw, cpu, raw, writes, covered);
+			}
 			let sp_gp = super::profile::span("ct_gpu");
 			let mut tasks = 0;
 			if let Some(g) = scene.tie_gpu.as_mut() {

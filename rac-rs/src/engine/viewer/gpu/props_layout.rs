@@ -33,7 +33,8 @@ impl Gpu {
 		scene.props_ibuf_spare = (cast_room != 0).then(|| sized_buffer(&self.device, "cast index bank",
 			scene.props.ibuf.size() as usize, wgpu::BufferUsages::INDEX));
 		scene.props_model = p.model;
-		if cast_room != 0 { scene.props_model.reserve_exact(cast_room + (1 << 16)); }
+		// Address room only: the memory comes with the points. Outgrown, the whole list moves in one picture (23 to 28 ms for a full pool).
+		if cast_room != 0 { scene.props_model.reserve_exact(cast_room + (1 << 16) + crate::devtune::f32("model_room", 1_048_576.).max(0.) as usize); }
 		scene.props_sj = p.sj;
 		scene.props_rad = p.rad;
 		scene.props_inst = Vec::new();
@@ -252,16 +253,23 @@ pub(in crate::viewer) struct ClassFaces {
 impl ClassFaces {
 	pub(super) fn of(m: &Mesh) -> ClassFaces {
 		let mut by: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-		for &(key, f) in &m.faces {
-			by.entry(key).or_default().extend(f);
+		let mut rest = m.faces.as_slice();
+		while let Some(&(key, _)) = rest.first() {
+			let (run, more) = rest.split_at(rest.iter().take_while(|f| f.0 == key).count());
+			let to = by.entry(key).or_default();
+			to.reserve(run.len() * 3);
+			for (_, f) in run {
+				to.extend_from_slice(f);
+			}
+			rest = more;
 		}
 		let gi: HashMap<u32, usize> = by.keys().enumerate().map(|(g, &k)| (k, g)).collect();
 		let phased = m.strip_phase.len() == m.faces.len();
 		let mut rank = vec![0u32; gi.len()];
 		let mut clipped = Vec::new();
-		for (i, &(key, f)) in m.faces.iter().enumerate() {
+		for (i, &(key, f)) in m.faces.iter().enumerate().filter(|_| phased) {
 			let g = gi[&key];
-			if phased && m.strip_phase[i] != crate::mesh::NO_PHASE {
+			if m.strip_phase[i] != crate::mesh::NO_PHASE {
 				clipped.push((g, rank[g], f, m.strip_phase[i]));
 			}
 			rank[g] += 1;
@@ -282,11 +290,9 @@ impl ClassFaces {
 /// foreign picture on the body. A class with slots keeps its faces: they fit those slots' vertices (`replace_props` changes both).
 fn fresh_faces(faces: &mut HashMap<u32, ClassFaces>, slots: &[u32], classes: &[u32], meshes: &[&Mesh]) {
 	let mut done: std::collections::HashSet<u32> = slots.iter().copied().collect();
-	for (&c, &mesh) in classes.iter().zip(meshes) {
-		if !done.insert(c) {
-			continue;
-		}
-		let new = ClassFaces::of(mesh);
+	let first: Vec<(u32, &Mesh)> = classes.iter().zip(meshes).filter(|(c, _)| done.insert(**c)).map(|(&c, &m)| (c, m)).collect();
+	let made: Vec<(u32, ClassFaces)> = first.par_iter().map(|&(c, m)| (c, ClassFaces::of(m))).collect();
+	for (c, new) in made {
 		let keys = |f: &ClassFaces| f.groups.iter().map(|g| g.0).collect::<Vec<_>>();
 		let now = keys(&new);
 		if let Some(old) = faces.insert(c, new).map(|o| keys(&o)).filter(|o| *o != now) {

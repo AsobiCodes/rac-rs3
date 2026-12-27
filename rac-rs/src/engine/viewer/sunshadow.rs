@@ -27,6 +27,7 @@
 
 use super::*;
 
+mod targets;
 mod diag;
 mod props;
 mod propcut;
@@ -542,33 +543,8 @@ impl SunShadow {
 	/// `skin_layout`: the GPU-posed props' storage group (None: CPU posing); `array_layout`: the bindless texture array's
 	/// layout when draws can carry their slot in the first instance (None: shrubs cast nothing, terrain and ties cast whole).
 	pub(super) fn new(device: &wgpu::Device, skin_layout: Option<&wgpu::BindGroupLayout>, array_layout: Option<&wgpu::BindGroupLayout>) -> SunShadow {
-		// [PC] The map's out-of-memory is caught here (pipe_guard.rs): the effect goes off and a 1 x 1 map stands in, so the views the
-		// uniform bind groups and the mirrors take stay valid (nothing draws into it while the effect is off).
-		let make_map = |res: u32| {
-			device.create_texture(&wgpu::TextureDescriptor {
-				label: Some("sun shadow map"),
-				size: wgpu::Extent3d { width: res, height: res, depth_or_array_layers: CASCADES as u32 + 2 }, // [PC] b75 SH: + the roof map layer (roof.rs `LAYER`)
-				mip_level_count: 1,
-				sample_count: 1,
-				dimension: wgpu::TextureDimension::D2,
-				format: wgpu::TextureFormat::Depth32Float,
-				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-				view_formats: &[],
-			})
-		};
-		let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-		let tex = make_map(RES);
-		let tex = match pollster::block_on(scope.pop()) {
-			None => tex,
-			Some(e) => {
-				super::pipe_guard::refuse(super::pipe_guard::Effect::SunShadow, &e.to_string());
-				make_map(1)
-			}
-		};
-		let layers = std::array::from_fn(|k| tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: k as u32, array_layer_count: Some(1), ..Default::default() }));
-		// [PC] layer CASCADES = the point lights' shadow atlas (omni.rs), read by flitshadow.wgsl through the same array.
-		let atlas = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: CASCADES as u32, array_layer_count: Some(1), ..Default::default() });
-		let array = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+		let full = crate::devtune::f32("vram_sun", 0.) <= 0.5;
+		let (tex, layers, atlas, array) = targets::make(device, full, false);
 		let cmp = device.create_sampler(&wgpu::SamplerDescriptor {
 			label: Some("sun shadow compare"),
 			mag_filter: wgpu::FilterMode::Linear,
