@@ -5,8 +5,18 @@
 use super::{IDENTITY, POS_LIMIT, TRI_LIMIT};
 use std::ops::Range;
 mod update;
+#[cfg(feature="scene-winner")]
+pub(super) mod box_scan;
+pub(super) mod bodies;
+pub(super) mod admission;
 
-pub(super) const MAX: usize = 32;
+// Keep the same first 31 local transforms. Additional build groups
+// split only the world-space overflow. Vertex math is unchanged.
+pub(super) const MAX: usize = 64;
+pub(super) const FORMER: usize = 32;
+pub(super) fn capacity() -> usize {
+    if !crate::serve::on() && crate::devtune::f32("ray_blocks",0.)>=0.5 { MAX } else { FORMER }
+}
 const GROUP: usize = 16384;
 
 /// One group of the moving geometry (chunks.rs).
@@ -16,7 +26,7 @@ pub(super) struct Span { pub points: Range<usize>, pub faces: Range<usize>, pub 
 /// The place of a mesh as an instance of its own. The final slot is reserved for overflow, using world-space vertices.
 /// Singular and near-singular matrices must never become TLAS transforms.
 pub(super) fn placement(spans: usize, local: bool, rows: [[f32; 3]; 3], origin: [f32; 3]) -> Option<[f32; 12]> {
-	if !local || spans >= MAX - 1 { return None; }
+	if !local || spans >= FORMER - 1 { return None; }
 	let [a, b, c] = rows;
 	let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]);
 	if !det.is_finite() || det.abs() < 1e-8 { return None; }
@@ -25,11 +35,12 @@ pub(super) fn placement(spans: usize, local: bool, rows: [[f32; 3]; 3], origin: 
 /// A mesh is complete: its group, or a part of the last one.
 pub(super) fn end(spans: &mut Vec<Span>, local: bool, vertices: usize, triangles: usize, matrix: [f32; 12]) {
 	let mut start = (0, 0);
-	let full = spans.len() == MAX;
+	let full = spans.len() >= FORMER && spans.len() >= capacity();
+    let pack_overflow = local && spans.len()>=FORMER && crate::devtune::f32("ray_blocks",0.)>=1.5;
 	if let Some(last) = spans.last_mut() {
 		start = (last.points.end, last.faces.end);
 		if triangles == start.1 { return; }
-		if full || (!local && last.faces.len() < GROUP && triangles - last.faces.start <= GROUP * 2) {
+		if full || ((!local || pack_overflow) && last.faces.len() < GROUP && triangles - last.faces.start <= GROUP * 2) {
 			last.points.end = vertices;
 			last.faces.end = triangles;
 			return;
@@ -117,13 +128,29 @@ fn wider(b: &mut ([f32; 3], [f32; 3]), points: &[[f32; 3]]) {
 			hi[i] = if g[i] > hi[i] { g[i] } else { hi[i] };
 		}
 	}
-	for (i, &v) in groups.remainder().iter().enumerate() { lo[i] = lo[i].min(v); hi[i] = hi[i].max(v); }
+	finish_wider(b, lo, hi, groups.remainder());
+}
+fn finish_wider(b: &mut ([f32; 3], [f32; 3]), mut lo: [f32; 12], mut hi: [f32; 12], tail: &[f32]) {
+	for (i, &v) in tail.iter().enumerate() { lo[i] = lo[i].min(v); hi[i] = hi[i].max(v); }
 	for i in 0..12 { b.0[i % 3] = b.0[i % 3].min(lo[i]); b.1[i % 3] = b.1[i % 3].max(hi[i]); }
 }
 
 /// The moved pieces at the front of the emptied buffer. `slots` = what this buffer still holds from the picture it was filled for. Gives the number
 /// of pieces that were written. `era` counts the sets of pieces.
 pub(super) fn follow(o: &mut Out<'_>, pieces: &[Piece], guests: impl Iterator<Item = (usize, Option<[f64; 12]>)>, era: u32, slots: &mut Vec<Slot>, keep: bool, previous: Option<Snapshot<'_>>) -> usize {
+	let n = follow_tail(o, pieces, guests, era, slots, keep, previous);
+	let (points, faces) = prefix(slots);
+	o.pos.truncate(points);
+	o.tri.truncate(faces);
+	n
+}
+
+pub(super) fn prefix(slots: &[Slot]) -> (usize, usize) {
+	slots.last().map_or((0, 0), |s| (s.points.end, s.faces.end))
+}
+
+/// Leave the old body suffix intact only if the scenery still fits its ranges.
+pub(super) fn follow_tail(o: &mut Out<'_>, pieces: &[Piece], guests: impl Iterator<Item = (usize, Option<[f64; 12]>)>, era: u32, slots: &mut Vec<Slot>, keep: bool, previous: Option<Snapshot<'_>>) -> usize {
 	let want: Vec<(usize, [f64; 12])> = guests.filter_map(|(tie, at)| {
 		let i = pieces.binary_search_by_key(&tie, |p| p.tie).ok()?;
 		(!pieces[i].faces.is_empty()).then_some((i, at?))
@@ -160,10 +187,8 @@ fn anew(o: &mut Out<'_>, piece: &Piece, at: &[f64; 12], era: u32) -> Slot {
 }
 /// The same pieces in the same order: only what has another place. None = something came in or fell out: all anew.
 fn again(o: &mut Out<'_>, pieces: &[Piece], want: &[(usize, [f64; 12])], slots: &mut [Slot], previous: Option<Snapshot<'_>>) -> Option<usize> {
-	let (points, faces) = slots.last().map_or((0, 0), |s| (s.points.end, s.faces.end));
+	let (points, faces) = prefix(slots);
 	if o.pos.len() < points || o.tri.len() < faces { return None; }
-	o.pos.truncate(points);
-	o.tri.truncate(faces);
 	let (mut n, mut fresh) = (0, Vec::new());
 	for (index, (s, (i, at))) in slots.iter_mut().zip(want).enumerate() {
 		let bits = at.map(f64::to_bits);
@@ -225,6 +250,12 @@ pub(super) fn open_faces(k: Option<&Known>, r: &Range<usize>) -> Range<usize> {
 /// Smallest and largest corner of a group. The pieces were measured when they were written.
 pub(super) fn extent(slots: &[Slot], pos: &[[f32; 3]], r: &Range<usize>) -> Option<([f32; 3], [f32; 3])> {
 	let points = pos.get(r.clone())?;
+	let (mut b, at) = scenery_extent(slots, r);
+	wider(&mut b, &points[at - r.start..]);
+	Some(b)
+}
+
+fn scenery_extent(slots: &[Slot], r: &Range<usize>) -> (([f32; 3], [f32; 3]), usize) {
 	let mut b = NOTHING;
 	let mut at = r.start;
 	for s in slots[slots.partition_point(|s| s.points.start < r.start)..].iter().filter(|s| !s.points.is_empty()) {
@@ -232,8 +263,7 @@ pub(super) fn extent(slots: &[Slot], pos: &[[f32; 3]], r: &Range<usize>) -> Opti
 		wider(&mut b, &[s.low, s.high]);
 		at = s.points.end;
 	}
-	wider(&mut b, &points[at - r.start..]);
-	Some(b)
+	(b, at)
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@
 //! later in the same field. Preserve this order while the inset is visible.
 use crate::addrs_moby::{class_id, drawn, flags, position};
 
+pub(crate) mod slides;
+
 const COCKPIT: u16 = 0x0d54;
 const SCREEN: u16 = 0x0946;
 const SPEAKER: u16 = 0x0446;

@@ -188,6 +188,7 @@ pub(in crate::viewer) struct Prep {
 	slot_on: bool,
 	/// Main swapchain with a temporal upscaler. No generated frame needs the HUD-less color.
 	direct_hud: bool,
+	native_hud: bool,
 	/// [PC] Brightness / Contrast: this frame's curve for the slot's copy (None = 50 / 50: the plain copy; `set_grade`).
 	grade: Option<[f32; 4]>,
 	/// The object motion pass (velocity.rs) and the opaque-only picture before the particles (`opaque_copy`), render size.
@@ -215,11 +216,26 @@ pub(in crate::viewer) struct Prep {
 	/// [PC] The DLSS preset row value of this frame (dlss_preset.rs `in_force`), read ONCE in `upscale_begin`: the idle check and
 	/// the feature's key (slot.rs `dlss_key`) use this one value, so a menu change between them cannot drop a feature in use.
 	dlss_row: u8,
+	/// Full input size while using a smaller NGX render subrect.
+	dlss_ceiling: Option<(u32, u32)>,
 	sharp: f32,
 	cam: (f32, f32),
 }
 
 impl Prep {
+    /// Only a live DLSS slot with a separate HUD can consume the post
+    /// colour directly. The motion debug overlay writes to MSAA instead.
+    pub(in crate::viewer) fn post_input(&self, msaa:&wgpu::TextureView)->Option<&wgpu::TextureView> {
+        if !self.dlss_on || !self.on || mode()==Mode::Show || self.hud_targets().is_none()
+            || crate::devtune::f32("post_input",0.)<=0.5 {return None;}
+        self.scene_view().filter(|v| {
+            let tx=v.texture();
+            tx!=msaa.texture() && tx.size()==msaa.texture().size() && tx.sample_count()==1
+                && tx.format()==msaa.texture().format()
+                && tx.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        })
+    }
+
 	/// First step of a frame (`Gpu::draw`): the cut test, the frame's jitter and the motion targets at the render size.
 	/// `m`: `mode()`, or On while FSR 3.1 / 4 runs (`upscale_begin`).
 	pub(in crate::viewer) fn begin(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView, format: wgpu::TextureFormat, view: View, m: Mode) {
@@ -256,16 +272,11 @@ impl Prep {
 
 	/// Before the HUD pass: the motion vectors and depth copy (and with `show` their picture into the MSAA target `msaa`).
 	/// `objs`: what moves on its own this frame (velocity.rs), drawn over the camera vectors.
-	pub(in crate::viewer) fn encode(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, cuts: &mut super::presenter::Cuts, msaa: &wgpu::TextureView, objs: velocity::Objects<'_>) {
+	pub(in crate::viewer) fn encode(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, cuts: &mut super::presenter::Cuts, msaa: &wgpu::TextureView, objs: velocity::Objects<'_>, resolved:bool) {
 		if let (true, Some(gpu)) = (self.on, self.gpu.as_ref()) {
-			let vel = &mut self.vel;
-			gpu.encode(device, enc, msaa, self.surfaces.take(), mode() == Mode::Show, |enc, mg| {
-				if let Some(v) = vel.as_mut() {
-					v.encode(device, enc, mg, &objs);
-				}
-			});
+			gpu.encode(device, enc, msaa, self.surfaces.take(), mode() == Mode::Show, self.vel.as_mut(), &objs);
 		}
-		self.slot_encode(device, enc, cuts, msaa); // [PC] RAC_UPSCALE (slot.rs): the upscaler into the window-size HUD targets
+		self.slot_encode(device, enc, cuts, msaa, resolved); // [PC] RAC_UPSCALE (slot.rs): the upscaler into the window-size HUD targets
 	}
 
 	/// [PC] At the end of the level pass's opaque part (passes.rs, Particles Enhanced path, before the particles): the MSAA scene so
@@ -344,6 +355,11 @@ impl Prep {
 	pub(in crate::viewer) fn resume(&mut self, was: (bool, bool)) {
 		(self.on, self.slot_on) = was;
 	}
+
+    pub(in crate::viewer) fn pre_window_upscale(&self) -> bool {
+        self.slot_on() && self.dlss_on && self.dlss.as_ref().is_some_and(|d| d.raw_commands())
+            && crate::devtune::f32("window_upscale",0.) > 0.5
+    }
 
 	pub(in crate::viewer) fn missed_target(&mut self) {
 		self.last = None;
@@ -428,15 +444,18 @@ impl Gpu {
 	/// [PC] Before the HUD pass (both style paths): the upscaler inputs with this frame's moving objects (velocity.rs), then the slot.
 	/// `glow`: [b20 F2, review 19 A m3] the retail glow's chain (encoded before, `retail_glow_scene`) is added over the slot's
 	/// window-size picture here, before the frame generation inputs (gpu/draw/pass_post.rs `glow_late`; false for R&C1 / R&C2).
-	pub(in crate::viewer) fn upscale_encode(&mut self, enc: &mut wgpu::CommandEncoder, cuts: &mut super::presenter::Cuts, glow: bool) {
+	pub(in crate::viewer) fn upscale_encode(&mut self, enc: &mut wgpu::CommandEncoder, cuts: &mut super::presenter::Cuts, glow: bool, resolved:bool) {
 		let objs = match self.scene.as_ref().filter(|_| self.upscale.on) {
 			Some(scene) => velocity::Objects::of(scene, &self.props_gpu),
 			None => velocity::Objects::default(),
 		};
 		self.upscale.set_grade(&self.queue, self.grade_k()); // [PC] Brightness / Contrast: the slot's copy grades (gpu/grade_pass.rs)
 		self.upscale.direct_hud = self.upscale.slot_on() && (self.upscale.dlss_on || self.upscale.ffx_on)
-			&& !self.screen.own() && !self.screen.fg_wants() && !crate::splitview::classic();
-		self.upscale.encode(&self.device, enc, cuts, &self.msaa, objs);
+			&& self.screen.direct_window() && !self.screen.fg_wants() && !crate::splitview::classic();
+		self.upscale.native_hud = self.upscale.direct_hud && !glow && self.upscale.dlss_on
+            && self.upscale.on && mode()!=Mode::Show && self.upscale.grade.is_none()
+            && !crate::splitview::active() && self.scene.as_ref().is_some_and(|s|!s.warp_shown);
+        self.upscale.encode(&self.device, enc, cuts, &self.msaa, objs, resolved);
 		// [b159 V4-1] Without the separate copy the upscaled picture is drawn at the start of the HUD pass, which clears its target: the
 		// glow goes over it there (gpu/reshade.rs `hud_pass`), not into a target that is thrown away.
 		if let Some(t) = self.upscale.hud_targets() {
@@ -483,6 +502,7 @@ impl Gpu {
 		let (sizes, enhanced) = (((self.config.width, self.config.height), self.win_size()), crate::splitview::fx(true));
 		// [PC] The upscaler the sizes were planned with (rscale.rs `planned`), never a fresh read of the option: `config` is its render size.
 		let planned = self.rscale.planned().filter(|_| enhanced);
+		self.upscale.dlss_ceiling = self.rscale.dlss_ceiling();
 		self.upscale.dlss_row = dlss_preset::in_force(); // [PC] the DLSS preset, latched for the whole frame (review REVIEW3 F1)
 		if enhanced && self.upscale.upscaler_needs_idle(planned, sizes) {
 			self.upscale_idle(); // [PC] FSR 3.1 / 4 / DLSS: the old context / feature goes in slot_begin (other sizes, or none now)

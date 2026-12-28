@@ -56,6 +56,12 @@ fn rp_pipeline(
         blend: None,
         write_mask: ColorWrites::ALL,
     };
+    let marked=fs=="moving_late";
+    let targets=[
+        Some(target),
+        Some(ColorTargetState {format:TextureFormat::Rg16Float,blend:None,write_mask:ColorWrites::ALL}),
+        Some(ColorTargetState {format:TextureFormat::R8Unorm,blend:None,write_mask:ColorWrites::RED}),
+    ];
     let p = crate::programs::render(d, &RenderPipelineDescriptor {
         label: Some(fs),
         layout: None,
@@ -68,14 +74,7 @@ fn rp_pipeline(
         fragment: Some(FragmentState {
             module: m,
             entry_point: Some(fs),
-            targets: &[
-                Some(target),
-                Some(ColorTargetState {
-                    format: TextureFormat::Rg16Float,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                }),
-            ],
+            targets: &targets[..if marked {3} else {2}],
             compilation_options: Default::default(),
         }),
         primitive: Default::default(),

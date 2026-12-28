@@ -1,36 +1,38 @@
 # Changelog
 
-## v0.6.3
+## v0.6.4
 
-Update from 0.6.2 in the launcher. Your saves stay in place and you keep the same packs.
+Updating from 0.6.3? Back up your player folder, then update the game in the RAC-RS Launcher. Under **Packs**, choose **Look again** and check **Characters** for the new models. The game includes Arsenal Mastery 1.1.9 as an optional mod.
 
-## Less stutter
+### Bug Fixes
 
-We measured the frame rate for the slowest 1% of frames during a fight. On a PC with an RTX 5070 Ti, it rose from 36 to about 48 FPS. On an RTX 3060 laptop, we measured 11 FPS before the update and about 18–24 FPS after it. Results vary by system and scene. Work on stutter continues.
+- **Split view** — F4 now hides the text at the top and bottom of the screen, even when the action is frozen. The divider stays visible.
+- **Starship Phoenix** — The briefing screen now shows all seven slides during Sasha’s presentation instead of going blank.
+- **Plasma Whip** — Enhanced mode no longer draws the angular PS2 trail underneath the red or blue arc. Original mode keeps the PS2 effect.
+- **Lightsaber** — The PC Options shortcut no longer interrupts the cheat code in the pause menu. Press **Circle, Square, Circle, Square, Up, Down, Left, Left**.
+- **Arsenal Mastery** — You can now switch between weapon and Ratchet upgrades with **Q/E** or **L1/R1** from the pause menu and the vendor.
+- **Modern 3 HUD** — With a Nano-Pak equipped, the health panel now stays visible and the EXP label stays with its bar instead of appearing in the middle of the screen.
 
-The game no longer prepares graphics programs that it does not need while you play. The first launch after the update can still take several minutes.
+### Characters and menus
 
-## Graphics settings
+- Ratchet has a new head and tail with individual strands of fur for his first four outfits. Big Al has a new model for his lab appearance, and both versions of Courtney Gears have been updated.
+- Ratchet turns his head and shifts his stance in the main menu and on the pause screen. Pause shows the armour he’s wearing in the game.
+- Changed weapon positioning in the Weapons menu. Large previews at the vendor and in Arsenal Mastery use the new positioning too.
+- When you start a new game in an occupied slot, the warning shows the slot number. It waits for you to release the button and pauses briefly before accepting a new confirmation. You can cancel immediately.
 
-The game adjusts graphics once per profile after the update. It keeps your controls, sound and frame generation settings and saves your previous options in `player\pc_options.before_0.6.3.txt`.
+### In the game
 
-| Graphics memory | Starting preset |
-| --- | --- |
-| Under 8 GB | Low |
-| 8 GB to under 12 GB | Medium |
-| 12 GB to under 20 GB | High on fast cards, Medium on other cards |
-| 20 GB or more | High on all cards |
+- In Enhanced mode, the Plasma Whip and the light it casts are red at levels 1 and 2. They turn blue at level 3.
+- In split view, the PS2 and RAC-RS labels sit above the free camera controls.
 
-For example, the 12 GB RTX 3060 starts on Medium and the 12 GB RTX 5070 starts on High.
+### Performance and graphics
 
-## Other changes
+- The game prepares weapons from the first Quick Select wheel in the background. The renderer reuses unchanged textures and model data when drawing the next frame.
+- Automatic video memory management accounts for both the screen resolution and the game's internal rendering resolution. It reserves space for loading models and weapons together. On cards with limited VRAM, moving character data can use a smaller temporary buffer.
+- DLSS Auto chooses a model based on your RTX generation and quality setting. You can still select a model manually.
 
-- Turning off ray tracing now keeps the updated ground and rock textures and improves performance.
-- We changed the shaders to address a startup crash on Radeon RX 9000 cards. We haven't tested on that hardware. If the game closes while compiling shaders, please share `player\log.txt`.
-- Cards with 6 GB of memory no longer reload the level shortly after startup.
-- The game uses Vulkan. Launcher 0.2.2 still shows DirectX 12, but selecting it has no effect. The next launcher version hides that option.
-- The menu tells you when to restart for frame generation.
-- When you upgrade a weapon, only the new scene plays. Smooth and Static cameras follow double jumps.
-- In free camera mode, F1 switches views and F10 shows them side by side. The PS2 view follows the paused camera with Arsenal Mastery off. Hide HUD also hides ammo and weapon levels.
+### Arsenal Mastery 1.1.9
 
-See [known issues](https://github.com/AsobiCodes/rac-rs3/blob/main/KNOWN_FAULTS.md). Keep more than one save.
+- **Limit weapon XP per enemy** is on by default in this optional mod. Each regular enemy can award up to 10% of a weapon level and a boss up to one level, including bonuses. This also applies in Challenge Mode. Smaller awards stay the same.
+- When one blast defeats several enemies, the limit applies separately to each enemy the game identifies. The progress bar keeps fractional XP.
+- From the pause screen or vendor, press **U** or **R3** for a weapon’s upgrade grid. Press **H** or **L3** for Ratchet.

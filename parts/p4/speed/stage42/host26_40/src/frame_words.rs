@@ -20,9 +20,11 @@ pub(crate) const RETAIL_FOG: Row = Row("retail fog", 12, 4);
 pub(crate) const FILM_LIGHT: Row = Row("film light", 16, 19);
 /// space[4].w (sun_edge.rs).
 pub(crate) const SUN_EDGE: Row = Row("soft edges of the sun's shadows", 35, 1);
-/// space[5].xy, zw free (lamp_budget.rs).
-pub(crate) const LAMP_RAYS: Row = Row("order of the lamps' shadow rays", 36, 4);
-const ALL: [&Row; 5] = [&METAL_SKY, &RETAIL_FOG, &FILM_LIGHT, &SUN_EDGE, &LAMP_RAYS];
+/// space[5].xy (lamp_budget.rs).
+pub(crate) const LAMP_RAYS: Row = Row("order of the lamps' shadow rays", 36, 2);
+/// space[5].zw, conservative first possible marked static hit (scenery.rs).
+pub(crate) const PRIMARY_NEAR: Row = Row("nearest scenery per octant", 38, 2);
+const ALL: [&Row; 6] = [&METAL_SKY, &RETAIL_FOG, &FILM_LIGHT, &SUN_EDGE, &LAMP_RAYS, &PRIMARY_NEAR];
 /// Words of `mk` and `space` together.
 pub(crate) const WORDS: usize = 40;
 

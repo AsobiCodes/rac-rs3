@@ -109,7 +109,7 @@ pub fn frame(g: &mut Gpu, field: u64, shown: Option<&View>, cam: Option<&Camera>
 		None if making => ("waits, the graphics card makes its programs", "PS2: ONE MOMENT"),
 		None => ("waits for the PS2 picture", ""), // a pause page covers the window, a load takes two or three fields
 	};
-	splitview::waiting(word);
+	splitview::waiting(word, crate::debug_keys::hide_debug_text());
 	say(state, field);
 	if !splitview::active() {
 		KEPT.with(|k| k.borrow_mut().clear());

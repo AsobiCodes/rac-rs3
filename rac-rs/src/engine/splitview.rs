@@ -90,10 +90,10 @@ pub fn two_passes() -> bool {
 }
 
 /// What stands beside the left name while the handed-in picture is still on its way ("": nothing, the frame is ours alone).
-static WAIT: Mutex<&str> = Mutex::new("");
+static WAIT: Mutex<(&str, bool)> = Mutex::new(("", false));
 
-pub fn waiting(why: &'static str) {
-	*WAIT.lock().unwrap_or_else(|e| e.into_inner()) = why;
+pub fn waiting(why: &'static str, hide_text: bool) {
+	*WAIT.lock().unwrap_or_else(|e| e.into_inner()) = (why, hide_text);
 }
 
 /// The divider's place, 0..1 of the width.
@@ -240,11 +240,12 @@ pub fn parts(sw: f32, sh: f32, classic_ready: bool) -> (Vec<Quad>, Vec<Quad>) {
 	let x = divider(&mut s, sw);
 	let labels = s.labels;
 	drop(s);
+	let (why, hide_text) = *WAIT.lock().unwrap_or_else(|e| e.into_inner());
+	let labels = labels && !hide_text;
 	if classic_ready && x > 0.0 {
 		out.push(Quad { tex: SPLIT_TEX, rect: [0.0, 0.0, x, sh], uv: [0.0, 0.0, x / sw, 1.0], colour: [1.0; 4], angle: 0.0, corners: None });
 	}
 	if !classic_ready && NAMES.get().is_some() {
-		let why = *WAIT.lock().unwrap_or_else(|e| e.into_inner());
 		if labels && !why.is_empty() {
 			let k = (sh / 720.0).max(0.6);
 			let (size, ly) = (18.0 * k, sh - 34.0 * k);
@@ -259,6 +260,11 @@ pub fn parts(sw: f32, sh: f32, classic_ready: bool) -> (Vec<Quad>, Vec<Quad>) {
 	if labels && classic_ready {
 		let names = NAMES.get().unwrap_or(&["CLASSIC", "ENHANCED"]);
 		let (k, size) = ((sh / 720.0).max(0.6), (sh / 720.0).max(0.6) * 18.0);
+		// The camera help starts 28 scaled pixels above the bottom.
+		// Keep six pixels clear above it, including the labels' backing.
+		let over_help = NAMES.get().is_some() && crate::devtune::f32("clean_f4", 0.) > 0.5
+			&& crate::devcam::shown().is_some_and(|up| up.help);
+		let bottom = if over_help { 40.0 } else { 16.0 };
 		for (name, left) in [(names[0], true), (names[1], false)] {
 			let w = text_width(name, size);
 			let (room, edge) = if left { (x, 14.0 * k) } else { (sw - x, 14.0 * k) };
@@ -272,7 +278,7 @@ pub fn parts(sw: f32, sh: f32, classic_ready: bool) -> (Vec<Quad>, Vec<Quad>) {
 				(false, true) => edge,
 				(false, false) => sw - w - edge,
 			};
-			let ly = sh - size - 16.0 * k;
+			let ly = sh - size - bottom * k;
 			rect(&mut top, [lx - 6.0 * k, ly - 4.0 * k, w + 12.0 * k, size + 10.0 * k], [0.0, 0.0, 0.0, 0.55]);
 			text(&mut top, name, lx, ly, size, [1.0, 1.0, 1.0, 1.0]);
 		}

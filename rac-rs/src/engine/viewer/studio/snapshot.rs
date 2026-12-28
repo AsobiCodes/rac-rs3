@@ -99,7 +99,7 @@ impl Snapshot {
 pub struct Live<'a> {
     pub class_id:u32,
     pub class:&'a std::sync::Arc<rac_formats::mobies::MobyClass>,
-    pub textures:&'a std::collections::HashMap<u32,rac_formats::level::Texture>,
+    pub textures:&'a crate::viewer::gpu::plan64::Images,
     pub alpha:u8,pub additive:bool,
     /// [P88 HELMET] The body is the detailed one, not the PS2 mesh.
     pub detailed:bool,
@@ -111,6 +111,16 @@ pub struct Live<'a> {
     pub axes:[[f32;3];3],pub origin:[f32;3],pub scale:f32,pub pose:Option<&'a [[f32;12]]>,
 }
 impl Gpu {
+    /// Offer only immutable geometry. The live draw still owns all descriptors.
+    pub fn offer_cast_geometry(&mut self, unit: u32, id: u64,
+        class: &std::sync::Arc<rac_formats::mobies::MobyClass>) -> bool {
+        #[cfg(feature = "scene-winner")]
+        if let Some(stage) = self.metalenv.studio.winner.as_mut() {
+            return stage.offer_cast_geometry(unit, id, class);
+        }
+        let _ = (unit, id, class);
+        false
+    }
     pub fn winner_animated_frame(&mut self,_key:u32) {
         #[cfg(feature="scene-winner")]
         if let Some(s)=&mut self.metalenv.studio.winner {s.animated_frame(_key);}
@@ -138,7 +148,8 @@ impl Gpu {
 }
 pub fn compare_camera(mut cam:super::super::Camera,field:u64)->super::super::Camera{
     // Diagnostic field selection must work without the optional camera sweep.
-    if super::tap28::replay_field().is_some() || crate::gsfull::gs::trace32(field) {
+    if super::tap28::replay_field().is_some() || crate::gsfull::gs::trace32(field)
+        || super::super::framecsv::on() {
         super::super::framecsv::FIELD.store(field, std::sync::atomic::Ordering::Relaxed);
     }
     let sweep=crate::devtune::f32("studio_sweep",0.);

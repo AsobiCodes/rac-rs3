@@ -571,7 +571,7 @@ impl Gs {
         let Some((blend, decal)) = m else { return false };
         let (additive, replace) = (blend == Blend::Add, blend == Blend::Replace);
         // [b73 P] A FIX blend: the factor goes into the vertex colour, the texture is read without its alpha (TCC 0), no decal.
-        let lash_source = if additive && world.is_none() && at & 0x10 != 0 {
+        let lash_source = if (additive || self.r[0x42+c] == 0x8000000044) && world.is_none() && at & 0x10 != 0 {
             self.lash.source(tex0,self.r[0x42+c])
         } else {None};
         let fix = fix_factor(self.r[0x42 + c]).filter(|_| !replace);

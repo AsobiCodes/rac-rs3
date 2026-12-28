@@ -1,9 +1,7 @@
 //! Compare finished classes before retaining the old slot. Texture numbers may move as a one-to-one rename.
-use rac_formats::{
-	level::Texture,
-	mobies::{KEY_MASK, MobyClass},
-};
-use std::collections::HashMap;
+use rac_formats::mobies::{KEY_MASK, MobyClass};
+#[cfg(test)]
+use {rac_formats::level::Texture, std::collections::HashMap};
 
 fn same_data(a: &MobyClass, b: &MobyClass) -> bool {
 	let (x, y) = (&a.mesh, &b.mesh);
@@ -41,7 +39,7 @@ fn same_data(a: &MobyClass, b: &MobyClass) -> bool {
 
 type Face = (u32, [u32; 3]);
 
-fn bindings(old: &[Face], new: &[Face], tex: &HashMap<u32, Texture>) -> Option<Vec<(u32, u32)>> {
+fn bindings(old: &[Face], new: &[Face], tex: &impl crate::viewer::gpu::plan64::TextureSet) -> Option<Vec<(u32, u32)>> {
 	if old.len() != new.len() {
 		return None;
 	}
@@ -69,7 +67,7 @@ fn bindings(old: &[Face], new: &[Face], tex: &HashMap<u32, Texture>) -> Option<V
 }
 
 /// The caller must also prove that each pair names the same material source and can follow future writes.
-pub fn equal_bindings(old: &MobyClass, new: &MobyClass, tex: &HashMap<u32, Texture>) -> Option<Vec<(u32, u32)>> {
+pub fn equal_bindings(old: &MobyClass, new: &MobyClass, tex: &impl crate::viewer::gpu::plan64::TextureSet) -> Option<Vec<(u32, u32)>> {
 	if !same_data(old, new) {
 		return None;
 	}

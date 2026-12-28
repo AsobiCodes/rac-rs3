@@ -93,7 +93,10 @@ impl Water {
 		let list = own.map_or(&[][..], |l| l.1.as_slice());
 		// The shield shares the water program. Keep its original quads for the Classic split.
 		let shell = if crate::arsenal::ALL.iter().position(|f| f.base == 0x16).is_some_and(crate::weapon_options::enabled) {
-            rac_engine::viewer::shield_track::note(list)
+            // GS N presents the poses captured in RAM N-1. Retain the
+            // chosen water list for suppression, even if it is newer.
+            let shown_gs=scene.saturating_sub(crate::field_lag::mobies()).saturating_add(CAMERA_LAG);
+            rac_engine::viewer::shield_track::note_shown(list,&fields,shown_gs,crate::smooth::fraction())
         } else {
             rac_engine::viewer::shield_track::reset();
             Vec::new()

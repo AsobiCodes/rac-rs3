@@ -139,6 +139,9 @@ pub(super) fn rows(list: &[Light], sh: Shape, shw: &Shadows, eye: [f32; 3]) -> F
 	let (g, masks) = flitlist::grid(list, eye);
 	*out.row_mut(GRID) = g;
 	out.grid = masks;
+	if list.len() < flitlist::MAX && sh.debug == 0.0 && n > 0 && reads_maps(&out) {
+		super::flitquad::masks::pack(&mut out.lights, list.len(), cls, wq);
+	}
 	out
 }
 

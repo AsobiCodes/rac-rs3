@@ -5,6 +5,7 @@ use super::sources::Packet;
 use crate::viewer::{Scene,gpu::p5::LayerSet};
 use std::{collections::{HashMap,HashSet},sync::Arc};
 mod copies;
+mod route;
 
 /// World to a unit box: the file place of one instance with the local box of its mesh.
 #[derive(Clone,Copy)]
@@ -54,6 +55,7 @@ struct Taken {
 }
 #[derive(Default)]
 pub(in crate::viewer) struct Away {scene:Option<usize>,taken:HashMap<usize,Taken>,
+    route:route::Route,
     /// Bodies whose floor lies above the one the feet stand on (plate.rs), metres: from their first move on they stay in `taken`, also at home.
     low:HashMap<usize,f64>,
     /// Bodies whose floor was measured. The game may hide one first and move it later.
@@ -85,7 +87,7 @@ fn placed(row:&[f32;24],a:&[f64;12])->[f32;19] {
 }
 impl Packet {
     /// The routes are made anew: far groups and slots are others.
-    pub(in crate::viewer) fn forget_copies(&mut self) {self.away.copies=None;}
+    pub(in crate::viewer) fn forget_copies(&mut self) {self.away.copies=None;self.away.route=Default::default();}
     fn copies(&mut self,layers:&LayerSet)->Arc<copies::Copies> {
         if let Some(c)=&self.away.copies {return c.clone();}
         let c=Arc::new(copies::Copies::new(layers.tie_pieces(),self.layers.values().flatten().map(|(k,&id)|(k.2,id)),&self.replaced,layers.piece_slots(),
@@ -99,17 +101,65 @@ impl Packet {
     pub(in crate::viewer) fn follow_ties(&mut self,layers:&LayerSet,s:&Scene,r:&scene_winner::Renderer,q:&wgpu::Queue){
         if !super::enabled(){return;}
         let fresh=self.away.scene!=self.scene;
+        let keep=crate::devtune::f32("route_keep",0.)>0.5;
+        if fresh || !keep {self.away.route=Default::default();}
         if fresh {self.corners(layers,s);}
         let hid=|i:usize|s.tie_hid.get(i).copied().unwrap_or(false);
         let any=!s.tie_home.is_empty() || (fresh || self.away.sized.len()<s.tie_stand.len()) && !s.tie_stand.is_empty() || s.tie_hid.iter().any(|&h|h);
         if !any && self.away.taken.is_empty() {self.away.scene=self.scene;return;}
+        let same=keep && self.away.route.same_members(s);
+        if same && self.away.route.stationary(s) && let Some(ids)=self.away.route.walls.take() {
+            // Another packet or a newly loaded collision map may have run since our last view.
+            self.away.route.walls=Some(crate::solid::live::away(ids));
+            return;
+        }
         let mut old=std::mem::take(&mut self.away.taken);
         self.away.scene=self.scene;
         if fresh {self.away.low.clear();self.away.sized.clear();self.away.sunk.clear();}
+        if !same {
+            self.away.route.walls=None;
+            self.reconcile(layers,s,r,q,fresh,&mut old);
+        }
+        for (i,t) in &mut old {
+            let mut want=(hid(*i),s.tie_home.get(i).map(|h|h.want));
+            if let Some(d)=self.away.low.get(i) {want.1.get_or_insert(IDENTITY)[11]-=d;}
+            if t.now==Some(want) {continue;}
+            let a=want.1.unwrap_or(IDENTITY);
+            for &id in &t.ids {
+                let row=&self.rows[id as usize];
+                let mut live=placed(row,&a);
+                self.restore_batch(row,&mut live);
+                self.kept.note(id,Some(*i),live);
+                q.write_buffer(&r.instances,id as u64*96,bytemuck::cast_slice(&live));
+                if t.now.is_none_or(|n|n.0!=want.0) {r.set_fixture_visible(q,id,!want.0 && !self.away.drowned(id));}
+            }
+            let was_gone=keep && t.gone();
+            t.now=Some(want);
+            if keep && was_gone!=t.gone() {self.away.route.walls=None;}
+        }
+        let ids=self.away.route.walls.take().unwrap_or_else(||
+            Arc::new(old.values().filter(|t|t.gone()).flat_map(|t|t.ids.iter().copied()).collect()));
+        let ids=crate::solid::live::away(ids);
+        if keep {
+            self.away.route.remember(s,&old,&self.away.low,same);
+            self.away.route.walls=Some(ids);
+        }
+        self.away.taken=old;
+    }
+    fn reconcile(&mut self,layers:&LayerSet,s:&Scene,r:&scene_winner::Renderer,q:&wgpu::Queue,
+                 fresh:bool,old:&mut HashMap<usize,Taken>){
+        let hid=|i:usize|s.tie_hid.get(i).copied().unwrap_or(false);
         // A body with a floor of the game's is looked at once, wherever it stands: a tram may wait at its place in the level file.
         let now:HashSet<usize>=s.tie_home.keys().chain(self.away.low.keys()).chain(s.tie_stand.keys().filter(|i|!self.away.sized.contains(i))).copied().chain((0..s.tie_hid.len()).filter(|&i|hid(i))).collect();
         let back:Vec<usize>=old.keys().copied().filter(|i|fresh || !now.contains(i)).collect();
-        for i in back {if let Some(t)=old.remove(&i) {self.home(t,fresh,r,q);}}
+        // Release all returning owners before deciding which ties still need
+        // a shared ornament. A second owner going home is not a survivor.
+        if !back.is_empty() && !fresh && crate::devtune::f32("tie_restore",0.)>=1.5 {
+            let released:Vec<_>=back.iter().filter_map(|i|old.remove(i)).collect();
+            for t in released {self.home(t,fresh,r,q,Some(old));}
+        }else{
+            for i in back {if let Some(t)=old.remove(&i) {self.home(t,fresh,r,q,None);}}
+        }
         let new:Vec<usize>=now.iter().copied().filter(|i|!old.contains_key(i)).collect();
         if !new.is_empty() {
             let (copies,start,many)=(self.copies(layers),std::time::Instant::now(),new.len());
@@ -121,7 +171,7 @@ impl Packet {
             }
             if many>8 {eprintln!("winner: {many} ties are not at their file place, shown {shown}, found in {:.1} ms",start.elapsed().as_secs_f64()*1e3);}
         }
-        for (i,t) in &old {
+        for (i,t) in old.iter() {
             let Some((key,floor))=s.tie_stand.get(i) else{continue};
             if !self.away.sized.insert(*i) {continue;}
             if let Some(d)=self.sunk(*i,floor,&t.ids) && self.away.sunk.get(key).is_none_or(|o|d.0>o.0) {self.away.sunk.insert(*key,d);}
@@ -131,29 +181,13 @@ impl Packet {
                 if let Some(d)=s.tie_stand.get(i).and_then(|f|self.away.sunk.get(&f.0)) {self.away.low.insert(*i,d.1 as f64);}
             }
         }
-        for (i,t) in &mut old {
-            let mut want=(hid(*i),s.tie_home.get(i).map(|h|h.want));
-            if let Some(d)=self.away.low.get(i) {want.1.get_or_insert(IDENTITY)[11]-=d;}
-            if t.now==Some(want) {continue;}
-            let a=want.1.unwrap_or(IDENTITY);
-            for &id in &t.ids {
-                let row=&self.rows[id as usize];
-                q.write_buffer(&r.instances,id as u64*96,bytemuck::cast_slice(&placed(row,&a)));
-                if t.now.is_none_or(|n|n.0!=want.0) {r.set_fixture_visible(q,id,!want.0 && !self.away.drowned(id));}
-            }
-            t.now=Some(want);
-        }
-        // Not where the level file has them: no walls there (`solid`). A few centimetres of a floor do not count.
-        let gone=|t:&&Taken|t.now.is_some_and(|n|n.0 || n.1.is_some_and(|a|(0..12).any(|k|(a[k]-IDENTITY[k]).abs()>if k<9 {0.01}else{0.1})));
-        crate::solid::live::away(old.values().filter(gone).flat_map(|t|t.ids.iter().copied()).collect());
-        self.away.taken=old;
     }
     /// These pieces of the level and all copies of them are not drawn while `on`. Every picture, after the routes were made.
     pub(in crate::viewer) fn drown(&mut self,layers:&LayerSet,pieces:&HashSet<usize>,on:bool,r:&scene_winner::Renderer,q:&wgpu::Queue){
         if !super::enabled(){return;}
         let fresh=self.away.sea_scene!=self.scene;
         if on==self.away.sea.is_some() && !fresh {return;}
-        if let Some(t)=self.away.sea.take() {self.home(t,fresh,r,q);}
+        if let Some(t)=self.away.sea.take() {self.home(t,fresh,r,q,None);}
         if on {
             let t=self.take(layers,usize::MAX,pieces,true);
             for &id in &t.ids {r.set_fixture_visible(q,id,false);}
@@ -161,10 +195,40 @@ impl Packet {
         }
         self.away.sea_scene=self.scene;
     }
-    fn home(&mut self,t:Taken,fresh:bool,r:&scene_winner::Renderer,q:&wgpu::Queue){
+    // The CPU retains the original group for coverage. between::insert
+    // relocated three-form groups on the GPU and changed word 22. Our
+    // 19-word writes include word 15, which must keep the matching base.
+    fn restore_batch(&self,row:&[f32;24],live:&mut [f32;19]){
+        if row[22]==3. && let Some(&(base,_))=self.moved.get(&(row[15] as usize))
+            && crate::devtune::f32("tie_restore",0.)>=0.5 {
+            live[15]=base as f32;
+        }
+    }
+    fn home(&mut self,t:Taken,fresh:bool,r:&scene_winner::Renderer,q:&wgpu::Queue,remaining:Option<&HashMap<usize,Taken>>){
+        let restore=!fresh && crate::devtune::f32("tie_restore",0.)>=1.5;
+        let owners=remaining.unwrap_or(&self.away.taken);
         for id in t.ids {
-            q.write_buffer(&r.instances,id as u64*96,bytemuck::cast_slice(&self.rows[id as usize][..19]));
-            r.set_fixture_visible(q,id,!self.hidden.contains(&id) && !self.away.drowned(id));
+            let row=&self.rows[id as usize];
+            let mut live:[f32;19]=std::array::from_fn(|j|row[j]);
+            let mut visible=!self.hidden.contains(&id);
+            let mut owner=None;
+            if restore {
+                // A surviving tie with an unchanged transform skips its next
+                // write. Restore it now, including on removal of a sea mask.
+                // Multiple surviving owners are ambiguous. Do not select one
+                // by hash iteration order.
+                let mut held=owners.iter().filter(|(_,other)|other.ids.contains(&id));
+                if let Some((&tie,other))=held.next() && held.next().is_none()
+                    && let Some((hidden,at))=other.now {
+                    owner=Some(tie);
+                    live=placed(row,&at.unwrap_or(IDENTITY));
+                    visible=!hidden;
+                }
+            }
+            self.restore_batch(row,&mut live);
+            self.kept.note(id,owner,live);
+            q.write_buffer(&r.instances,id as u64*96,bytemuck::cast_slice(&live));
+            r.set_fixture_visible(q,id,visible && !self.away.drowned(id));
         }
         if fresh {return;} // routes and groups were made anew
         for (layer,slot,why) in t.routes {if let Some(e)=self.routes.get_mut(layer).and_then(|v|v.get_mut(slot)) {*e=why;}}

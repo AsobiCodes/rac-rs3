@@ -31,6 +31,13 @@ pub(super) fn create(d:&Device)->Buffer{
 
 pub(super) fn adapt(text:&mut String) {
     if let Some(step)=transmission::spacing(){transmission::adapt(text,step);return;}
+    native(text);
+    text.push('\n');
+    text.push_str(include_str!("../full_light.wgsl"));
+    if std::env::var("RAC_LIGHT_FILTER").as_deref()==Ok("4"){soft_area::adapt(text);}
+}
+
+pub(super) fn native(text:&mut String) {
     for (from,to) in [
         ("let lightfield=lamps(pos,n,v,base,m.x,m.z,m.y,select(grPhase(p),-1.,actors));",r#"let address=id.x+id.y*2560u;
  var lightfield:Incident;
@@ -46,7 +53,4 @@ pub(super) fn adapt(text:&mut String) {
         assert_eq!(text.matches(from).count(),1,"full lighting contract {from}");
         *text=text.replacen(from,to,1);
     }
-    text.push('\n');
-    text.push_str(include_str!("../full_light.wgsl"));
-    if std::env::var("RAC_LIGHT_FILTER").as_deref()==Ok("4"){soft_area::adapt(text);}
 }

@@ -3,6 +3,21 @@
 //! that only record draws are the `pass_*` steps in the sibling files.
 
 use super::*;
+use crate::viewer::passtime::lap;
+
+mod groups;
+
+// Match the profiler's process-wide gates before reading per-run tuning.
+// The lap cursor persists across passes: a "start" stamp before the
+// existing energyfield / wfx_mark stamps keeps earlier work out.
+// No environment lookups in the particle loop or new queries in normal play.
+pub(super) fn fx_laps() -> u8 {
+	static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	if !*GPU.get_or_init(|| std::env::var_os("RAC_GPU_PASSES").is_some()
+		&& std::env::var_os("RAC_PASS_TIMELINE").is_none()
+		&& std::env::var("RAC_GPU_LAPS").map_or(true, |v| v != "0")) { return 0; }
+	crate::devtune::f32("fx_laps", 0.) as u8
+}
 
 impl Gpu {
 	fn prepare_scene_effects(&mut self, cam: &Camera, dc: &DrawFrame, dfx: &DrawFx, gathered:bool) -> Option<(bool, bool, bool)> {
@@ -29,7 +44,7 @@ impl Gpu {
 		let scene = self.scene.as_ref()?;
 		let (aspect, wfar, post_on, gfx) = (dc.aspect, dc.wfar, dc.post_on, dc.gfx);
 		let (u, water_on, part_on, rays) = (&dc.u, dfx.water_on, dfx.part_on, dfx.rays);
-		let ((view, gi_level, rs), (mut enc, mut cuts), (sw, sh, multi)) = ((&dt.view, dt.gi_level, dt.rs), (&mut dt.enc, &mut dt.cuts), (db.sw, db.sh, &db.multi));
+		let ((view, gi_level, rs), (mut enc, mut cuts), (sw, sh, multi)) = ((&mut dt.view, dt.gi_level, dt.rs), (&mut dt.enc, &mut dt.cuts), (db.sw, db.sh, &db.multi));
 		drop(fx_time);
         let sky_time=super::profile::span("pre_sky");
         self.star_frame(scene, &gfx); // [PC] the animated Gemlik star (star.rs), decided in every pass
@@ -71,7 +86,7 @@ impl Gpu {
 		// [PC] fire light v2 stage 6: a big fire's shadow maps from up to 4 origins on its flames (flitsplit.rs); the lights point at them.
 		let n_maps = self.sun.fire_maps(gi_level, maps);
 		let origins = self.firefx.shadow_origins(&mut list, &groups, cam.pos, n_maps);
-		let shw = self.sun.light_shadows(&self.device, &self.queue, enc, scene, origins, cam.pos, gi_level, maps, Some((&self.props_gpu.bind, scene.props_sj.as_ref()))); // [PC] the fires' cube shadows (sunshadow/omni.rs)
+		let shw = self.sun.light_shadows(&self.device, &self.queue, enc, scene, origins, cam.pos, gi_level, maps, Some((&self.props_gpu.bind, scene.props_sj.as_ref())), self.props_gpu.storage()); // [PC] the fires' cube shadows (sunshadow/omni.rs)
 		if shw.idx.iter().any(Option::is_some) { cuts.cut(&self.device, enc, "f_flsh"); } // [PC] enc-finish part: the fires' shadow maps + the moments (presenter.rs `Cuts`), only when a map is drawn
 		super::flit::fallback(&mut list, origins, &shw); // review S1: a light whose origins hold no map reads its fire's other map
 		let rows = super::flit::frame_rows(&list, post_on, &shw, cam.pos, self.firefx.draws());
@@ -99,53 +114,43 @@ impl Gpu {
 			self.draw_level_geometry(&mut pass, scene, cam, dc, dfx, db);
 			drop(sp_lvl);
 			let sp_part = super::profile::span("e_part");
+			let laps = fx_laps();
 			// [PC] Particles Enhanced (partfx.rs): the pool (and the pool lines after it) in their own pass over the level's depth.
 			if let (true, Some(resolve), Some(glow)) = (part_on, self.post.scene(), self.post.glow()) {
 				drop(pass); crate::viewer::scene_msaa::flush(enc); // resolve copies at 1 sample
-				if post_on && !warp { let body = self.metalenv.studio.winner.as_ref().filter(|s| s.active()).map(|s| &s.coverage); self.retail_glow.take_reach(&self.queue, self.level); self.retail_glow.follow_ties(&self.queue, scene, |t| body.map_or(0., |c| c.lowered(t))); self.retail_glow.shine_core(&self.device, &self.queue, enc, &self.msaa, resolve, &self.depth, crate::viewer::post::BLOOM_FORMAT, u, self.metalenv.studio.winner.as_ref().filter(|s| s.active()).map(|s| s.lamp_front())); } // the game's lit surfaces (lamp_shine.rs)
-				self.upscale.opaque_copy(&self.device, self.config.format, enc, crate::viewer::scene_msaa::pre_color(&self.msaa, Some(resolve))); // [PC] RAC_UPSCALE_PREP: the opaque scene before the particles (reactive mask)
-				cuts.cut(&self.device, &mut enc, "f_lvl");
+				let shining=super::profile::span("part_surface"); if post_on && !warp { let body = self.metalenv.studio.winner.as_ref().filter(|s| s.active()).map(|s| &s.coverage); self.retail_glow.take_reach(&self.queue, self.level); self.retail_glow.follow_ties(&self.queue, scene, |t| body.map_or(0., |c| c.lowered(t))); self.retail_glow.shine_core(&self.device, &self.queue, enc, &self.msaa, resolve, &self.depth, crate::viewer::post::BLOOM_FORMAT, u, self.metalenv.studio.winner.as_ref().filter(|s| s.active()).map(|s| s.lamp_front())); } // the game's lit surfaces (lamp_shine.rs)
+				let front=super::profile::span("part_copy"); self.upscale.opaque_copy(&self.device, self.config.format, enc, crate::viewer::scene_msaa::pre_color(&self.msaa, Some(resolve))); // [PC] RAC_UPSCALE_PREP: the opaque scene before the particles (reactive mask)
+				drop(front); { let _cut=super::profile::span("part_cut"); cuts.cut(&self.device, &mut enc, "f_lvl"); }
 				let generation = self.post.water_inputs().map_or(0, |w| w.3);
-				let (sim_env, size) = (super::firefx::FireEnv { device: &self.device, queue: &self.queue, pipeline: &self.pipeline, partfx: &self.partfx, format: self.config.format, depth_format: self.depth_format, view_proj: u.view_proj }, resolve.texture().size());
+				drop(shining); let sim=super::profile::span("part_sim"); let (sim_env, size) = (super::firefx::FireEnv { device: &self.device, queue: &self.queue, pipeline: &self.pipeline, partfx: &self.partfx, format: self.config.format, depth_format: self.depth_format, view_proj: u.view_proj }, resolve.texture().size());
 				self.firefx.simulate(&sim_env, &mut enc, cam, &super::firesim::StepIn { depth: &self.depth, key: (size.width, size.height, generation), near_far: [RETAIL_NEAR, wfar], aspect, particles_q: gfx.particles_q, level: crate::fire_option::level() }); // [PC] Fire simulated (firesim.rs)
-				let fields = crate::viewer::energyfield::prepare(&sim_env, &mut enc, resolve, fire_want); // [PC] energy barriers: the scene they bend
+				drop(sim); let _start=super::profile::span("part_begin"); let fields = crate::viewer::energyfield::prepare(&sim_env, &mut enc, resolve, fire_want); // [PC] energy barriers: the scene they bend
 				pass = self.partfx.begin(&self.device, &self.queue, &mut enc, &self.msaa, &self.depth, resolve, glow, generation, &fx_lights, wfar);
 				let fenv = super::firefx::FireEnv { device: &self.device, queue: &self.queue, pipeline: &self.pipeline, partfx: &self.partfx, format: self.config.format, depth_format: self.depth_format, view_proj: u.view_proj };
 				self.wfx.restore_if_refused(&fenv, &mut self.part_verts);
 				pass.set_bind_group(0, &self.ubind, &[]);
+				if laps > 0 { lap(&mut pass, "start"); }
 				if fields { crate::viewer::energyfield::draw(&mut pass, &fenv, cam); }
-			}
-			let fenv = super::firefx::FireEnv { device: &self.device, queue: &self.queue, pipeline: &self.pipeline, partfx: &self.partfx, format: self.config.format, depth_format: self.depth_format, view_proj: u.view_proj };
-			let size = (self.config.width, self.config.height);
-			self.wfx.draw_marks(&mut pass, &fenv, cam, size, (&self.ubuf, &self.metalenv.studio.plates), &self.ubind);
-			let (all, lall, runs, mut covered) = self.particle_runs(warp);
+			} else if laps > 0 { lap(&mut pass, "start"); }
+			self.draw_particle_marks(&mut pass, cam, u, laps);
+			let particle=super::profile::span("part_buffer"); let (all, lall, runs, mut covered) = self.particle_runs(warp);
 			if !runs.is_empty() {
 				let (tris, lvb, any_tex) = self.particle_buffers(&all, &lall);
-				self.draw_particle_runs(&mut pass, part_on, &runs, tris.as_ref(), lvb.as_ref(), any_tex);
+				self.draw_sprites(&mut pass, part_on, &runs, &all, (tris.as_ref(), lvb.as_ref(), any_tex), laps, &u.view_proj);
 				if let (true, false, Some((vb, ib)), Some(resolve), Some(glow)) = (water_on, part_on, tris.as_ref(), self.post.scene(), self.post.glow()) {
 					drop(pass); crate::viewer::scene_msaa::flush(enc); // resolve copies at 1 sample
 					let generation = self.post.water_inputs().map_or(0, |w| w.3);
 					pass = self.partfx.begin(&self.device, &self.queue, &mut enc, &self.msaa, &self.depth, resolve, glow, generation, &super::partfx::FxLights::default(), wfar);
-					pass.set_bind_group(0, &self.ubind, &[]);
-					pass.set_vertex_buffer(0, vb.slice(..));
-					pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-					for &(_, additive, key, first, count) in runs.iter().filter(|r| !r.0) {
-						let Some(tex) = self.particle_picture(key) else { continue };
-						pass.set_pipeline(&self.partfx.cover[additive as usize]);
-						pass.set_bind_group(1, tex, &[]);
-						pass.draw_indexed(first..first + count, 0, 0..1);
-					}
+					self.draw_particle_cover(&mut pass, vb, ib, &runs, laps);
 					covered = true;
 				}
 			}
 			Self::particle_scratch_back(all, lall, runs); // [b107 RVY1-S4] kept for the next frame (pass_particles.rs)
 			let fenv = super::firefx::FireEnv { device: &self.device, queue: &self.queue, pipeline: &self.pipeline, partfx: &self.partfx, format: self.config.format, depth_format: self.depth_format, view_proj: u.view_proj };
-			self.firefx.draw(&mut pass, &fenv, cam);
+			drop(particle);
 			let lens_targets = if fire_want { self.post.scene().zip(self.post.glow()) } else { None };
 			let camera = (&self.ubuf, &self.metalenv.studio.plates);
-			let lenses = self.wfx.draw(&mut pass, &fenv, cam, size, camera, &self.ubind, lens_targets.map(|(s, _)| s.texture().size()));
-			crate::viewer::shieldfx::draw(&mut pass, &fenv, cam, fire_want);
-			self.pass_pool_lines(&mut pass, warp, part_on || covered);
+			let lenses = self.draw_particle_tail(&mut pass, &fenv, cam, (warp, part_on || covered, fire_want), lens_targets.map(|(s, _)| s.texture().size()), laps);
 			drop(sp_part);
 			let sp_post = super::profile::span("e_post");
 			// [PC] Enhanced image (post.rs): the level pass ends here; the post passes grade the picture into the MSAA target, and the
@@ -156,14 +161,18 @@ impl Gpu {
 					self.wfx.bend_rifts(&fenv, enc, targets, camera, &lenses);
 				}
 				self.upscale.alpha_copy(enc, crate::viewer::scene_msaa::pre_color(&self.msaa, self.post.scene())); // [PC] FSR 3: the scene before post, the reactive mask's other input (upscale.rs)
-				pass = self.post_frame(enc, cuts, cam, dc, db, (&mut dfx.wrec, &dfx.water_frame, rays), (part_on, covered, smoke_on), (&fx_lights, &smoke_fx), (view, gi_level, rs))?;
+                let mut window = dt.late_window.then_some(&mut dt.frame);
+                if !cuts.needs_sun() && crate::devtune::f32("window_post",0.) <= 0.5 && let Some(slot)=window.take() {
+                    self.attach_window(enc,cuts,slot,view)?;
+                }
+				pass = self.post_frame(enc, cuts, cam, dc, db, (&mut dfx.wrec, &dfx.water_frame, rays), (part_on, covered, smoke_on), (&fx_lights, &smoke_fx), (view, gi_level, rs, window))?;
 			}
 			// [PC] ReShade add-on (reshade.rs) and RAC_UPSCALE_PREP (upscale.rs): in Classic the HUD pass starts here, after the effects.
 			if (rs || self.upscale.active() || grade || glow) && !post_on { // (under post the glow runs in post_frame, pass_post.rs)
 				drop(pass); crate::viewer::scene_msaa::flush(enc); // resolve copies at 1 sample
 				if grade { self.grade_encode(enc, &self.msaa); } // [PC] before ReShade and the frame generation inputs (upscale_encode)
 				let late = glow && !warp && self.glow_late(rs); // [b20 F2, review 19 A m3] with the upscaler slot: over its window-size picture
-				if glow && !warp { self.retail_glow_scene(enc, u, !late); } if rs || self.upscale.active() { self.upscale_encode(enc, cuts, late); } // [b19 B, review 18 A m3] the glow before the frame generation inputs / ReShade
+				if glow && !warp { self.retail_glow_scene(enc, u, !late); } if rs || self.upscale.active() { self.upscale_encode(enc, cuts, late, false); } // [b19 B, review 18 A m3] the glow before the frame generation inputs / ReShade
 				pass = self.hud_pass(enc, cuts, view, rs);
 			}
 			drop(sp_post);
@@ -189,29 +198,132 @@ impl Gpu {
 		let warp = scene.warp_shown;
 		if warp { self.draw_warp_fan(pass); } self.pass_space(pass, db); // Backdrop under the level.
 		#[cfg(feature="scene-winner")]
-		if !warp && !dskip("world") && self.metalenv.studio.winner.as_ref().is_some_and(|s|{
-			if !s.active() {return false;}
-			crate::viewer::passtime::lap(pass,"before sky");
-			s.prime_sky(pass)
-		}) {
-			pass.set_bind_group(0,&self.ubind,&[]);
-			crate::viewer::passtime::lap(pass, "winner sky depth");
-		}
-		self.pass_sky(pass, scene, warp, self.volclouds.sky.skip(), true);
+		let joined = {
+			let join = crate::viewer::volclouds::join_requested();
+			let primed = !warp && !dskip("world") && self.metalenv.studio.winner.as_ref().is_some_and(|s|{
+				if !s.active() {return false;}
+				crate::viewer::passtime::lap(pass,"before sky");
+				s.prime_sky(pass,join)
+			});
+			if primed {
+				pass.set_bind_group(0,&self.ubind,&[]);
+				crate::viewer::passtime::lap(pass, if join { "winner joined" } else { "winner sky depth" });
+			}
+			primed && join
+		};
+		#[cfg(not(feature="scene-winner"))]
+		let joined = false;
+		self.pass_level_sky(pass, scene, warp, self.volclouds.sky.skip(), true, joined);
 		// [PC] Volumetric clouds over the sky, under every world draw, effect and particle
-		if self.volclouds.apply(pass) { pass.set_bind_group(0, &self.ubind, &[]); }
+		if self.volclouds.apply_level(pass, joined) { pass.set_bind_group(0, &self.ubind, &[]); }
 		// [b71 C2] Pack-selected order: the oceans + effect quads before the blended mobys (`Looks::quads_before_blend`; env RAC_QUADS_FIRST=0 / all)
 		let quads_first = match std::env::var("RAC_QUADS_FIRST").as_deref() { Ok("0") => false, Ok("all") => true, _ => (crate::looks::get().quads_before_blend)(self.level) };
 		if quads_first {
 			let early = |p: &mut wgpu::RenderPass<'_>, w: &mut Vec<super::waterfx::WaterDraw>| { self.pass_oceans(p, scene, warp, water_on, w); self.pass_world_quads(p, cam, &u.view_proj, warp, water_on, w, river, river_groups, strips_water, strip_flows); };
-			self.pass_world(pass, scene, warp, dc, db, water_on, wrec, Some(&early));
+			self.pass_world(pass, scene, warp, dc, db, water_on, wrec, joined, Some(&early));
 		} else {
-			self.pass_world(pass, scene, warp, dc, db, water_on, wrec, None);
+			self.pass_world(pass, scene, warp, dc, db, water_on, wrec, joined, None);
 			self.pass_oceans(pass, scene, warp, water_on, wrec);
 			self.pass_world_quads(pass, cam, &u.view_proj, warp, water_on, wrec, river, river_groups, strips_water, strip_flows);
 		}
 		self.pass_art(pass, warp); self.pass_ground(pass, scene, cam, u, warp); // [PC] Snow & sand (groundfx/gpu.rs)
 		self.pass_shop_models(pass, scene, cam, eye, aspect, wfar, warp); super::levelstats::close(pass); // [probe] RAC_LEVEL_STATS (levelstats.rs)
+	}
+
+	fn draw_particle_marks(&self, pass: &mut wgpu::RenderPass<'_>, cam: &Camera, u: &Uniforms, laps: u8) {
+		let fenv = super::firefx::FireEnv { device: &self.device, queue: &self.queue, pipeline: &self.pipeline, partfx: &self.partfx, format: self.config.format, depth_format: self.depth_format, view_proj: u.view_proj };
+		let size = (self.config.width, self.config.height);
+		self.wfx.draw_marks(pass, &fenv, cam, size, (&self.ubuf, &self.metalenv.studio.plates), &self.ubind);
+		if laps > 0 { lap(pass, "fx marks tail"); }
+	}
+
+	fn draw_particle_tail(&self, pass: &mut wgpu::RenderPass<'_>, fenv: &super::firefx::FireEnv<'_>, cam: &Camera,
+		(warp, covered, fire_want): (bool, bool, bool), lens_size: Option<wgpu::Extent3d>, laps: u8) -> Vec<crate::viewer::wfx::rift_bend::Region> {
+		let _trails = super::profile::span("part_trails");
+		// Existing fire heat pre/comp and firebook laps end inside draw.
+		// Only the work after the last such stamp gets the tail label.
+		self.firefx.draw(pass, fenv, cam);
+		if laps > 0 { lap(pass, "fx fire tail"); }
+		let camera = (&self.ubuf, &self.metalenv.studio.plates);
+		let lenses = self.wfx.draw(pass, fenv, cam, (self.config.width, self.config.height), camera, &self.ubind, lens_size);
+		if laps > 0 { lap(pass, "fx weapon tail"); }
+		crate::viewer::shieldfx::draw(pass, fenv, cam, fire_want);
+		self.pass_pool_lines(pass, warp, covered);
+		if laps > 0 { lap(pass, "fx pool lines"); }
+		lenses
+	}
+
+	fn draw_particle_cover(&self, pass: &mut wgpu::RenderPass<'_>, vb: &wgpu::Buffer, ib: &wgpu::Buffer,
+		runs: &[(bool, bool, u32, u32, u32)], laps: u8) {
+		if laps > 0 { lap(pass, "start"); }
+		pass.set_bind_group(0, &self.ubind, &[]);
+		pass.set_vertex_buffer(0, vb.slice(..));
+		pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+		for &(_, additive, key, first, count) in runs.iter().filter(|r| !r.0) {
+			let Some(tex) = self.particle_picture(key) else { continue };
+			pass.set_pipeline(&self.partfx.cover[additive as usize]);
+			pass.set_bind_group(1, tex, &[]);
+			pass.draw_indexed(first..first + count, 0, 0..1);
+		}
+		if laps > 0 { lap(pass, "fx cover"); }
+	}
+
+	fn draw_sprites(&self, pass: &mut wgpu::RenderPass<'_>, part_on: bool,
+		runs: &[(bool, bool, u32, u32, u32)], all: &[Vertex],
+		(tris, lvb, any_tex): (Option<&(wgpu::Buffer, wgpu::Buffer)>, Option<&wgpu::Buffer>, Option<&wgpu::BindGroup>),
+		laps: u8, view_proj: &[[f32; 4]; 4]) {
+		let detail = laps >= 2 && !crate::splitview::active() && !crate::viewer::passtime::draw_cost::enabled();
+		if detail && laps >= 3 && groups::wanted() {
+			groups::record(pass, runs, all, view_proj, |pass, batch| {
+				self.draw_particle_runs(pass, part_on, batch, tris, lvb, any_tex);
+			});
+		} else if detail && laps == 2 {
+			self.sample_particle_runs(pass, part_on, runs, all, tris, lvb, any_tex);
+		} else {
+			self.draw_particle_runs(pass, part_on, runs, tris, lvb, any_tex);
+			if laps > 0 { lap(pass, "fx sprites"); }
+		}
+	}
+
+	// Detail mode replaces the single sprite lap with <= 10 pairs. Walk
+	// the original draw order once. Unsampled prefix/suffix keep the same
+	// aggregate label, so no unrelated draw is charged to a sampled run.
+	fn sample_particle_runs(&self, pass: &mut wgpu::RenderPass<'_>, part_on: bool,
+		runs: &[(bool, bool, u32, u32, u32)], all: &[Vertex], tris: Option<&(wgpu::Buffer, wgpu::Buffer)>,
+		lvb: Option<&wgpu::Buffer>, any_tex: Option<&wgpu::BindGroup>) {
+		const BLOCK: usize = 8;
+		let field = crate::viewer::framecsv::FIELD.load(std::sync::atomic::Ordering::Relaxed) as usize;
+		let start = field % runs.len().div_ceil(BLOCK) * BLOCK;
+		let end = (start + BLOCK).min(runs.len());
+		if start != 0 {
+			self.draw_particle_runs(pass, part_on, &runs[..start], tris, lvb, any_tex);
+			lap(pass, "fx sprites");
+		}
+		for run in &runs[start..end] {
+			self.draw_particle_runs(pass, part_on, std::slice::from_ref(run), tris, lvb, any_tex);
+			let &(line, additive, _, first, count) = run;
+			if line { lap(pass, "fx sample line"); continue; }
+			// framebuf::quad_indices uses six indices for four vertices.
+			// Only a single matching action::plate tag over the entire
+			// draw identifies a mark. Never infer one from a texture key.
+			let from = first as usize / 6 * 4;
+			let to = from + count as usize / 6 * 4;
+			let mark = all.get(from..to).and_then(|verts| {
+				let [m, _, _, tag] = verts.first()?.light;
+				if first % 6 != 0 || count % 6 != 0 || (tag != -16. && tag != -17.)
+					|| m <= 0. || m != m as u8 as f32 { return None; }
+				verts.iter().all(|v| v.light[3] == tag && v.light[0] == m).then_some(m as u8)
+			});
+			if let Some(m) = mark {
+				crate::viewer::passtime::lap_with(pass, || format!("fx plate {m}"));
+			} else {
+				lap(pass, if additive { "fx sample add" } else { "fx sample over" });
+			}
+		}
+		if end < runs.len() {
+			self.draw_particle_runs(pass, part_on, &runs[end..], tris, lvb, any_tex);
+			lap(pass, "fx sprites");
+		}
 	}
 
 	fn draw_particle_runs(&self, pass: &mut wgpu::RenderPass<'_>, part_on: bool,
@@ -266,18 +378,18 @@ impl Gpu {
 	/// `maps`: the light shadow maps may draw (firefx_light.rs `sway_max`).
 	pub(super) fn retail_fx_lights(&self, on: bool, eye: [f32; 3], particles_q: u8) -> super::partfx::FxLights {
 		// Captured additive effects already contribute via layer_fx::lit, in both draw orders.
-		let merged;
-		let tints = match self.layer_fx.lit().is_empty() {
-			true => &self.partfx.tints,
-			false => {
-				merged = self.layer_fx.tints_over(&self.partfx.tints);
-				&merged
-			}
-		};
-		let lit = self.layer_fx.lit().iter().map(|(key, v)| (*key, &v[..]));
-		match on && super::partfx::FX_ON {
-			true => super::partfx::lights(self.part_verts.iter().filter(|((run, additive, key), _)| *run > 0 && *run < super::super::layer_fx::ORDERED_LAYER && *additive && *key != LINE_KEY).map(|((_, _, key), v)| (*key, &v[..])).chain(lit), tints, eye, super::partfx::light_count(particles_q)),
-			false => super::partfx::FxLights::default(),
+		if !on || !super::partfx::FX_ON { return super::partfx::FxLights::default(); }
+		let lit = self.layer_fx.lit();
+		let inputs = self.layer_fx.light_inputs();
+		let quads = self.part_verts.iter()
+			.filter(|((run, additive, key), _)| *run > 0 && *run < super::super::layer_fx::ORDERED_LAYER && *additive && *key != LINE_KEY)
+			.map(|((_, _, key), v)| (*key, &v[..]))
+			.chain(lit.iter().map(|(key, v)| (*key, &v[..])));
+		let max = super::partfx::light_count(particles_q);
+		if lit.is_empty() && inputs.is_empty() {
+			super::partfx::lights(quads, &self.partfx.tints, eye, max)
+		} else {
+			super::partfx::lights_with(quads, inputs, self.layer_fx.tints_over(&self.partfx.tints), eye, max)
 		}
     }
     fn pass_fx_lights(&self, on: bool, eye: [f32; 3], particles_q: u8, (gi_q, maps): (u8, bool)) -> super::partfx::FxLights {

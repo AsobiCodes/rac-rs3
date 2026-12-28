@@ -3,6 +3,8 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
+mod acquire_spans;
+
 use ash::{khr, vk};
 use parking_lot::{Mutex, MutexGuard};
 
@@ -276,9 +278,10 @@ impl Surface for NativeSurface {
 
         // NOTE: It's important that we define the same number of acquire/present semaphores
         // as we will need to index into them with the image index.
+        let trace = acquire_spans::Trace::new(config, images.len());
         let acquire_semaphores = (0..images.len())
             .map(|i| {
-                SwapchainAcquireSemaphore::new(&device.shared, i)
+                SwapchainAcquireSemaphore::new(&device.shared, i, trace.as_ref())
                     .map(Mutex::new)
                     .map(Arc::new)
             })
@@ -297,6 +300,7 @@ impl Surface for NativeSurface {
             config: config.clone(),
             acquire_semaphores,
             next_acquire_index: 0,
+            trace,
             present_semaphores,
             next_present_time: None,
         }))
@@ -343,6 +347,7 @@ pub(crate) struct NativeSwapchain {
     ///
     /// [`acquire_semaphores`]: NativeSwapchain::acquire_semaphores
     next_acquire_index: usize,
+    trace: Option<acquire_spans::Trace>,
 
     /// Semaphore sets used between all submissions that write to an image and
     /// the presentation of that image.
@@ -444,84 +449,19 @@ impl Swapchain for NativeSwapchain {
             .try_lock()
             .expect("Failed to lock a SwapchainSemaphores.");
 
-        // Wait for all commands writing to the previously acquired image to
-        // complete.
-        //
-        // Almost all the steps in the usual acquire-draw-present flow are
-        // asynchronous: they get something started on the presentation engine
-        // or the GPU, but on the CPU, control returns immediately. Without some
-        // sort of intervention, the CPU could crank out frames much faster than
-        // the presentation engine can display them.
-        //
-        // This is the intervention: if any submissions drew on this image, and
-        // thus waited for `locked_swapchain_semaphores.acquire`, wait for all
-        // of them to finish, thus ensuring that it's okay to pass `acquire` to
-        // `vkAcquireNextImageKHR` again.
-        static TRACE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-        let trace=*TRACE.get_or_init(||std::env::var_os("RAC_ACQUIRE_SPANS").is_some());
-        let tick=||if trace{Some(std::time::Instant::now())}else{None};
-        let reuse=tick();
-        let completed = self.device.wait_for_fence(
-            fence,
-            acquire_semaphore_guard.previously_used_submission_index,
-            timeout_ns,
-        )?;
-        if !completed {
-            return Err(crate::SurfaceError::Timeout);
-        }
-
-        let driver=tick();
-        let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
-
-        // will block if no image is available
-        let (index, suboptimal) = match unsafe {
-            profiling::scope!("vkAcquireNextImageKHR");
-            self.functor.acquire_next_image(
-                self.raw,
-                timeout_ns,
-                acquire_semaphore_guard.acquire,
-                acquire_fence,
+        let mut span = self.trace.as_ref().map(|trace| {
+            trace.begin(
+                self,
+                fence,
+                acquire_semaphore_guard.previously_used_submission_index,
             )
-        } {
-            // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
-            // See the comment in `Queue::present`.
-            #[cfg(target_os = "android")]
-            Ok((index, _)) => (index, false),
-            #[cfg(not(target_os = "android"))]
-            Ok(pair) => pair,
-            Err(error) => {
-                return match error {
-                    vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
-                    vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                        Err(crate::SurfaceError::Outdated)
-                    }
-                    vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
-                    // We don't use VK_EXT_full_screen_exclusive
-                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                    other => Err(map_host_device_oom_and_lost_err(other).into()),
-                };
-            }
-        };
-
-        let win=tick();
-        if let Some(fence) = self.fence {
-            unsafe {
-                // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
-                self.device
-                    .raw
-                    .wait_for_fences(&[fence], true, timeout_ns)
-                    .map_err(map_host_device_oom_and_lost_err)?;
-
-                self.device
-                    .raw
-                    .reset_fences(&[fence])
-                    .map_err(map_host_device_oom_and_lost_err)?;
-            }
+        });
+        let result =
+            unsafe { self.acquire_index(fence, &acquire_semaphore_guard, timeout_ns, &mut span) };
+        if let Some(span) = span {
+            span.finish(&result);
         }
-
-        if let (Some(a),Some(b),Some(c))=(reuse,driver,win){
-            eprintln!("acq_ns {} {} {}",(b-a).as_nanos(),(c-b).as_nanos(),c.elapsed().as_nanos());
-        }
+        let (index, suboptimal) = result?;
         drop(acquire_semaphore_guard);
         // We only advance the surface semaphores if we successfully acquired an image, otherwise
         // we should try to re-acquire using the same semaphores.
@@ -590,6 +530,7 @@ impl Swapchain for NativeSwapchain {
         // We do this before the actual call to present to ensure that
         // even if this method errors and early outs, we have reset
         // the state for next frame.
+        let submitted = acquire_semaphore.previously_used_submission_index;
         acquire_semaphore.end_semaphore_usage();
         present_semaphores.end_semaphore_usage();
 
@@ -631,6 +572,9 @@ impl Swapchain for NativeSwapchain {
                 }
             })?
         };
+        if let Some(trace) = &mut self.trace {
+            trace.presented(submitted, wait_semaphores.len());
+        }
         if suboptimal {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
             // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
@@ -652,6 +596,78 @@ impl Swapchain for NativeSwapchain {
 }
 
 impl NativeSwapchain {
+    // The slot's last user must finish before Vulkan can signal it again.
+    unsafe fn acquire_index(
+        &self,
+        fence: &crate::vulkan::Fence,
+        slot: &SwapchainAcquireSemaphore,
+        timeout_ns: u64,
+        span: &mut Option<acquire_spans::Span<'_>>,
+    ) -> Result<(u32, bool), crate::SurfaceError> {
+        let completed =
+            self.device
+                .wait_for_fence(fence, slot.previously_used_submission_index, timeout_ns)?;
+        if !completed {
+            return Err(crate::SurfaceError::Timeout);
+        }
+
+        if let Some(span) = span {
+            span.driver();
+        }
+        let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
+
+        // will block if no image is available
+        let acquire = |ns| unsafe {
+            profiling::scope!("vkAcquireNextImageKHR");
+            self.functor
+                .acquire_next_image(self.raw, ns, slot.acquire, acquire_fence)
+        };
+        let result = match span {
+            Some(span) => span.acquire(timeout_ns, acquire),
+            None => acquire(timeout_ns),
+        };
+        let (index, suboptimal) = match result {
+            // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
+            // See the comment in `Queue::present`.
+            #[cfg(target_os = "android")]
+            Ok((index, _)) => (index, false),
+            #[cfg(not(target_os = "android"))]
+            Ok(pair) => pair,
+            Err(error) => {
+                return match error {
+                    vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
+                    vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                        Err(crate::SurfaceError::Outdated)
+                    }
+                    vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
+                    // We don't use VK_EXT_full_screen_exclusive
+                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+                    other => Err(map_host_device_oom_and_lost_err(other).into()),
+                };
+            }
+        };
+
+        if let Some(span) = span {
+            span.windows(index);
+        }
+        if let Some(fence) = self.fence {
+            unsafe {
+                // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
+                self.device
+                    .raw
+                    .wait_for_fences(&[fence], true, timeout_ns)
+                    .map_err(map_host_device_oom_and_lost_err)?;
+
+                self.device
+                    .raw
+                    .reset_fences(&[fence])
+                    .map_err(map_host_device_oom_and_lost_err)?;
+            }
+        }
+
+        Ok((index, suboptimal))
+    }
+
     pub(crate) fn as_raw(&self) -> vk::SwapchainKHR {
         self.raw
     }
@@ -736,15 +752,21 @@ struct SwapchainAcquireSemaphore {
     ///
     /// [`acquire`]: SwapchainAcquireSemaphore::acquire
     previously_used_submission_index: crate::FenceValue,
+    submits: Option<acquire_spans::Submits>,
 }
 
 impl SwapchainAcquireSemaphore {
-    fn new(device: &DeviceShared, index: usize) -> Result<Self, crate::DeviceError> {
+    fn new(
+        device: &DeviceShared,
+        index: usize,
+        trace: Option<&acquire_spans::Trace>,
+    ) -> Result<Self, crate::DeviceError> {
         Ok(Self {
             acquire: device
                 .new_binary_semaphore(&format!("SwapchainImageSemaphore: Index {index} acquire"))?,
             should_wait_for_acquire: true,
             previously_used_submission_index: 0,
+            submits: trace.and_then(|trace| trace.submits.clone()),
         })
     }
 
@@ -752,6 +774,9 @@ impl SwapchainAcquireSemaphore {
     /// the semaphore from being used while the previous submission is still in flight.
     fn set_used_fence_value(&mut self, value: crate::FenceValue) {
         self.previously_used_submission_index = value;
+        if let Some(submits) = &self.submits {
+            submits.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Return the semaphore that commands drawing to this image should wait for, if any.

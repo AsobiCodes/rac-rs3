@@ -14,8 +14,73 @@ fn restore_draws()->bool {
     #[cfg(not(feature="scene-winner"))]
     {false}
 }
+struct PropLists {
+    winner: bool,
+    remaining: Option<(Vec<Draw>, Vec<Draw>)>,
+    regular: (Vec<Draw>, Vec<Draw>, Vec<Draw>),
+    #[cfg(feature="scene-winner")]
+    visible: Vec<bool>,
+    #[cfg(feature="scene-winner")]
+    compact: bool,
+}
+
 impl Gpu {
-	pub(in crate::viewer) fn pass_sky(&self, mut pass: &mut wgpu::RenderPass<'_>, scene: &Scene, warp: bool, skip: u64, star: bool) {
+    fn prop_lists(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene, dc: &DrawFrame,
+        warp: bool, shown: bool, volumes: bool, joined: bool) -> PropLists {
+        let fallback = || scene.props_level_draws(shown, volumes, |_slot| {
+            #[cfg(feature="scene-winner")]
+            if !warp && !dskip("world") && self.metalenv.studio.winner.as_ref()
+                .is_some_and(|s|s.blended(_slot)||s.faded(_slot)) { return true; }
+            false
+        });
+        // Wait for a successful merge before omitting any work. A failed
+        // merge, irregular slot records, volume redraw or diagnostic still
+        // receives the full lists. The ordered path below has its own lists
+        // whenever blending is enabled and these prerequisites hold.
+        #[cfg(feature="scene-winner")]
+        let defer = shown && !volumes && scene.props_sj.is_some()
+            && scene.props_inst.len()==scene.slot_runs.len()
+            && crate::devtune::f32("prop_lists",0.)>0.5
+            && super::super::props_live::enabled() && !super::super::props_live::stats_enabled()
+            && crate::devtune::f32("studio_roles",0.)<=0.5;
+        #[cfg(not(feature="scene-winner"))]
+        let defer = false;
+        let prior = (!defer).then(&fallback);
+        #[cfg(feature="scene-winner")]
+        let winner = !warp && !dskip("world") &&
+            self.metalenv.studio.winner.as_ref().is_some_and(|s| {
+                if !s.active() { return false; }
+                crate::viewer::passtime::lap(pass,"sky");
+                s.merge(pass,&self.ubind,joined)
+            });
+        #[cfg(not(feature="scene-winner"))]
+        let winner = false;
+        #[cfg(feature="scene-winner")]
+        let visible = if winner && shown {
+            super::super::props_live::frustum::visible(scene,&dc.u.view_proj,&self.props_gpu.lean)
+        } else { Vec::new() };
+        #[cfg(feature="scene-winner")]
+        let remaining = self.metalenv.studio.winner.as_ref()
+            .filter(|s|winner && s.has_cast() && shown)
+            .map(|s|scene.winner_draws(s,volumes,&visible));
+        #[cfg(not(feature="scene-winner"))]
+        let remaining:Option<(Vec<Draw>,Vec<Draw>)> = None;
+        let compact = defer && remaining.is_some();
+        let regular = prior.unwrap_or_else(|| if compact { Default::default() } else { fallback() });
+        PropLists {
+            winner, remaining, regular,
+            #[cfg(feature="scene-winner")]
+            visible,
+            #[cfg(feature="scene-winner")]
+            compact,
+        }
+    }
+
+	pub(in crate::viewer) fn pass_sky(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene, warp: bool, skip: u64, star: bool) {
+		self.pass_level_sky(pass, scene, warp, skip, star, false);
+	}
+
+	pub(super) fn pass_level_sky(&self, mut pass: &mut wgpu::RenderPass<'_>, scene: &Scene, warp: bool, skip: u64, star: bool, joined: bool) {
 			crate::viewer::passtime::lap(pass, "start"); // [probe] RAC_GPU_PASSES laps of the level pass (passtime.rs)
 			// The sky first, as retail: the sky pass FUN_0023fbb8 is the first draw of the frame render (our notes;
 			// GSPIX play/eudora1_0039 (384,37): sky texel, then the tfrag texel blended over it). It writes no Z, so every world draw
@@ -23,7 +88,7 @@ impl Gpu {
 			// (Eudora cliff undersides, our notes run 21). ARI-4 (FUN_00289d78): shells 0 and 1, the sky sprites (additive),
 			// then shells 2 and 3.
 			if let Some(sky) = scene.sky.as_ref().filter(|_| !warp && !dskip("sky")) {
-				self.volclouds.sky.backdrop(pass); // [PC] Volumetric clouds: the new sky's backdrop first (volclouds/skymodel.rs)
+				self.volclouds.sky.backdrop(pass, joined); // [PC] Volumetric clouds: the new sky's backdrop first (volclouds/skymodel.rs)
 				#[cfg(feature="scene-winner")]
                 {
                 let cloud=(0..sky.draws.len()).filter(|i|skip>>(*i).min(63)&1!=0).count();
@@ -254,7 +319,7 @@ impl Gpu {
 			}
     }
 
-	pub(super) fn pass_world(&self, mut pass: &mut wgpu::RenderPass<'_>, scene: &Scene, warp: bool, dc: &DrawFrame, db: &DrawBufs, water_on: bool, wrec: &mut Vec<super::waterfx::WaterDraw>, early: Option<&dyn Fn(&mut wgpu::RenderPass<'_>, &mut Vec<super::waterfx::WaterDraw>)>) {
+	pub(super) fn pass_world(&self, mut pass: &mut wgpu::RenderPass<'_>, scene: &Scene, warp: bool, dc: &DrawFrame, db: &DrawBufs, water_on: bool, wrec: &mut Vec<super::waterfx::WaterDraw>, joined: bool, early: Option<&dyn Fn(&mut wgpu::RenderPass<'_>, &mut Vec<super::waterfx::WaterDraw>)>) {
 		let role_laps=self.metalenv.studio.trace.as_ref().is_some_and(|t|t.profile_roles());
         let mut early = early; // [b71 C2] the oceans + effect quads, run before the first blended moby round (`Looks::quads_before_blend`)
 		let (post_on, sun) = (dc.post_on, &dc.sun);
@@ -272,32 +337,15 @@ impl Gpu {
 			// BRIDGE-64a: with volumes this frame the deferred-list slots leave the opaque props draws for the redraw after them.
 			let volumes = self.volume_buf.as_ref().filter(|_| !super::super::pipe_guard::off(super::super::pipe_guard::Effect::ShadowVol) && sun.is_none() && self.volume_counts != (0, 0) && (props.is_some() && !scene.props_late.is_empty() || self.shadow.marker_late && marker.is_some()));
 			let marker_late = marker.filter(|_| volumes.is_some() && self.shadow.marker_late);
-			// [PC] speed (props_live.rs): the props draws without their dead slots (collapsed to a point by `vs_props`: no pixel).
-			let (props_live, props_main, props_late) = scene.props_level_draws(props.is_some(), volumes.is_some(),|_slot|{
-                #[cfg(feature="scene-winner")]
-                if !warp && !dskip("world") && self.metalenv.studio.winner.as_ref().is_some_and(|s|s.blended(_slot)||s.faded(_slot)){return true;}
-                false
-            });
+            let PropLists { winner, remaining, regular:(props_live,props_main,props_late),
+                #[cfg(feature="scene-winner")] visible,
+                #[cfg(feature="scene-winner")] compact,
+            } = self.prop_lists(pass, scene, dc, warp, props.is_some(), volumes.is_some(), joined);
 			// BRIDGE-45 (NOV-35b): the props' metal faces (chrome / glass, clamp sampler) after the LOD batches. [PC] #29 (tail_order.rs):
 			// `group(g)` = the CPU-clipped and metal draws of the moby group g (0 first round, 1 late main walk, 2 late deferred list).
 			let metal = self.metal.props.as_ref().zip(self.metal.tex.as_ref()).filter(|_| scene.props_shown && !warp);
 			let group = |g: usize| (scene.clip_group(g), metal.map_or(&[][..], |(b, _)| crate::viewer::gpu::tail_order::TailOrder::group_slice(&scene.tail.metal_ends, g, &b.draws)));
 			let (clip_first, metal_first) = group(0);
-			#[cfg(feature="scene-winner")]
-            let winner=!warp && !dskip("world") &&
-                self.metalenv.studio.winner.as_ref().is_some_and(|s|{
-                    if !s.active(){return false;}
-                    crate::viewer::passtime::lap(pass,"sky");
-                    s.merge(pass,&self.ubind)
-                });
-            #[cfg(not(feature="scene-winner"))]
-            let winner=false;
-            #[cfg(feature="scene-winner")]
-            let remaining=self.metalenv.studio.winner.as_ref()
-                .filter(|s|winner && s.has_cast() && props.is_some())
-                .map(|s|scene.winner_draws(s,volumes.is_some()));
-            #[cfg(not(feature="scene-winner"))]
-            let remaining:Option<(Vec<Draw>,Vec<Draw>)>=None;
             let (opaque,after_volume)=if let Some((main,after))=&remaining {
                 if crate::devtune::f32("studio_roles",0.)>=2. {
                     let tris=|ds:&[Draw]|ds.iter().map(|d|d.count as u64/3).sum::<u64>();
@@ -317,6 +365,7 @@ impl Gpu {
                 crate::viewer::passtime::lap(pass, "pools");
                 pass.set_bind_group(0, &self.ubind, &[]);
                 self.pass_soft_shrubs(pass, scene);
+                if super::passes::fx_laps() > 0 { crate::viewer::passtime::lap(pass, "soft shrubs"); }
                 self.veg.encode(pass, scene);
                 crate::viewer::passtime::lap(pass, "veg");
             }
@@ -328,8 +377,15 @@ impl Gpu {
 			let pre = volumes.is_some() && !rounds[0].is_empty();
             #[cfg(feature="scene-winner")]
             let reduced=if winner && abe && scene.props_shown && scene.props_inst.len()==scene.slot_runs.len(){
-                self.metalenv.studio.winner.as_ref().map(|stage|scene.ordered_draws(|s|
-                    !scene.tail.is_late(s) && !stage.blended(s) && !stage.faded(s) && (!pre || scene.props_late.contains(&s)) && !scene.fully_solid(s)))
+                self.metalenv.studio.winner.as_ref().map(|stage| {
+                    let mut ordered=scene.ordered_display(|s|visible.get(s)!=Some(&false)
+                        && !scene.tail.is_late(s) && !stage.blended(s) && !stage.faded(s)
+                        && (!pre || scene.props_late.contains(&s)) && !scene.fully_solid(s),Some(stage));
+                    if compact && family.is_some() && ordered.lists.iter().any(|ds|!ds.is_empty()) {
+                        ordered.family_culls=Some(scene.family_culls(stage));
+                    }
+                    ordered
+                })
             }else{None};
             #[cfg(not(feature="scene-winner"))]
             let reduced:Option<super::super::props_live::Ordered>=None;
@@ -382,6 +438,11 @@ impl Gpu {
                 }
             }
             if role_laps {crate::viewer::passtime::lap(pass,"post-volume opaque");}
+            // Winner has merged its reversed Z into the ordinary level depth.
+            // Write the groom here so later glass, water and particles see it.
+            if winner && props.is_some() && crate::portrait::enabled() {
+                crate::viewer::portrait_world::draw(self, pass, &dc.u);
+            }
             if let Some(f) = early.take() { f(pass, wrec); }
             if role_laps {crate::viewer::passtime::lap(pass,"pre-blend remainder");}
 			if abe {

@@ -14,6 +14,10 @@ impl Gpu {
 		pass.set_vertex_buffer(0, scene.props.vbuf.slice(..));
 		pass.set_vertex_buffer(1, sj.slice(..));
 		pass.set_index_buffer(scene.props.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+		let trimmed = if crate::devtune::f32("prop_depth_trim", 0.) > 0.5 {
+			scene.actor_depth_draws(draws)
+		} else { None };
+		let draws = trimmed.as_deref().unwrap_or(draws);
 		let (mut mode, mut texture) = (None, None);
 		for d in draws {
 			if mode != Some(d.cull) {

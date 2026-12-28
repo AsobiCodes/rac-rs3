@@ -26,6 +26,23 @@ impl Ids {
 			_ => self.more.get(&(corner, page)).copied(),
 		}
 	}
+	/// Reserve the next ID on a miss. The caller either accepts this
+	/// corner or discards the entire local pack, including this table.
+	#[inline]
+	pub(super) fn intern(&mut self, corner: u32, page: u32, next: u32) -> Option<u32> {
+		if let Some(s) = self.first.get_mut(corner as usize) {
+			if s.0 == page { return Some(s.1); }
+			if s.0 == NONE {
+				*s = (page, next);
+				return None;
+			}
+		}
+		use std::collections::hash_map::Entry;
+		match self.more.entry((corner, page)) {
+			Entry::Occupied(e) => Some(*e.get()),
+			Entry::Vacant(e) => { e.insert(next); None }
+		}
+	}
 	/// Once for each pair that `get` did not know.
 	pub(super) fn put(&mut self, corner: u32, page: u32, id: u32) {
 		match self.first.get_mut(corner as usize) {

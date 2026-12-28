@@ -80,8 +80,8 @@ pub(super) struct Tracks {
 	serial: u32,
 	/// [b73 E] Shots that left the list in the last `ENDED` fields: (last place, family index, age, class).
 	ended: Vec<(Vec3, u8, u8, u16)>,
-	/// [b76 WE] This field's shots whose record is really gone (or taken by another object): their last places (hits).
-	gone: Vec<(u8, Vec3, bool)>,
+	/// [b76 WE] This field's shots whose record is really gone (or taken by another object): their last places and launch versions (hits).
+	gone: Vec<(u8, Vec3, bool, u8)>,
 }
 
 /// Fields a finished shot can still own a blast that appears beside it.
@@ -122,7 +122,7 @@ impl Tracks {
 	}
 
 	/// [b76 WE] The last places of the shots that ended this field (record gone, not just dropped by the follow limit).
-	pub fn gone(&self) -> &[(u8, Vec3, bool)] {
+	pub fn gone(&self) -> &[(u8, Vec3, bool, u8)] {
 		&self.gone
 	}
 
@@ -140,7 +140,7 @@ impl Tracks {
 				&& u32_at(ram, rec + 0x68).map(|v| v & 0x01ff_ffff) == Some(vars);
 			if !alive && !matches!(class, 0xa9b | 0x9a9 | 0x1862 | 0x1883) {
 				if super::rift::retire(class, t.index, t.id, t.pos, out) { continue; } // g41
-				self.gone.push((t.index, t.pos, t.storm));
+				self.gone.push((t.index, t.pos, t.storm, t.version));
 			}
 		}
 	}

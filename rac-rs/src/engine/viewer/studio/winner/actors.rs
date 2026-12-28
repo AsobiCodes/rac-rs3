@@ -3,18 +3,23 @@
 use super::{backend,load};
 use std::path::Path;
 use crate::viewer::{Scene,studio::snapshot::Live};
+mod joints;
+mod uploads;
+pub(super) use uploads::{Times, Uploads};
+
 struct Span {
     instance:u32,id:u64,first:usize,len:usize,flags:u32,part:u32,slot:Option<usize>,reported:bool,
 }
 pub(super) struct Cast {
     pub(super) crowd:Option<super::crowd::Crowd>,
+    uploads:Uploads,
     policy:super::policy::Policy,
     handed:super::handed::Handed, // [P88 HELMET]
     spans:Vec<Span>,rows:Vec<[f32;20]>, enabled:u32, costume:(u64,u32),
 }
 impl Cast {
     pub(super) fn empty()->Self{
-        Self {policy:Default::default(),handed:Default::default(),spans:Vec::new(),rows:Vec::new(),enabled:0,costume:(0,0),crowd:None}
+        Self {uploads:Default::default(),policy:Default::default(),handed:Default::default(),spans:Vec::new(),rows:Vec::new(),enabled:0,costume:(0,0),crowd:None}
     }
     pub(super) fn load(d:&wgpu::Device,dir:&Path,rig:&Path,g:&mut backend::Data,mut lines:std::str::Lines<'_>)->Option<Self>{
         let enabled=crate::devtune::f32("winner_actors",0.) as u32;
@@ -68,7 +73,7 @@ impl Cast {
         let (id,crc)=info.trim().split_once('\t')?;
         let costume=(u64::from_str_radix(id,16).ok()?,u32::from_str_radix(crc,16).ok()?);
         g.append(&mut data);
-        Some(Self {policy:Default::default(),handed:Default::default(),spans,enabled,costume,crowd:None,rows:vec![[0.;20];next]})
+        Some(Self {uploads:Default::default(),policy:Default::default(),handed:Default::default(),spans,enabled,costume,crowd:None,rows:vec![[0.;20];next]})
     }
     /// Optional pack-local relocation of a verified bind mesh. Never accept a donor
     /// with a different recipient page layout, or overwrite an original palette.
@@ -135,27 +140,45 @@ impl Cast {
     /// Another picture of page `key`: what was decided by its cover is decided again when the class is another one. Pages no answer
     /// depends on, and most animated ones (their bodies stay with the old draw), end at the first test.
     pub(super) fn repainted(&mut self,key:u32,image:&rac_formats::level::Texture){
-        use super::crowd::veil;
-        if !veil::fresh() || !(self.policy.uses(key) || self.crowd.as_ref().is_some_and(|c|c.uses(key))) {return;}
-        let now=veil::cover_of(image);
+        if self.check_cover(key) {self.apply_cover(key,super::crowd::veil::cover_of(image));}
+    }
+    pub(super) fn check_cover(&self,key:u32)->bool{
+        super::crowd::veil::fresh() && (self.policy.uses(key) || self.crowd.as_ref().is_some_and(|c|c.uses(key)))
+    }
+    pub(super) fn apply_cover(&mut self,key:u32,now:super::crowd::veil::Cover){
         self.policy.forget(key,now);
         if let Some(c)=&mut self.crowd {c.forget(key,now);}
     }
     pub(super) fn covered(&self,slot:usize)->bool {self.spans.iter().any(|s|s.slot==Some(slot)) || self.crowd.as_ref().is_some_and(|c|c.covered(slot))}
     pub(super) fn upload(&mut self,q:&wgpu::Queue,r:&mut backend::Renderer,scene:&Scene) {
+        self.uploads.begin();
+        let times=self.uploads.times;
+        let filter=times.span("cast_filter");
         for s in &mut self.spans {
             if s.slot.is_some_and(|slot|!scene.winner_slot(slot)) {
                 s.slot=None;
                 self.rows[s.first..s.first+s.len].fill([0.;20]);
             }
         }
+        drop(filter);
         self.policy.report();
-        if let Some(c)=&mut self.crowd{c.upload(q,r,scene);}
+        if let Some(c)=&mut self.crowd{
+            if self.uploads.sparse {
+                let _joints=times.span("cast_joints");
+                c.clear_vacated(&mut self.rows);
+            }
+            let prior=c.prior_skin(r);
+            c.upload(q,r,scene,&mut self.uploads);
+            if let Some(end)=prior {
+                let buffer=r.joints.clone();
+                c.skip_hidden(q,r,end,|first,len|self.uploads.joints.previous(buffer.as_ref(),&self.rows,first,len));
+            }
+        }
         // [P88 HELMET] What was handed back must be drawn by the old draw.
         let mut handed=std::mem::take(&mut self.handed);
         handed.check(scene,|s|self.covered(s) || self.crowd.as_ref().is_some_and(|c|c.blended(s)));
         self.handed=handed;
-        if !self.rows.is_empty() && let Some(b)=&r.joints {q.write_buffer(b,0,bytemuck::cast_slice(&self.rows));}
+        self.uploads.joints.upload(q,r,&self.rows,self.uploads.sparse,times);
     }
 }
 impl super::Stage {
@@ -175,7 +198,18 @@ impl super::Stage {
         if let Some(c)=&mut self.actors {c.policy.changed(key);}
     }
     // The host shades against this very same current-frame anchor (metal[14]).
-    pub(in crate::viewer) fn surface_anchor(&mut self,anchor:[f32;4],trace:Option<&crate::viewer::studio::trace::Trace>){
+    pub(in crate::viewer) fn surface_anchor(&mut self,anchor:[f32;4],eye:[f32;3],trace:Option<&crate::viewer::studio::trace::Trace>){
+        self.primary_frame=None;
+        let near = match trace.and_then(|t| t.scenery.as_ref()) {
+            Some(super::Scenery::Query(Some(r))) if crate::devtune::f32("primary_span",0.)>=1.5 => {
+                // Hold this frame's published room until the jittered camera is known.
+                self.primary_frame=Some((r.clone(),self.shown==0));
+                [0.;2]
+            }
+            Some(super::Scenery::Query(Some(r))) => r.words(eye, self.shown == 0),
+            _ => [0.; 2],
+        };
+        self.renderer.set_primary_near(near);
         if let Some(live)=self.actors.as_mut().and_then(|c|c.crowd.as_mut()){
             live.pivot=Some([anchor[0],anchor[1],anchor[2]]);
             live.boxes.clear();

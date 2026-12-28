@@ -14,7 +14,7 @@ impl Gpu {
 		let sp_fin = super::profile::span("e_fin");
 		// [PC] Brightness / Contrast (picture_adjust.rs) also on movies; the modern menu below stays ungraded.
 		self.movie.set_grade(&self.device, crate::viewer::picture_adjust::frame_k());
-		self.movie.draw(&self.queue, &mut enc, &view, sw, sh);
+		{let _m=super::profile::span("finish_movie"); self.movie.draw(&self.queue, &mut enc, &view, sw, sh);}
 		// [PC] Render scale (rscale.rs): the offscreen picture is copied onto the window image; readbacks are the window image.
 		// [PC] Aspect ratio (aspect_pass.rs): with a box, the copy and the modern menu go onto the box picture, which then goes into its
 		// rectangle of the window image between black bars; the readback is the whole window image.
@@ -22,7 +22,8 @@ impl Gpu {
 		let out = boxed.as_ref().unwrap_or(frame.texture());
 		self.rscale_blit(&mut enc, &out.create_view(&Default::default()));
 		if !crate::viewer::reveal::covering() && !crate::viewer::levelup::covering() { // [b73 U] a pack's reveal (opt-in) covers the Modern pages too (the scene is kept)
-			self.ui_pass(&mut enc, out); // [PC] modern menu (ui/gpu.rs): nothing unless a scene is set
+			let _ui=super::profile::span("finish_ui");
+            self.ui_pass(&mut enc, out); // [PC] modern menu (ui/gpu.rs): nothing unless a scene is set
 		}
 		self.abox_blit(&mut enc, frame.texture());
 		let pt = super::passtime::open(&mut enc, "present copy"); // [PC] RAC_GPU_PASSES row of the copies below

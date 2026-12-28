@@ -360,6 +360,8 @@ pub fn main() -> ExitCode {
 		if install_start::apply(0).is_err() {
 			return ExitCode::from(2);
 		}
+		// SAFETY: startup settings are complete, no worker has started.
+		unsafe { rac_engine::install_data::medium::apply() };
 		rac_engine::driver_store::apply(); // [P85] the same store as the game's
 		return prepare::run();
 	}
@@ -400,6 +402,8 @@ pub fn main() -> ExitCode {
 	if install_start::apply(argv.len()).is_err() {
 		return ExitCode::from(2);
 	}
+	// SAFETY: as for install_start above, before starting the game workers.
+	unsafe { rac_engine::install_data::medium::apply() };
 	rac_engine::driver_store::apply(); // [P85] the driver's shaders in the game's own folder, before the first Vulkan call
 	// [P85] Tests of the installed start: any real argument would skip the setup's own start above, so RAC3_TEST_ARGS brings them after it
 	// (`--fields;300;--shots;D:\\x;--every;100`, parted by `;`).

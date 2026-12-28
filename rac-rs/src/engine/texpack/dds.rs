@@ -119,6 +119,19 @@ fn to_rgba(raw: &[u8], bpp: usize, pos: [usize; 3], a: Option<usize>) -> Vec<u8>
 	out
 }
 
+/// Decode only level zero into the lower half of a body page.
+pub fn append_companion(file: &[u8], side: usize, pixels: &mut Vec<[u8; 4]>) -> Option<()> {
+	let (w, h, fmt) = peek(file)?;
+	if fmt != Fmt::Rgba8 || !(1..=8192).contains(&side) || (w as usize, h as usize) != (side, side)
+		|| pixels.len() != side * side || (u32_at(file, 24) > 1 && u32_at(file, 112) & 0x200000 != 0) {
+		return None;
+	}
+	let (Layout::Raw { bpp, pos, a }, at) = layout(file).ok()? else { return None };
+	let data = file.get(at..at + pixels.len() * bpp)?;
+	pixels.extend(data.chunks_exact(bpp).map(|p| [p[pos[0]], p[pos[1]], p[pos[2]], a.map_or(255, |i| engine_alpha(p[i]))]));
+	Some(())
+}
+
 /// Bytes of a file's start that `peek` needs.
 pub const PEEK_BYTES: usize = 148;
 
@@ -255,6 +268,11 @@ pub(super) mod tests {
 		let f = dds(1, 1, &[0; 4], [0xff0000, 0xff00, 0xff, 0xff000000], 32, &[&[10, 20, 30, 64]]);
 		let i = load(&f).unwrap();
 		assert_eq!((i.fmt, &i.levels[0][..]), (Fmt::Rgba8, &[30, 20, 10, 128][..]));
+		let mut pixels = vec![[23; 4]];
+		assert!(append_companion(&f[..f.len() - 1], 1, &mut pixels).is_none());
+		assert!(append_companion(&f, 2, &mut pixels).is_none());
+		append_companion(&f, 1, &mut pixels).unwrap();
+		assert_eq!(pixels, [[23; 4], [30, 20, 10, 128]]);
 		let f = dds(1, 1, &[0; 4], [0xff0000, 0xff00, 0xff, 0], 24, &[&[1, 2, 3]]);
 		assert_eq!(load(&f).unwrap().levels[0], vec![3, 2, 1, 255], "no alpha channel = opaque");
 	}

@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
+mod prior;
+pub use prior::PriorLayers;
+
 /// One EE field: its number (the host's count, for `GsPipe::done`), its graphics jobs, the CRTC registers at its end, and
 /// whether the GS draws it as a HUD overlay.
 pub struct FieldIn {
@@ -79,7 +82,7 @@ pub struct GsPipe {
 	hold_picture: [AtomicU64; 8],
 	/// Set by a hidden test host before the field producer starts.
 	pub capture: std::sync::OnceLock<super::capture_fields::CaptureFields>,
-	slot: Mutex<Option<Frame>>,
+	slot: Mutex<prior::Slot>,
 	/// The number of the newest field both stages are through (its picture, if it drew one, is in the slot or was taken).
 	pub done: AtomicU64,
 	/// A thread ended (a panic or the channel closed).
@@ -152,7 +155,7 @@ impl GsPipe {
 
 	/// The newest finished picture (each is handed out once).
 	pub fn take(&self) -> Option<Frame> {
-		self.slot.lock().ok()?.take()
+		self.take_with_prior(false).map(|(frame, _)| frame)
 	}
 }
 
@@ -372,8 +375,7 @@ pub fn start_from(sharp: bool, state: &str) -> Option<(SyncSender<FieldIn>, Arc<
                 // an empty job, leave the last complete picture with the presenter.
                 if frame.valid_planes() && !(field != 0 &&
                     sh.hold_picture[field as usize % 8].load(Ordering::Acquire) == field) {
-                    let old = sh.slot.lock().ok().and_then(|mut s| s.replace(frame));
-				    drop(old);
+                    sh.publish(frame);
                 } else {
                     if crate::draw_gate::diagnostic() { eprintln!("boundary39 hold={field}"); }
                     if let Some(c) = sh.capture.get() { c.finish(field); }

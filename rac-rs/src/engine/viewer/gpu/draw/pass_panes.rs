@@ -27,6 +27,7 @@ const EFFECTS: &str = "@group(0) @binding(0) var pic: texture_2d<f32>;
 pub(super) struct Panes {
 	glass: wgpu::RenderBundle,
 	blit: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
+	rect: Option<[u32; 4]>,
 	/// The effects over it, and the picture they are kept in.
 	fx: Option<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture)>,
 }
@@ -38,7 +39,7 @@ impl Gpu {
 	}
 
 	/// None: no such glass is shown.
-	pub(super) fn record_panes(&self, scene: &Scene, post_on: bool, part_on: bool) -> Option<Panes> {
+	pub(super) fn record_panes(&self, scene: &Scene, post_on: bool, part_on: bool, vp: &[[f32; 4]; 4]) -> Option<Panes> {
 		if !scene.props_shown || !self.panes_after(post_on, scene.warp_shown) || !scene.tail.any_over() {
 			return None;
 		}
@@ -111,7 +112,21 @@ impl Gpu {
 		}
 		self.pane_metal(&mut b, scene, 0);
 		let glass = b.finish(&wgpu::RenderBundleDescriptor { label: Some("glass over water") });
-		Some(Panes { glass, blit: (samples > 1).then(|| self.pane_blit(out)), fx: if part_on { self.pane_effects(out) } else { None } })
+		let fx = if part_on { self.pane_effects(out) } else { None };
+		let rect = if fx.is_some() && samples == 1 && crate::devtune::f32("pane_rect", 0.) > 0.5
+			&& std::env::var_os("RAC_WGSL_DIR").is_none()
+			&& crate::viewer::scene_msaa::post_direct(&self.msaa)
+			&& matches!(out.texture().format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm)
+			&& scene.clip_group(TAIL_WATER as usize).is_empty()
+			&& !self.metal.props.as_ref().is_some_and(|batch| !TailOrder::group_slice(&scene.tail.metal_ends, TAIL_WATER as usize, &batch.draws).is_empty())
+		{
+			#[cfg(feature = "scene-winner")]
+			let special = own.iter().any(|d| visor == Some(d.texture) || optics.is_some_and(|o| o.pane_slot(d.texture)));
+			#[cfg(not(feature = "scene-winner"))]
+			let special = false;
+			if special { None } else { crate::viewer::gpu::pane_water::bounds(self, scene, vp, out.texture().size(), &own) }
+		} else { None };
+		Some(Panes { glass, blit: (samples > 1).then(|| self.pane_blit(out)), fx, rect })
 	}
 
 	/// The shine of those bodies: `texture` 1 = glass, under the faces, 0 = chrome, over them.
@@ -182,8 +197,19 @@ impl Gpu {
 
 /// Into the scene picture `scene`, right after the water. No pass may be open.
 pub(super) fn paint(p: &Panes, enc: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, msaa: &wgpu::TextureView, depth: &wgpu::TextureView) {
+	let rect = p.rect.filter(|_| scene.texture().sample_count() == 1 && depth.texture().size() == scene.texture().size()
+		&& p.fx.as_ref().is_some_and(|(_, _, keep)| keep.size() == scene.texture().size() && keep.format() == scene.texture().format()));
 	if let Some((_, _, keep)) = &p.fx {
-		enc.copy_texture_to_texture(scene.texture().as_image_copy(), keep.as_image_copy(), keep.size());
+		let mut src = scene.texture().as_image_copy();
+		let mut dst = keep.as_image_copy();
+		let mut extent = keep.size();
+		if let Some([x, y, w, h]) = rect {
+			src.origin = wgpu::Origin3d { x, y, z: 0 };
+			dst.origin = src.origin;
+			extent.width = w;
+			extent.height = h;
+		}
+		enc.copy_texture_to_texture(src, dst, extent);
 	}
 	if let Some((pipe, bind)) = &p.blit {
 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -224,5 +250,8 @@ pub(super) fn paint(p: &Panes, enc: &mut wgpu::CommandEncoder, scene: &wgpu::Tex
 	});
 	pass.set_pipeline(pipe);
 	pass.set_bind_group(0, bind, &[]);
+	// Outside the glass, EFFECTS blends the same 8-bit RGB over itself
+	// and never writes alpha. The geometry bundle above stays unscissored.
+	if let Some([x, y, w, h]) = rect { pass.set_scissor_rect(x, y, w, h); }
 	pass.draw(0..3, 0..1);
 }

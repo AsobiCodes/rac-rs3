@@ -188,7 +188,10 @@ fn sources(sh: &crate::shared::Shared, vfield: u64, mfield: u64) -> Option<(crat
 	let (table, list, burst) = {
 		let s = sh.native.lock().ok()?;
 		let burst = s.bursts.iter().rev().find(|(f, _)| *f == vfield).map(|(_, p)| p.lights.clone()).unwrap_or_default();
-		(s.lights_at(vfield), s.mobies_at(mfield).map(|m| m.2), burst)
+		let list = if rac_engine::devtune::f32("blast_walk", 0.) > 0.5 {
+			s.records_at(mfield).map(|m| m.1.clone())
+		} else { s.mobies_at(mfield).map(|m| m.2) };
+		(s.lights_at(vfield), list, burst)
 	};
 	let hdrs = dome_hdrs();
 	let mut domes: Vec<(u32, [f32; 3])> = Vec::new();

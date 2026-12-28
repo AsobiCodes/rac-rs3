@@ -615,7 +615,8 @@ pub(crate) fn shown() -> Option<Shown> {
 		return None;
 	}
 	let s = st();
-	if (s.scripted || (s.pilot && s.pick.is_none())) && FLY.load(Relaxed) {
+	if (s.scripted || (s.pilot && s.pick.is_none())) && FLY.load(Relaxed)
+		&& !(crate::serve::on() && crate::devtune::f32("show_feed_text", 0.) > 0.5) {
 		return None;
 	}
 	let fresh = s.note.as_ref().is_some_and(|(_, at)| at.elapsed() < NOTE_FOR);

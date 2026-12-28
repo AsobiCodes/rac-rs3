@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 pub(super) mod draw_cost;
+use super::gpu::rscale::adaptive;
 
 /// Stamp pairs per frame (passes beyond it run untimed). 512: the fire maps' cube faces and the sun cascades
 /// can take a frame past 128, so the later passes ran untimed (1024 queries, under wgpu's 4096; 8 KB a readback slot).
@@ -72,6 +73,7 @@ struct State {
 	step: (f64, u64),
 	/// RAC_DIAG: the same sums for the diagnostic record, taken once per second (`diag_take`).
 	diag: DiagAcc,
+	adaptive_span: Option<(std::time::Instant, f64)>,
 	/// [PC] build 120 W / 121 W2: per pre-pass mode (index 0 off, 1 on: the mode noted for the frame), frames read that had a
 	/// "level" pass and the summed GPU time of their "level" passes (ms); cumulative. Frames without a noted mode are not counted.
 	level: [(u64, f64); 2],
@@ -98,7 +100,7 @@ const DIAG_ONLY: u64 = u64::MAX;
 fn wanted() -> Option<u64> {
 	static W: OnceLock<Option<u64>> = OnceLock::new();
 	// [PC] RAC_DIAG (diag.rs) times the passes too, without the stderr table.
-	*W.get_or_init(|| std::env::var("RAC_GPU_PASSES").ok().map(|v| v.parse().ok().filter(|&n| n > 0).unwrap_or(120)).or_else(|| (crate::diag::on() || AUTO_TIMER.get().copied().unwrap_or(false)).then_some(DIAG_ONLY)))
+	*W.get_or_init(|| std::env::var("RAC_GPU_PASSES").ok().map(|v| v.parse().ok().filter(|&n| n > 0).unwrap_or(120)).or_else(|| (crate::diag::on() || AUTO_TIMER.get().copied().unwrap_or(false) || adaptive::requested()).then_some(DIAG_ONLY)))
 }
 
 /// The device features the timing needs, as far as the adapter has them: RAC_GPU_PASSES TIMESTAMP_QUERY + _INSIDE_PASSES (the
@@ -144,13 +146,16 @@ pub(super) fn init(device: &wgpu::Device, queue: &wgpu::Queue) {
 				prev_lo: 0,
 				step: (0.0, 0),
 				diag: DiagAcc::default(),
+				adaptive_span: None,
 				level: [(0, 0.0); 2],
 			}),
-			level_only: every == DIAG_ONLY && !crate::diag::on(),
+			level_only: every == DIAG_ONLY && !crate::diag::on() && !adaptive::requested(),
 			sample_only_level: std::sync::atomic::AtomicBool::new(false),
 			// A prime stride rotates through the alternating clouds, eight-phase jitter
 			// and shadow updates. Full pass profiling keeps a reading every frame.
-			stride: if every == DIAG_ONLY && crate::diag::on() {
+			stride: if every == DIAG_ONLY && adaptive::requested() {
+				3
+			} else if every == DIAG_ONLY && crate::diag::on() {
 				std::env::var("RAC_DIAG_GPU_STRIDE").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(7).clamp(1, 7)
 			} else { 1 },
 			mode: AtomicU8::new(MODE_NONE),
@@ -172,18 +177,29 @@ fn timer() -> Option<&'static Timer> {
 	TIMER.get().and_then(|t| t.as_ref())
 }
 
+pub(super) fn adaptive_span() -> Option<(std::time::Instant, f64)> {
+	timer()?.state.lock().ok()?.adaptive_span
+}
+
+pub(in crate::viewer) fn room_for_fx()->usize{
+    timer().map_or(0,|t| PAIRS.saturating_sub(t.next.load(Ordering::Relaxed)+128) as usize)
+}
+
 /// Nineteen consecutive timestamps in the linked visibility pass. Allocate
 /// ten regular pairs and write a harmless final pad. The outer span remains
 /// the authoritative frame cost, these internal intervals are a breakdown.
 #[cfg(feature="scene-winner")]
-pub(super) fn winner_marks(d:&wgpu::Device)->Option<(&'static wgpu::QuerySet,u32)>{
+pub(super) fn winner_marks(d:&wgpu::Device, sample:Option<(u64,u8)>)->Option<(&'static wgpu::QuerySet,u32)>{
     let t=timer()?;
     if !t.inside || trace_groups() || t.level_only || t.sample_only_level.load(Ordering::Relaxed) ||
         !d.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS){return None;}
     let mut labels=t.labels.lock().ok()?;
     let i=t.next.fetch_add(10,Ordering::Relaxed);
     if i+10>PAIRS{return None;}
-    labels.push("#winner");
+    labels.push(match sample {
+        Some((f,step))=>intern(&format!("#winner {f} {step}")),
+        None=>"#winner",
+    });
     labels.extend(["#inside";9]);
     Some((&t.qs,2*i))
 }
@@ -328,7 +344,11 @@ pub(super) fn frame_begin(device: &wgpu::Device) {
 				continue;
 			};
 			let v: &[u64] = bytemuck::cast_slice(&data);
+			let before = st.diag.span;
 			take(&mut st, t.period, v, n as usize, &labels, mode, t.level_only || partial);
+			if st.diag.span > before && st.adaptive_span.is_none_or(|(last, _)| issued > last) {
+				st.adaptive_span = Some((issued, st.diag.span - before));
+			}
             if st.frames==1 && st.every==1 && super::framecsv::on() && crate::devtune::f32("studio_sweep",0.)>=2. {
                 // Emit each complete frame at its encode timestamp even if the
                 // asynchronous readbacks finish out of order or in one batch.
@@ -389,8 +409,13 @@ fn take(st: &mut State, period: f64, v: &[u64], n: usize, labels: &[&'static str
             else {eprintln!("{} invalid stamp",label);}
             continue;
         }
-        if label=="#winner"{
+        if label=="#winner" || label.starts_with("#winner "){
             if let Some(marks)=v.get(2*i..2*i+19){
+                if label.len()>7 && marks[9]>0 && marks[11]>=marks[10] && marks[10]>=marks[9] {
+                    let ms=period*1e-6;
+                    eprintln!("{} world={:.6} actor={:.6}",label,(marks[10]-marks[9]) as f64*ms,
+                        (marks[11]-marks[10]) as f64*ms);
+                }
                 for (pair,name) in marks.windows(2).zip(SUBPASSES){
                     if pair[0]!=0 && pair[1]>=pair[0]{
                         let e=st.sum.entry(name).or_insert((0.0,0));
@@ -592,7 +617,7 @@ mod tests {
 	use super::*;
 
 	fn state() -> State {
-		State { slots: Vec::new(), ready: Vec::new(), frame: 0, every: 120, frames: 0, sum: BTreeMap::new(), span: 0.0, total: 0.0, gaps: BTreeMap::new(), prev_lo: 0, step: (0.0, 0), diag: DiagAcc::default(), level: [(0, 0.0); 2] }
+		State { slots: Vec::new(), ready: Vec::new(), frame: 0, every: 120, frames: 0, sum: BTreeMap::new(), span: 0.0, total: 0.0, gaps: BTreeMap::new(), prev_lo: 0, step: (0.0, 0), diag: DiagAcc::default(), adaptive_span: None, level: [(0, 0.0); 2] }
 	}
 
 	#[test]

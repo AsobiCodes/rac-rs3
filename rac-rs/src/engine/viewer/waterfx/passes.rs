@@ -49,6 +49,7 @@ impl WaterFx {
 	/// particle pass ran (Particles Enhanced), so the glow target holds their cover.
 	#[allow(clippy::too_many_arguments)]
 	pub(in crate::viewer) fn positions(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView, (scene, lin, glow, generation): (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, u64), f: &WaterFrame, draws: &[WaterDraw], mirrors: &[f32], parts: bool) {
+		self.coverage.reset();
 		self.ready(device, enc, (depth, scene, lin, glow, generation), f.game);
 		let Some(t) = &self.t else { return };
 		let (w, h) = (t.key.0 as f32, t.key.1 as f32);
@@ -102,7 +103,7 @@ impl WaterFx {
 		let (cols, rows) = grid_dims(w, h, g.cell);
 		let ivp = super::mirror::inverse(&f.vp).unwrap_or(f.vp);
 		let origin = [((f.eye[0] / SHORE_CELL).floor() - (SHORE_N / 2) as f32) * SHORE_CELL, ((f.eye[1] / SHORE_CELL).floor() - (SHORE_N / 2) as f32) * SHORE_CELL];
-		let u = WaterU {
+		let mut u = WaterU {
 			vp: f.vp,
 			eye: [f.eye[0], f.eye[1], f.eye[2], now % 3600.0],
 			sun: [sun[0], sun[1], sun[2], glint],
@@ -146,6 +147,7 @@ impl WaterFx {
 			wgeo: [g.sig, g.sigq, g.amp, g.len],
 			mirror2: [mirrors.get(1).copied().unwrap_or(0.0), mirrors.get(2).copied().unwrap_or(0.0), mirrors.len() as f32, 0.0], lod: super::levels::keep_colour_flag(super::bed_min::lod_flags(super::far_lod::params(), !planes.is_empty())),
 		};
+		self.coverage.record(&mut u, draws, planes.len());
 		queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u)); self.scis = super::scissor::rects_for(&f.vp, draws, &u, (w, h), !planes.is_empty()); // [PC] perf C4
 		self.geo_draw = None;
 		if !planes.is_empty() {
@@ -309,6 +311,11 @@ impl WaterFx {
 		enc.copy_texture_to_texture(scene.texture().as_image_copy(), t.after.as_image_copy(), t.after.size());
 	}
 
+	/// Post may delay the AO blur only if the sea mask leaves it untouched.
+	pub(in crate::viewer) fn uses_post_ao(&self) -> bool {
+		self.t.is_some() && (self.geo_draw.is_some() || !self.coverage.no_sea_ao)
+	}
+
 	/// Inside the post chain (after the occlusion, before the bloom): shades the water pixels of the post scene `scene`;
 	/// `fall_tex`: the bind group of the level's waterfall texture (`fall_fx_tex`), if any.
 	pub(in crate::viewer) fn shade(&self, enc: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, ao: Option<&wgpu::TextureView>, fall_tex: Option<&wgpu::BindGroup>) {
@@ -316,7 +323,7 @@ impl WaterFx {
 		// [PC] perf (nwater): the 4 x 4 bed-depth minima `fs_water`'s shore fade asks (`bed_min.rs`); `lod_flags` set the same condition.
 		if self.geo_draw.is_some() && super::bed_min::enabled() { self.bed_min.dispatch(enc, &t.bed_min); }
 		// [PC] No screen-space occlusion on the far open sea (`fs_ao_sea`).
-		if let Some(ao) = ao {
+		if let Some(ao) = ao.filter(|_| self.uses_post_ao()) {
 			let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("water sea occlusion"),
 				color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: ao, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],

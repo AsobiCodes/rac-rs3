@@ -40,7 +40,20 @@ impl ShadowMap {
         words[..3].copy_from_slice(&[anchor[0],anchor[1],anchor[2]+0.68].map(f32::to_bits));
         let mut count=0u32;
         let mut total=0usize;
-        for (i,(start,n,matrix)) in chunks.replay_spans().into_iter().enumerate(){
+        let mut spans = chunks.replay_spans();
+        if spans.len()>32 {
+            // The final slot always used world vertices. The optional
+            // finer BLAS partition has the same contiguous identity tail.
+            let (a,b,m) = spans[31];
+            let mut end = a+b;
+            for &(start,n,t) in &spans[32..] {
+                if start!=end || m.map(f32::to_bits)!=t.map(f32::to_bits) {return;}
+                end+=n;
+            }
+            spans[31].1=end-a;
+            spans.truncate(32);
+        }
+        for (i,(start,n,matrix)) in spans.into_iter().enumerate(){
             if n==0 || start!=total || start+n>t.tri.len() || matrix.iter().any(|v|!v.is_finite()){return;}
             let end=count+(n as u32).div_ceil(128);
             let dst=&mut words[4+i*16..4+(i+1)*16];

@@ -28,14 +28,22 @@
 use super::*;
 
 mod targets;
+mod receiver_budget;
+pub(in crate::viewer) use receiver_budget::for_level;
 mod diag;
 mod props;
 mod propcut;
+mod opaque;
+mod direct;
+mod fetch;
+mod casters;
+mod nested;
 mod small;
 pub(super) mod bounds;
 mod view;
 mod grow;
 pub(super) mod omni;
+mod omni_fetch;
 pub(super) mod omni_mom;
 pub(super) mod tiles;
 mod roof; // [PC] b75 SH: the roof map (`Looks::sun_roof_free`)
@@ -433,6 +441,9 @@ enum Src {
 	Tfrags,
 	Ties,
 	Props,
+	Posed,
+	ActorStream,
+	PropStream,
 	Marker,
 	Clip,
 	Debris,
@@ -455,6 +466,9 @@ impl Src {
 			Src::Tfrags => "tfrags",
 			Src::Ties => "ties",
 			Src::Props => "props",
+			Src::Posed => "posed",
+			Src::ActorStream => "actor_stream",
+			Src::PropStream => "prop_stream",
 			Src::Marker => "marker",
 			Src::Clip => "clip",
 			Src::Debris => "debris",
@@ -479,6 +493,8 @@ const SHRUB_OPAQUE: u8 = 96;
 /// The draw lists of `SunShadow::lists` and the vectors it builds them from.
 #[derive(Default)]
 struct Scratch {
+    receivers: Option<nested::Window>,
+	posed: direct::Direct,
 	/// Indirect-draw arguments, and the runs over them (cascade, batch, byte offset of the first argument, number of draws).
 	args: Vec<[u32; 5]>,
 	runs: Vec<(usize, Src, u64, u32)>,
@@ -504,6 +520,9 @@ pub struct SunShadow {
 	ubind: [wgpu::BindGroup; CASCADES],
 	pipeline: wgpu::RenderPipeline,
 	pipeline_props: Option<wgpu::RenderPipeline>,
+	pipeline_posed: Option<wgpu::RenderPipeline>,
+	streams: Option<fetch::Pipes>,
+	grid: Option<casters::Grid>,
 	/// Texel-alpha casters (`shrub_shader`): shrubs, terrain, ties.
 	pipeline_shrub: Option<wgpu::RenderPipeline>,
 	pipeline_tfrag: Option<wgpu::RenderPipeline>,
@@ -558,7 +577,16 @@ impl SunShadow {
 		});
 		let ubuf: [wgpu::Buffer; CASCADES] = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("sun shadow cascade"), size: grow::SU_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
 		let ubind = std::array::from_fn(|k| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("sun shadow cascade"), layout: &ulayout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf[k].as_entire_binding() }] }));
-		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("sun shadow"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("sun shadow", SUN_SHADER.into())) });
+		let posed = skin_layout.is_some() && array_layout.is_some() && direct::available(device);
+		let fetch = skin_layout.is_some() && array_layout.is_some() && fetch::available(device);
+		let grid = skin_layout.is_some() && array_layout.is_some() && casters::available(device);
+		let source = match (posed, fetch) {
+			_ if grid => [SUN_SHADER, casters::VERTEX].concat().into(),
+			(_, true) => [SUN_SHADER, fetch::VERTEX].concat().into(),
+			(true, false) => [SUN_SHADER, direct::VERTEX].concat().into(),
+			_ => SUN_SHADER.into(),
+		};
+		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("sun shadow"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("sun shadow", source)) });
 		let vertex = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] };
 		// Position, uv and normal (`sh_grow`) of a `Vertex`.
 		let vun = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x3] };
@@ -586,6 +614,12 @@ impl SunShadow {
 		// Every pipeline: groups `G_ARR`, `G_SU` (+ `G_SKIN` with the posed props), the array in the layout also where the shader
 		// does not read it (the depth-only ones), so no pipeline change of a pass invalidates it.
 		let pipeline = make(&[array_layout, Some(&ulayout)], "vs_sh", &[Some(vertex.clone())]);
+		let streams = (fetch && !grid).then(|| fetch::pipelines(|entry, buffers| make(&[array_layout, Some(&ulayout)], entry, buffers)));
+		let pipeline_posed = skin_layout.filter(|_| posed && !fetch && !grid)
+			.map(|sl| make(&[array_layout, Some(&ulayout), Some(sl)], "vs_sh_posed", &[]));
+		let grid = grid.then(|| casters::Grid::new(device, make(&[], "vs_sh_clip", &[Some(wgpu::VertexBufferLayout {
+			array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+		})])));
 		let pipeline_props = skin_layout.map(|sl| make(&[array_layout, Some(&ulayout), Some(sl)], "vs_sh_props", &[Some(vun.clone()), Some(sj)]));
 		// The texel-alpha module's pipelines: `vs` its vertex entry (`vs_sh_shrub`, or `vs_sh_grow` with the normal), `fs` the cut
 		// (None: depth only; the vertex entries do not touch the array).
@@ -622,7 +656,7 @@ impl SunShadow {
 		let tiles = tiles::SunTiles::new(device, &array, tex.width(), CASCADES as u32);
 		let arr_fill = array_layout.map(|al| array_fill(device, al));
 		let roof = roof::Roof::new(device, &ulayout, &tex);
-		SunShadow { omni, tiles, tex, layers, array, cmp, ubuf, ubind, pipeline, pipeline_props, pipeline_shrub, pipeline_tfrag, pipeline_tie, pipeline_plain, pipeline_plain_grow, pipeline_moby_tcut, pipeline_props_cut, arr_fill, scratch: Scratch::default(), indirect: None, cap: 0, dir: None, scene_id: 0, rise: MIN_RISE, roof_ref: None, last: None, soft_off: super::volfog::soft::off_buffer(device), roof }
+		SunShadow { omni, tiles, tex, layers, array, cmp, ubuf, ubind, pipeline, pipeline_props, pipeline_posed, streams, grid, pipeline_shrub, pipeline_tfrag, pipeline_tie, pipeline_plain, pipeline_plain_grow, pipeline_moby_tcut, pipeline_props_cut, arr_fill, scratch: Scratch::default(), indirect: None, cap: 0, dir: None, scene_id: 0, rise: MIN_RISE, roof_ref: None, last: None, soft_off: super::volfog::soft::off_buffer(device), roof }
 	}
 
 	/// The level's group-0 entries: `ubuf` at binding 0, the cascades and their compare sampler at 1 and 2, at 3 the fog's no-Z
@@ -724,7 +758,7 @@ impl SunShadow {
 	/// arguments, and the runs (cascade, batch, first argument's byte offset, number of draws).
 	/// `pre` (light faces, tb4 fix S1): per light (`omni::FACES` cascades each) its casters in reach; only those are tested.
 	fn lists(&self, scene: &Scene, cs: &[Cascade], view: Option<&view::View>, f: Option<&SunFrame>, pre: Option<&[omni::Reach]>, sc: &mut Scratch) {
-		let Scratch { args, runs, cut_l, plain_l, props_runs, props_out } = sc;
+		let Scratch { args, runs, cut_l, plain_l, props_runs, props_out, posed, receivers } = sc;
 		args.clear();
 		runs.clear();
 		let push = |args: &mut Vec<[u32; 5]>, runs: &mut Vec<(usize, Src, u64, u32)>, k: usize, src: Src, draws: &[(u32, u32, u32)]| {
@@ -832,10 +866,22 @@ impl SunShadow {
 				// [PC] a draw whose texture goes below the cut casts by texel alpha, an additive slot not at all (propcut.rs;
 				// the additive rule needs no texture, so it holds without the texture array too). Clipped props and debris take the
 				// terrain cut (`fs_sh_tfrag`, texel alpha alone), hence the terrain's threshold.
-				props::draws(scene, (!nocull).then_some(c), view, super::gfxq::sun_propcut(), casters, small.map(|s| s.moby), &solid, pr.map(|r| &r.slots[..]), props_runs, props_out);
-				propcut::split(&scene.props.draws, &scene.sun_alpha, props_out, mcut, plain_ok, cut_l, plain_l);
+				let covered = (*receivers).filter(|_| !nocull && pre.is_none())
+                    .and_then(|w| nested::Covered::new(w,cs,k));
+				posed.layer = k;
+				// Only the sun grid has plans indexed by layer. Cube faces can use
+				// the read-only pose streams, even past the last cascade index.
+				let direct = if pre.is_some() {
+					posed.active && posed.fetch.is_some() && posed.grid.is_none()
+				} else {
+					posed.active || (posed.grid.is_some() && (2..CASCADES).contains(&k) && c.eye.is_none())
+				};
+                props::draws(scene, (!nocull).then_some(c), view, covered.as_ref(), super::gfxq::sun_propcut(), casters, small.map(|s| s.moby), &solid, pr.map(|r| &r.slots[..]), props_runs, props_out,
+					(direct && mcut && plain_ok).then_some(&mut *posed));
+				opaque::split(scene, props_out, mcut, plain_ok, cut_l, plain_l);
 				push(args, runs, k, Src::PropsCut, cut_l);
 				push(args, runs, k, Src::Props, plain_l);
+				posed.drain(k, args, runs);
 				for (b, psrc, csrc) in [(Some(&scene.clip_batch), Src::Clip, Src::ClipCut), (scene.debris.as_ref(), Src::Debris, Src::DebrisCut)].into_iter().filter(|_| casters.is_none()) {
 					let Some(b) = b else { continue };
 					split(&mut b.draws.iter().filter(|d| solid(d)), TFRAG_OPAQUE, mcut, cut_l, plain_l);
@@ -848,20 +894,66 @@ impl SunShadow {
 				push(args, runs, k, Src::Marker, cut_l);
 			}
 		}
+		if crate::devtune::f32("shadow_list", 0.) > 0.5 {
+			Self::log_shadow_list(cs.len(), args, runs);
+		}
+	}
+
+	fn log_shadow_list(layers: usize, args: &[[u32; 5]], runs: &[(usize, Src, u64, u32)]) {
+		let mut counts = [0u64; 7];
+		for &(_, src, byte, num) in runs {
+			let idx = match src {
+				Src::Props => 0, Src::PropsCut => 1, Src::Posed | Src::ActorStream | Src::PropStream => 6,
+				Src::TfragsPlain | Src::TiesPlain => 2,
+				Src::Tfrags | Src::Ties => 3,
+				Src::Shrubs | Src::ShrubsPlain => 4,
+				_ => 5,
+			};
+			let start = byte as usize / 20;
+			for a in &args[start..start + num as usize] {
+				counts[idx] += u64::from(a[0] / 3) * u64::from(a[1]);
+			}
+		}
+		eprintln!("shadow list: {} {} {} {} {} {} {} {} {}", layers, args.len(),
+			counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
+	}
+
+	/// Shared guards for live pose buffers. Only sun cascades may also use shadow_pose.
+	fn select_posed(&self, scene: &Scene, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>,
+		storage: Option<fetch::Streams<'_>>, posed: &mut direct::Direct, allow_pose: bool) {
+		posed.fetch = storage.filter(|_| self.streams.is_some() && scene.props_class.len() == scene.props_inst.len()
+			&& crate::devtune::f32("shadow_fetch", 0.) > 0.5)
+			.and_then(fetch::Limits::new);
+		posed.active = (posed.fetch.is_some() || (allow_pose && self.pipeline_posed.is_some() && crate::devtune::f32("shadow_pose", 0.) > 0.5))
+			&& matches!(skin, Some((_, Some(_))))
+			&& scene.props_ranges.len() == scene.props_inst.len() && scene.slot_runs.len() == scene.props_inst.len();
 	}
 
 	/// Renders the three cascades of `f` from the scene's casters.
 	/// `skin` is the GPU-posed props batch's bind group and slot attribute (None: the CPU poses the props in world space).
-	pub(super) fn encode(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, f: &SunFrame, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>) {
+	pub(super) fn encode(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, f: &SunFrame, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>, camera: Option<[[f32;4];4]>, storage: Option<fetch::Streams<'_>>) {
 		let _s = super::profile::span("sun_shadow");
 		let mut sc = std::mem::take(&mut self.scratch);
+        sc.receivers = camera.and_then(nested::Window::new);
+		self.select_posed(scene, skin, storage, &mut sc.posed, true);
+		sc.posed.grid = storage.filter(|_| self.grid.is_some() && matches!(skin, Some((_,Some(_))))
+			&& f.q.cascades > 2 && f.q.res > 0 && f.q.res <= RES && f.q.res % 2 == 0
+			&& scene.props_class.len() == scene.props_inst.len() && scene.props_ranges.len() == scene.props_inst.len()
+			&& scene.slot_runs.len() == scene.props_inst.len() && crate::devtune::f32("shadow_casters",0.) > 0.5)
+			.and_then(|s| casters::Limits::new(device,scene,s));
+		if self.grid.is_some() {
+			for plan in &mut sc.posed.plans { plan.reset(f.q.res); }
+		}
 		self.lists(scene, &f.cascades[..f.q.cascades.min(CASCADES)], f.view.as_ref(), Some(f), None, &mut sc);
-		self.encode_lists(device, queue, enc, scene, f, skin, &sc.args, &sc.runs);
+		if self.grid.is_some() && crate::devtune::f32("shadow_list",0.) > 0.5 {
+			eprintln!("shadow grid input: {} {}",sc.posed.plans[0].count(),sc.posed.plans[1].count());
+		}
+		self.encode_lists(device, queue, enc, scene, f, skin, &sc.args, &sc.runs, storage, &mut sc.posed.plans);
 		self.scratch = sc;
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	fn encode_lists(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, f: &SunFrame, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>, args: &[[u32; 5]], runs: &[(usize, Src, u64, u32)]) {
+	fn encode_lists(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, f: &SunFrame, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>, args: &[[u32; 5]], runs: &[(usize, Src, u64, u32)], storage: Option<fetch::Streams<'_>>, plans:&mut [casters::Plan;2]) {
 		let (cut, mcut) = (self.cuts(scene), self.moby_cut(scene));
 		let texels = grow::texels();
 		for (k, c) in f.cascades.iter().enumerate().take(f.q.cascades) {
@@ -878,6 +970,10 @@ impl SunShadow {
 			queue.write_buffer(ind, 0, bytemuck::cast_slice(args));
 		}
 		for k in 0..f.q.cascades {
+			let grid = self.grid.as_ref().filter(|_| k >= 2 && plans[k-2].count() != 0);
+			if let Some(g) = grid {
+				g.record(device,queue,enc,k,&self.ubuf[k],storage.expect("live caster buffers"),&scene.props.ibuf,&mut plans[k-2]);
+			}
 			let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("sun shadow"),
 				color_attachments: &[],
@@ -893,8 +989,9 @@ impl SunShadow {
 			pass.set_bind_group(G_SU, &self.ubind[k], &[]);
 			crate::viewer::passtime::lap(&mut pass, "start"); // [probe] RAC_GPU_PASSES laps: one row per caster batch of each cascade
 			if let Some(ind) = ind {
-				self.draw_runs(&mut pass, &mut Bound::default(), scene, skin, ind, runs, k, (cut, mcut));
+				self.draw_runs(&mut pass, &mut Bound::default(), scene, skin, ind, runs, k, (cut, mcut), storage);
 			}
+			if let Some(g) = grid { g.raster(&mut pass); }
 		}
 		// [PC] build 118 C3: the tiles follow every write of the cascade layers (tiles.rs).
 		self.tiles.encode(enc, f.q.res, f.q.cascades as u32);
@@ -905,7 +1002,7 @@ impl SunShadow {
 	/// cascades and the point lights' cube faces (omni.rs) alike. `bound`: the pass's groups `G_ARR` and `G_SKIN` (one `Bound` per
 	/// pass); the caller binds the view's uniform at `G_SU`.
 	#[allow(clippy::too_many_arguments)]
-	fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, bound: &mut Bound, scene: &Scene, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>, ind: &wgpu::Buffer, runs: &[(usize, Src, u64, u32)], k: usize, cuts: (bool, bool)) {
+	fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, bound: &mut Bound, scene: &Scene, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>, ind: &wgpu::Buffer, runs: &[(usize, Src, u64, u32)], k: usize, cuts: (bool, bool), storage: Option<fetch::Streams<'_>>) {
 		let (cut, mcut) = cuts;
 		// Every pipeline's layout holds the array (when there is bindless): the scene's, or the stand-in when it has none.
 		if let Some(fill) = &self.arr_fill {
@@ -916,7 +1013,7 @@ impl SunShadow {
 				Src::World => &scene.world,
 				Src::Tfrags | Src::TfragsPlain => &scene.tfrags,
 				Src::Ties | Src::TiesPlain => &scene.ties,
-				Src::Props | Src::PropsCut => &scene.props,
+				Src::Props | Src::PropsCut | Src::Posed | Src::ActorStream | Src::PropStream => &scene.props,
 				Src::Marker => &scene.marker,
 				Src::Clip | Src::ClipCut => &scene.clip_batch,
 				Src::Shrubs | Src::ShrubsPlain => &scene.shrubs,
@@ -926,6 +1023,17 @@ impl SunShadow {
 				},
 			};
 			match (src, &self.pipeline_props, skin) {
+				(Src::ActorStream | Src::PropStream, _, _) => {
+					let (inst, pose) = storage.expect("shadow streams selected with live buffers");
+					let pipes = self.streams.as_ref().expect("shadow stream pipelines");
+					pass.set_pipeline(&pipes[usize::from(src == Src::PropStream)]);
+					pass.set_vertex_buffer(0, pose.slice(..));
+					pass.set_vertex_buffer(1, inst.slice(..));
+				}
+				(Src::Posed, _, Some((bind, _))) => {
+					pass.set_pipeline(self.pipeline_posed.as_ref().expect("direct shadow pipeline"));
+					bound.set(pass, G_SKIN, bind);
+				}
 				(Src::Props, Some(p), Some((bind, Some(sj)))) => {
 					pass.set_pipeline(p);
 					bound.set(pass, G_SKIN, bind);
@@ -968,7 +1076,7 @@ impl SunShadow {
 				}
 				_ => pass.set_pipeline(&self.pipeline),
 			}
-			pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+			if !matches!(src, Src::Posed | Src::ActorStream | Src::PropStream) { pass.set_vertex_buffer(0, batch.vbuf.slice(..)); }
 			pass.set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
 			pass.multi_draw_indexed_indirect(ind, off, n);
 			crate::viewer::passtime::lap_with(pass, || format!("sun c{k} {}", src.name()));

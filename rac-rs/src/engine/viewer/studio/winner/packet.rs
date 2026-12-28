@@ -200,6 +200,13 @@ pub(super) fn pieces(d:&wgpu::Device,dir:&Path,base:&mut Data)->Option<Vec<std::
             }
         }
         super::page_relief::join(base,&mut part);
+        if crate::devtune::f32("pick_layers",0.)>0.5 && std::env::var_os("RAC_PICK").is_some() {
+            let from=base["instances"].len()/96;
+            let first=base["pages"].len()/32;
+            let ids=from..from+part["instances"].len()/96;
+            let pages=first..first+part["pages"].len()/32;
+            eprintln!("PICK_PIECE {name} rows={ids:?} pages={pages:?} replacements={}",part["remove"].len()/4);
+        }
         piece::append_piece(base,part);
         eprintln!("winner: appended {name}");
     }

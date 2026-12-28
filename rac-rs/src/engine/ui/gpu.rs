@@ -184,6 +184,15 @@ impl UiGpu {
 		}
 	}
 
+	/// The level upload ticket comes after the menu prefetch. Reuse its
+	/// decoded pieces and the normal instance bindings without drawing a scene.
+	pub(crate) fn warm_art(&mut self, device: &wgpu::Device, q: &dyn QueueWrites) {
+		if refused() || !super::skin::v2() { return; }
+		let Some((_, pipes)) = self.pipes.as_ref() else { return };
+		let live = self.live.get_or_insert_with(|| Live::new(device));
+		live.upload_art(device, q, pipes, true);
+	}
+
 	// [UI-H]
 	/// One presented view only. Keep gameplay out of page ownership and page holds.
 	pub fn set_world_hud(&mut self, frame: std::sync::Arc<super::hud::Frame>) {
@@ -227,7 +236,8 @@ impl UiGpu {
             let (world, live) = (self.world_hud.take(), self.world_live.take());
 			let front = self.scene.take();
 			if self.orbit.scheduled() || front.as_ref().is_some_and(Vec::is_empty) { return front; }
-			let mut hud = super::hud::scene(world.as_deref(), live.as_ref(), win.0, win.1, edges);
+			let _ui = crate::viewer::profile::span("ui_scene");
+            let mut hud = super::hud::scene(world.as_deref(), live.as_ref(), win.0, win.1, edges);
             hud.extend(cues);
 			if let Some(front) = front { hud.extend(front); }
 			return Some(hud);
@@ -248,24 +258,30 @@ impl UiGpu {
 			self.release();
 			return false;
 		}
+		let take = crate::viewer::profile::span("ui_take");
 		let prims = if win.0 == 0 || win.1 == 0 { None } else { self.take_prims(win) };
+		drop(take);
 		let Some(prims) = prims else {
+			let _idle = crate::viewer::profile::span("ui_sleep");
 			self.sleep();
 			return false;
 		};
+		let start = crate::viewer::profile::span("ui_live");
 		if !self.ensure_pipes(device, format) {
 			self.release();
 			return false;
 		}
 		let Some((_, pipes)) = self.pipes.as_ref() else { return false };
 		let live = self.live.get_or_insert_with(|| Live::new(device));
+		drop(start);
 		if self.orbit.scheduled() && !prims.is_empty() {
+			let _orbit = crate::viewer::profile::span("ui_orbit");
 			return self.orbit.render(device, q, enc, target, prims, |enc, sheet, prims| {
 				super::modpage::gpu::draw(device, enc, sheet);
 				live.draw(device, q, enc, sheet, pipes, format, win, prims);
 			});
 		}
-		self.orbit.close();
+		{ let _close = crate::viewer::profile::span("ui_close"); self.orbit.close(); }
 		if live.draw(device, q, enc, target, pipes, format, win, prims) {
 			self.inst_builds += 1;
 		}
@@ -295,6 +311,7 @@ impl Live {
 	/// whose instances the buffer still holds, [b107 RV4-F3]).
 	#[allow(clippy::too_many_arguments)]
 	fn draw(&mut self, device: &wgpu::Device, q: &dyn QueueWrites, enc: &mut wgpu::CommandEncoder, target: &wgpu::Texture, pipes: &Pipes, format: wgpu::TextureFormat, win: (u32, u32), prims: Vec<Prim>) -> bool {
+		let setup = crate::viewer::profile::span("ui_scale");
 		let sc = Scale::fit(win.0, win.1);
 		super::kit::skin2::set_window(super::kit::skin2::window_rect(&sc));
 		let knobs = backdrop::knobs();
@@ -304,18 +321,25 @@ impl Live {
 		let pics = images::current();
 		let pics_gen = pics.as_ref().map(|(g, _)| *g);
 		let fresh = !self.last.as_ref().is_some_and(|l| l.matches(&prims, win, pics_gen));
+		drop(setup);
 		if fresh {
 			let uv_of = |id: u32| pics.as_ref().and_then(|(_, set)| set.uv(id));
-			let built = instances::build_with(&prims, &sc, FontSet::get(), &mut self.cache, &uv_of);
+			let _ui = crate::viewer::profile::span("ui_build");
+            let built = instances::build_with(&prims, &sc, FontSet::get(), &mut self.cache, &uv_of);
 			self.upload_insts(device, q, &built.insts);
+			let _last = crate::viewer::profile::span("ui_last");
 			self.last = Some(Last::new(prims, win, pics_gen, &built));
 		}
 		let Some((image, art, backdrop_req)) = self.last.as_ref().map(|l| (l.image, l.art, l.backdrop)) else { return fresh };
-		self.upload_atlas(device, q, pipes);
-		self.upload_pics(device, q, pipes, image, pics);
-		self.upload_art(device, q, pipes, art);
+        {let _ui=crate::viewer::profile::span("ui_atlas"); self.upload_atlas(device, q, pipes);}
+        {let _ui=crate::viewer::profile::span("ui_pics"); self.upload_pics(device, q, pipes, image, pics);}
+        {let _ui=crate::viewer::profile::span("ui_art"); self.upload_art(device, q, pipes, art);}
 		q.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params { a: [win.0 as f32, win.1 as f32, knobs.text_gamma, 0.0], ..Default::default() }));
-		let blur_level = self.backdrop(device, q, enc, target, pipes, format, win, &sc, backdrop_req, &knobs);
+		let blur_level = {
+			let _back = crate::viewer::profile::span("ui_back");
+			self.backdrop(device, q, enc, target, pipes, format, win, &sc, backdrop_req, &knobs)
+		};
+		let _pass = crate::viewer::profile::span("ui_pass");
 		let view = target.create_view(&Default::default());
 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
 			label: Some("modern ui"),

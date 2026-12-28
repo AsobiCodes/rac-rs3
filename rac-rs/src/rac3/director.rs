@@ -77,17 +77,39 @@ pub fn flying() -> bool {
 }
 
 /// The game's own pose of the field whose camera was replaced, and the eyes handed to it lately.
-static GAME: Mutex<Option<Pose>> = Mutex::new(None);
+static GAME: Mutex<Option<(u64, Pose)>> = Mutex::new(None);
 static HANDED: Mutex<VecDeque<(u64, [f32; 3])>> = Mutex::new(VecDeque::new());
+
+/// A PS2-only run never builds a native world or publishes native Views.
+/// Its live follow callback supplies the same camera directly to devcam.
+pub(crate) fn console_only() -> bool {
+	devcam::on() && crate::native::picture() == crate::native::Picture::Gs
+		&& rac_engine::devtune::f32("classic_fly", 0.) > 0.5
+		&& rac_engine::devtune::f32("fly_ps2", 1.) >= 0.5
+}
+
+pub(crate) fn console_pose() -> Option<Pose> {
+	if !console_only() || crate::movie::playing() { return None; }
+	let now = crate::cam3_hand::field();
+	crate::cam3_hand::seen_block(now)?;
+	let (field, pose) = (*GAME.lock().unwrap_or_else(|e| e.into_inner()))?;
+	(now.wrapping_sub(field) <= 2).then_some(pose)
+}
 
 /// Game thread, at the end of the follow camera's update: while the free camera flies and the PS2 picture is asked for (F10 split, F1), the game
 /// draws its picture from there. Its rows (forward, left, up) and eye in place of `own`'s; the follow camera keeps its state and goes on by itself.
 pub fn hand(eye: [f32; 3], own: [[f32; 3]; 3], ps2: bool) -> Option<([[f32; 3]; 3], [f32; 3])> {
-	if !(ps2 || rac_engine::splitview::active()) || rac_engine::devtune::f32("fly_ps2", 1.0) < 0.5 {
+	let only = console_only();
+	if !(ps2 || rac_engine::splitview::active() || only) || rac_engine::devtune::f32("fly_ps2", 1.0) < 0.5 {
 		return None;
 	}
-	let p = devcam::pose()?;
-	*GAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pose::from_axes(eye, own[1].map(|x| -x), own[0]));
+	let pose = devcam::pose();
+	if !only && pose.is_none() { return None; }
+	// In PS2-only mode remember the unmodified pose even before takeoff.
+	// Returning None below leaves the game's camera untouched until then.
+	let game = Pose::from_axes(eye, own[1].map(|x| -x), own[0]);
+	*GAME.lock().unwrap_or_else(|e| e.into_inner()) = Some((crate::cam3_hand::field(), game));
+	let p = pose?;
 	let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
 	h.push_back((crate::cam3_hand::field(), p.eye));
 	if h.len() > 12 {
@@ -193,7 +215,8 @@ impl Flight {
 	/// Once per redraw, after the shown view is final: the test feed, then the free camera's view (the shown one while it is off).
 	pub fn view(&mut self, shown: Option<View>, held: &HashSet<K>, field: u64) -> Option<View> {
 		// With the free camera's pose in the game's hands the drawn view is not where the game's own camera stands (R goes back to that one).
-		let game = shown.as_ref().map(|v| GAME.lock().unwrap_or_else(|e| e.into_inner()).filter(|_| handed(v.eye)).unwrap_or_else(|| pose_of(v)));
+		let game = shown.as_ref().map(|v| GAME.lock().unwrap_or_else(|e| e.into_inner())
+			.filter(|_| handed(v.eye)).map(|(_, p)| p).unwrap_or_else(|| pose_of(v))).or_else(console_pose);
 		if !feed_list().is_empty() {
 			devcam::feed(feed_list(), rac_engine::serve::rel(field), game, crate::ground::hero());
 		}
@@ -202,7 +225,7 @@ impl Flight {
 		if !devcam::flying() {
 			return shown;
 		}
-		let Some(v) = shown else {
+		if game.is_none() {
 			// No game view (a load, the front end): a player's free camera leaves; a fed one waits for the next view.
 			if !devcam::scripted() {
 				devcam::set_fly(false);
@@ -213,14 +236,16 @@ impl Flight {
 		let rate = [if hx > 0.0 { hx } else { devcam::MOUSE_RATE }, if hy > 0.0 { hy } else { devcam::MOUSE_RATE }];
 		let pad = self.pad.map_or(devcam::Pad::IDLE, |p| devcam::Pad { buttons: p.buttons, sticks: p.sticks });
 		let p = devcam::view(game, dt, &|k| held.contains(&k), pad, rate)?;
-		Some(view_at(&v, &p))
+		// Only the native renderer consumes a View. The PS2 renderer
+		// receives the updated pose at the next follow callback.
+		shown.map(|v| view_at(&v, &p))
 	}
 }
 
 /// Render thread, in the HUD pass: the readout, help line, notice and planet list (nothing with Debug mode off or under the feed).
 pub fn draw(out: &mut Vec<rac_engine::overlay::Quad>, w: f32, h: f32, level: u32, field: u64) {
 	LEVEL.store(level, Relaxed);
-	if !devcam::on() {
+	if !devcam::on() || (crate::debug_keys::hide_debug_text() && !devcam::list_open()) {
 		return;
 	}
 	static ROWS: OnceLock<Vec<String>> = OnceLock::new();

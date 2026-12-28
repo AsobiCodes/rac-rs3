@@ -1,6 +1,6 @@
 //! [PC] [b28 P7] The build number (R&C1's version in the window title, its first log line).
 
-pub const BUILD: u32 = 165;
+pub const BUILD: u32 = 172;
 
 /// [P84 INSTALL] The public exe's title: the game's name and the version of the installed `VERSION` file, none of our own words.
 fn public(version: Option<&str>) -> String {

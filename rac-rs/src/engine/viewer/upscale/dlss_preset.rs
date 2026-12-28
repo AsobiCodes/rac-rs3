@@ -1,8 +1,9 @@
 //! [PC] The DLSS preset choice: which DLSS Super
 //! Resolution model NGX runs.
 //! Options file only (`dlss_preset=m|l|k|j`, written only when not Auto; absent or unknown = Auto): no RAM byte.
-//! - Auto = L in every mode on RTX 40 and newer (`card`), K on
-//!   older cards with L for Ultra performance (`auto_preset`).
+//! - Auto selects K for native DLAA, Quality and Balanced. Performance uses M on RTX 40 and newer,
+//!   K on earlier cards. Ultra Performance retains L. Explicit overrides still choose one model for every mode.
+//!   The hardware exception avoids the higher cost of M on the non-FP8 generations.
 //! - The others ask NGX for that preset in every mode (rac_ngx.dll puts `RacNgxCreate.preset` on all 6 per-mode hints).
 //! - What NVIDIA says the presets are for [C] (DLSS_Programming_Guide_Release.pdf 310.9.16 section 3.12 + nvsdk_ngx_defs.h):
 //!   M = "similar image quality improvements as Preset L but closer in speed to Presets J, K" (default for Performance);
@@ -88,13 +89,13 @@ pub fn preset_of(v: u8, quality: u32) -> u32 {
 	}
 }
 
-/// Auto: L (DLSS 4.5) in every mode on a `fast_45` card; else K (1st-gen transformer, the cheaper model), L for Ultra performance
-/// (NVIDIA's model for that mode).
+/// Auto follows the requested NGX quality mode. Keep Performance on K
+/// on cards where the second-generation model costs more to evaluate.
 pub const fn auto_preset(quality: u32, fast_45: bool) -> u32 {
-	if fast_45 || quality == abi::QUALITY_ULTRA_PERFORMANCE {
-		abi::PRESET_L
-	} else {
-		abi::PRESET_K
+	match quality {
+		abi::QUALITY_ULTRA_PERFORMANCE => abi::PRESET_L,
+		abi::QUALITY_MAX_PERF if fast_45 => abi::PRESET_M,
+		_ => abi::PRESET_K,
 	}
 }
 
@@ -111,18 +112,18 @@ mod tests {
 	use super::*;
 	use crate::pcopts::PcOptions;
 
-	/// Auto on an older card is K in every mode, L for Ultra performance; on RTX 40 and newer L everywhere; the others ask their own letter everywhere.
+	/// Auto chooses by quality and cost. An explicit letter takes precedence on every adapter.
 	#[test]
 	fn auto_is_k_and_a_letter_is_asked_in_every_mode() {
 		let modes = [abi::QUALITY_DLAA, abi::QUALITY_MAX_QUALITY, abi::QUALITY_BALANCED, abi::QUALITY_MAX_PERF, abi::QUALITY_ULTRA_PERFORMANCE];
-		for q in modes {
-			assert_eq!(preset_of(0, q), auto_preset(q, false));
-			assert_eq!(auto_preset(q, true), abi::PRESET_L);
+		for ((q, older), newer) in modes.into_iter().zip(['K', 'K', 'K', 'K', 'L']).zip(['K', 'K', 'K', 'M', 'L']) {
+			assert_eq!(abi::preset_letter(auto_preset(q, false)), older);
+			assert_eq!(abi::preset_letter(auto_preset(q, true)), newer);
 			for (v, letter) in [(1, 'M'), (2, 'L'), (3, 'K'), (4, 'J')] {
 				assert_eq!(abi::preset_letter(preset_of(v, q)), letter);
 			}
 		}
-		for q in [abi::QUALITY_DLAA, abi::QUALITY_MAX_QUALITY, abi::QUALITY_BALANCED, abi::QUALITY_MAX_PERF] {
+		for q in [abi::QUALITY_DLAA, abi::QUALITY_MAX_QUALITY, abi::QUALITY_BALANCED] {
 			assert_eq!(abi::preset_letter(preset_of(0, q)), 'K');
 		}
 		assert_eq!(abi::preset_letter(preset_of(0, abi::QUALITY_ULTRA_PERFORMANCE)), 'L');

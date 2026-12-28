@@ -1,6 +1,7 @@
 //! Fit and track a rotating shield in world geometry from the water program.
 //! Only a small closed sphere around the hero qualifies. A failed fit leaves
 //! every batch with the regular renderer. Hits follow movers at the shell.
+mod display;
 use crate::gsfull::water::WaterBatch;
 use crate::viewer::shieldfx::{self, Shield, HITS};
 use std::sync::Mutex;
@@ -175,6 +176,7 @@ fn log_on() -> bool {
 /// The bubble's life across frames. Times are the field clock (s): the field number x the field's length, plus the wall time since
 /// that field came up (at most one field: smooth between fields, frozen with the game, the same in a tour's unpaced run).
 struct Track {
+	motion: Option<display::Motion>,
 	/// The bubble drawn now / last: centre, radius.
 	at: Option<([f32; 3], f32)>,
 	since: Option<f32>,
@@ -196,7 +198,7 @@ struct Track {
 	tint: [f32; 3],
 }
 
-static TRACK: Mutex<Track> = Mutex::new(Track { tint: [0.32, 0.68, 1.0], touched: Vec::new(), hero: None, at: None, since: None, seen: None, gone: None, hits: Vec::new(), movers: [Vec::new(), Vec::new()], field: 0, field_at: None, clock: 0.0, logged: 0, seed: 0.0 });
+static TRACK: Mutex<Track> = Mutex::new(Track { motion: None, tint: [0.32, 0.68, 1.0], touched: Vec::new(), hero: None, at: None, since: None, seen: None, gone: None, hits: Vec::new(), movers: [Vec::new(), Vec::new()], field: 0, field_at: None, clock: 0.0, logged: 0, seed: 0.0 });
 
 impl Track {
 	/// A bubble seen (`Some`) or not in this redraw's water, at clock `now`.
@@ -225,7 +227,7 @@ impl Track {
 	}
 
 	/// The engine's shield at clock `now` (None: no bubble, or the drop is over).
-	fn shield(&mut self, now: f32, rgb: [f32; 3], gain: f32) -> Option<Shield> {
+	fn shield(&mut self, now: f32, visible: f32, rgb: [f32; 3], gain: f32) -> Option<Shield> {
 		self.hits.retain(|h| (0.0..HIT_S).contains(&(now - h.1)));
 		let excess = self.hits.len().saturating_sub(HITS);
 		self.hits.drain(..excess);
@@ -233,12 +235,15 @@ impl Track {
 		if drop >= 1.0 {
 			(self.at, self.gone, self.since) = (None, None, None);
 		}
-		let (centre, r) = self.at?;
+		let (centre, r) = self.motion.as_ref().and_then(|m|m.shown).or(self.at)?;
 		let mut hits = [None; HITS];
 		for (k, h) in self.hits.iter().enumerate().take(HITS) {
-			hits[k] = Some((h.0, now - h.1));
+			hits[k] = Some((h.0, (visible - h.1).max(0.0)));
 		}
-		let up_s = self.since.map_or(10.0, |s| (now - s).max(0.0));
+		// The raw field clock retains ownership of effects. Only the
+        // ages sent to the shader follow the displayed fractional time.
+        let drop = self.gone.map_or(0.0, |g| ((visible - g) / DROP_S).max(0.0));
+        let up_s = self.since.map_or(10.0, |s| (visible - s).max(0.0));
 		Some(Shield { centre, r, up_s, drop: drop.min(1.0), rgb, gain, hits, seed: self.seed })
 	}
 }
@@ -251,6 +256,7 @@ pub fn reset() {
 	t.hits.clear();
 	t.movers.iter_mut().for_each(Vec::clear);
 	t.field_at = None;
+	t.motion=None;
 	t.field = 0;
 	t.clock = 0.0;
 	shieldfx::set_bubble_from(usize::MAX);
@@ -259,10 +265,28 @@ pub fn reset() {
 
 /// Return only the batches the Enhanced shield can replace.
 pub fn note(batches: &[WaterBatch]) -> Vec<usize> {
+    note_shown(batches,&[],0,None)
+}
+
+/// The caller supplies the field owning the displayed world, which may
+/// differ from the latest water data used to choose the retail quads.
+pub fn note_shown(batches:&[WaterBatch], fields:&[(u64,std::sync::Arc<Vec<WaterBatch>>)],
+    target:u64, blend:Option<f32>) -> Vec<usize> {
 	let mut t = TRACK.lock().unwrap_or_else(|e| e.into_inner());
 	let found = if crate::wfx_option::enabled() && !batches.is_empty() { find(batches, t.hero) } else { None };
 	let now = t.clock;
-	t.see(found.as_ref().map(|f| (f.1, f.2)), now);
+    let prior=t.since;
+    let active=t.gone.is_none();
+    t.see(found.as_ref().map(|f| (f.1, f.2)), now);
+    if active && prior.is_some() && prior==t.since
+        && let (Some((_,c,r)),Some(hero),Some(fraction))=(found.as_ref(),t.hero,blend)
+        && knob("shield_phase",0.)>0.5 {
+        let motion=t.motion.get_or_insert_default();
+        motion.shown=motion.blend(fields,target,fraction,batches,(*c,*r),hero);
+        if log_on() {
+            eprintln!("shield display: target={target} alpha={fraction:.4} raw={c:?} shown={:?}",motion.shown);
+        }
+    } else { t.motion=None; }
 	// The colour changes over the shell's lifetime. Preserve that cue on
 	// the grid, impact light and final dissolve instead of forcing blue.
 	if let Some(v) = found.as_ref().and_then(|f| f.0.first()).and_then(|&i| batches[i].verts.first()) {
@@ -282,6 +306,12 @@ pub fn note(batches: &[WaterBatch]) -> Vec<usize> {
 
 /// ground_src.rs `game_field`, per redraw after water.rs: new field = hits from the movers; then the engine gets this frame's shield.
 pub fn publish(field: u64, movers: &[(u32, [f32; 3], f32)], hero: Option<[f32; 3]>) {
+    publish_phase(field, movers, hero, None)
+}
+
+/// The visual phase is optional. Simulation and event ownership never
+/// depend on interpolated positions or the smoothed clock.
+pub fn publish_phase(field:u64, movers:&[(u32,[f32;3],f32)], hero:Option<[f32;3]>, phase:Option<f32>) {
 	let wall = Instant::now();
 	let dt = crate::field::field_dt();
 	let mut t = TRACK.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,6 +321,7 @@ pub fn publish(field: u64, movers: &[(u32, [f32; 3], f32)], hero: Option<[f32; 3
 		let now = field as f32 * dt;
 		if now < t.clock - 1.0 {
 			// an older field: the old bubble's times mean nothing now (F9 starts a new process, so this is only a guard)
+			t.motion=None;
 			(t.at, t.gone, t.since, t.seen) = (None, None, None, None);
 			t.hits.clear();
 		}
@@ -314,13 +345,21 @@ pub fn publish(field: u64, movers: &[(u32, [f32; 3], f32)], hero: Option<[f32; 3
 	t.clock = next_clock(t.clock, field as f32 * dt + since);
 	let now = t.clock;
 	let tint = [knob("shield_r", t.tint[0]), knob("shield_g", t.tint[1]), knob("shield_b", t.tint[2])];
-	match t.shield(now, tint, knob("shield_gain", 1.0)).filter(|_| crate::wfx_option::enabled()) {
+    let visible=phase.filter(|v|(0.0..=1.0).contains(v) && knob("shield_age",0.)>0.5)
+        .map_or(now,|v|field as f32 * dt + v*dt);
+	match t.shield(now, visible, tint, knob("shield_gain", 1.0)).filter(|_| crate::wfx_option::enabled()) {
 		Some(s) => shieldfx::set(&[s]),
 		None => shieldfx::set(&[]),
 	}
 }
 
-/// The bubble drawn now (centre, sphere radius); None while none is up or it is dropping.
+/// Only the live visual skin and its lights use this interpolated centre.
+pub(in crate::viewer) fn displayed_bubble() -> Option<([f32;3],f32)> {
+    let t=TRACK.lock().unwrap_or_else(|e|e.into_inner());
+    t.motion.as_ref().and_then(|m|m.shown).or(t.at).filter(|_|t.gone.is_none())
+}
+
+/// Raw sphere for hit tests and the simulation feed, never interpolated.
 pub fn bubble() -> Option<([f32; 3], f32)> {
 	let t = TRACK.lock().unwrap_or_else(|e| e.into_inner());
 	t.at.filter(|_| t.gone.is_none())
@@ -336,12 +375,13 @@ pub fn hits(prev: &[Vec<(u32, [f32; 3])>; 2], cur: &[(u32, [f32; 3])], c: [f32; 
 	let d = |p: [f32; 3]| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt();
 	let mut out = Vec::new();
 	for &(id, p) in &prev[1] {
+        let dp = d(p);
+        if dp < HIT_SHELL[0] * r || dp > HIT_SHELL[1] * r { continue; }
 		if cur.iter().any(|m| m.0 == id) {
 			continue;
 		}
 		let Some(&(_, q)) = prev[0].iter().find(|m| m.0 == id) else { continue };
-		let (dp, dq) = (d(p), d(q));
-		if dp < HIT_SHELL[0] * r || dp > HIT_SHELL[1] * r || dq - dp < HIT_SPEED {
+		if d(q) - dp < HIT_SPEED {
 			continue;
 		}
 		// [b138 SC] it flew at the centre (not past it or along the shell)

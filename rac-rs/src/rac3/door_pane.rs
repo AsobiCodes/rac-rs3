@@ -6,10 +6,8 @@
 use crate::scene::MobyRec;
 use rac_engine::devtune::f32 as tune;
 use rac_engine::viewer::Posed;
-use rac_formats::level::Texture;
 use rac_formats::mesh::NO_PHASE;
 use rac_formats::mobies::MobyClass;
-use std::collections::HashMap;
 
 /// (class, corners, faces) of the shells on the disc.
 const SHELLS: [(u16, usize, usize); 2] = [(0x18dd, 179, 98), (0x18eb, 240, 134)];
@@ -26,7 +24,7 @@ fn tip(p: V) -> bool {
 
 /// A surface ends in one triangle [side 0, tip, side 1]. A pane cut straight needs two corners there: a second tip and a triangle that has no
 /// area as long as both lie at one place. The copies are the last corners and faces of the mesh (`pose` finds them there).
-pub fn add_tips(c: &mut MobyClass, tex: &HashMap<u32, Texture>) {
+pub fn add_tips(c: &mut MobyClass, tex: &rac_engine::viewer::gpu::plan64::Images) {
 	let (n, f) = (c.mesh.positions.len(), c.mesh.faces.len());
 	if c.joints != 0 || !SHELLS.iter().any(|s| (s.1, s.2) == (n, f)) {
 		return;

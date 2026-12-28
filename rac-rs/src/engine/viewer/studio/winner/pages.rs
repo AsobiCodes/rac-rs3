@@ -5,7 +5,8 @@ pub(super) fn upload(q:&crate::viewer::GatedQueue,bank:&wgpu::Texture,layer:u32,
     if w==0 || h==0 || w.checked_mul(h)?!=t.rgba.len() || layer>=bank.depth_or_array_layers(){return None;}
     let write=|k:u32,pixels:&[[u8;4]]| put(q,bank,layer,k,pixels);
     let bytes=bytemuck::cast_slice(&t.rgba);
-    if let Some(levels)=prepared::take(bytes,w,h) {
+    let pixels = crate::viewer::gpu::pixels::epoch();
+    if let Some(levels)=bank::ready(pixels,&t.rgba,w,h,crate::viewer::gpu::pixels::local()).or_else(|| prepared::take(bytes,w,h)) {
         for (k,v) in levels.iter().enumerate(){write(k as u32,v);}
     } else {
         generate(&t.rgba,w,h,write);
@@ -31,6 +32,9 @@ pub(super) fn upload_levels(q:&crate::viewer::GatedQueue,bank:&wgpu::Texture,lay
 }
 pub(crate) use prepared::{prepare, prepare_companion};
 mod prepared;
+mod bank;
+pub(in crate::viewer) mod repaint;
+pub(crate) use super::crowd::scan::warm as warm_cover;
 pub(in crate::viewer) mod early;
 fn generate(src:&[[u8;4]],w:usize,h:usize,mut emit:impl FnMut(u32,&[[u8;4]])){
     use rayon::prelude::*;

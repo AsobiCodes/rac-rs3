@@ -45,11 +45,14 @@ pub fn beside() -> bool {
 }
 
 /// Game thread, before anything of picture `pic` is produced: is it the console's whole picture?
-pub fn field(shared: &Shared, pic: u64) -> bool {
+pub fn field(shared: &Shared, pic: u64, ram: &[u8]) -> bool {
 	if scripted() {
 		shared.emu.store(feed().iter().any(|&(a, b)| (a..=b).contains(&rac_engine::serve::rel(pic))), Ordering::Relaxed);
 	}
-	let on = picture() == Picture::Native && shared.emu.load(Ordering::Relaxed);
+	// The seven projected slides share the existing field stamps and flip
+	// holds. Explicit F1, scripted captures and split comparison stay in charge.
+	let on = picture() == Picture::Native && (shared.emu.load(Ordering::Relaxed)
+		|| (crate::ship_monitor::slides::active(ram) && !scripted() && !rac_engine::splitview::active()));
 	// How finely the console's picture is drawn (engine gsfine): the row's say, in scripted runs only what RAC_TUNE ps2_scale says (0 = the row's).
 	rac_engine::gsfine::choice::want(pic, (on || picture() == Picture::Gs) && (!scripted() || rac_engine::devtune::f32("ps2_scale", -1.0) >= 0.0));
 	FULL[pic as usize % N].store(if on { pic } else { 0 }, Ordering::Release);

@@ -39,6 +39,9 @@ mod volumes;
 pub(in crate::viewer) use plan::Plan;
 use volumes::{Light, Raw, Track, Vol, MAX_VOLS};
 
+// Binding 9 starts with this many Vol records, followed by 2 u32 per tile.
+const RECORDS: usize = MAX_VOLS + fire_cut::MAX_CUTS;
+const MASK_OFFSET: u64 = (RECORDS * std::mem::size_of::<Vol>()) as u64;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// The march's jitter counter wraps here like the fog's (volfog.rs `JITTER_PERIOD`).
@@ -85,6 +88,7 @@ pub(super) struct Extra {
 }
 
 struct Pipes {
+	tiles: bool,
 	march: wgpu::RenderPipeline,
 	resolve: wgpu::RenderPipeline,
 	apply: wgpu::RenderPipeline,
@@ -96,6 +100,7 @@ struct Pipes {
 }
 
 struct Targets {
+	masks: Vec<[u32; 2]>,
 	key: (u32, u32, u64),
 	cur: wgpu::TextureView,
 	hist: [wgpu::TextureView; 2],
@@ -346,7 +351,9 @@ impl VolSmoke {
 
 	/// The whole WGSL of the pass.
 	fn pipelines(&self, device: &wgpu::Device, queue: &GatedQueue) -> Pipes {
-		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("volsmoke"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("volsmoke", shader::source().into())) });
+		let tiles = crate::devtune::f32("smoke_tiles", 0.) > 0.5
+			&& ["RAC_SMOKE_WGSL","RAC_WGSL_DIR"].iter().all(|k|std::env::var_os(k).is_none());
+		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("volsmoke"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("volsmoke", shader::source(tiles).into())) });
 		let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
 		let tex2 = |filterable: bool| wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
 		let uniform = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
@@ -400,10 +407,10 @@ impl VolSmoke {
 				view_formats: &[],
 			})
 			.create_view(&Default::default());
-		Pipes { march: make("fs_smoke", FORMAT, None), resolve: make("fs_resolve", FORMAT, None), apply: make("fs_apply", self.format, Some(over)), layout, noise, nsamp, lsamp, dummy }
+		Pipes { tiles, march: make("fs_smoke", FORMAT, None), resolve: make("fs_resolve", FORMAT, None), apply: make("fs_apply", self.format, Some(over)), layout, noise, nsamp, lsamp, dummy }
 	}
 
-	fn targets(device: &wgpu::Device, inp: &Input, div: u32) -> Targets {
+	fn targets(device: &wgpu::Device, inp: &Input, div: u32, tiles: bool) -> Targets {
 		let (fw, fh) = (inp.size.0.div_ceil(2).div_ceil(div).max(1), inp.size.1.div_ceil(2).div_ceil(div).max(1));
 		let make = |label| {
 			device
@@ -419,7 +426,8 @@ impl VolSmoke {
 				})
 				.create_view(&Default::default())
 		};
-		Targets { key: (fw, fh, inp.generation), cur: make("volsmoke now"), hist: [make("volsmoke history 0"), make("volsmoke history 1")] }
+		let count = if tiles { fw.div_ceil(scissor::TILE) * fh.div_ceil(scissor::TILE) } else { 0 };
+		Targets { masks: vec![[0; 2]; count as usize], key: (fw, fh, inp.generation), cur: make("volsmoke now"), hist: [make("volsmoke history 0"), make("volsmoke history 1")] }
 	}
 
 	/// The pass's volumes (`settle`) lit by the fire lights.
@@ -492,9 +500,10 @@ impl VolSmoke {
 			let Some(p) = super::pipe_guard::guard(device, super::pipe_guard::Effect::VolSmoke, || self.pipelines(device, queue)) else { return false };
 			self.pipes = Some(p);
 		}
+		let Some(pipes) = &self.pipes else { return false };
 		let key_ok = self.t.as_ref().is_some_and(|t| t.key.2 == inp.generation && t.key.0 == inp.size.0.div_ceil(2).div_ceil(q.div) && t.key.1 == inp.size.1.div_ceil(2).div_ceil(q.div));
 		if !key_ok {
-			self.t = Some(Self::targets(device, inp, q.div));
+			self.t = Some(Self::targets(device, inp, q.div, pipes.tiles));
 			self.prev = None;
 		}
 		let Some(fsize) = self.t.as_ref().map(|t| (t.key.0, t.key.1)) else { return false };
@@ -502,16 +511,28 @@ impl VolSmoke {
 		let buf = |slot: &mut Option<wgpu::Buffer>, label, size: u64, usage| slot.get_or_insert_with(|| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })).clone();
 		let ubuf = buf(&mut self.ubuf, "volsmoke", std::mem::size_of::<volfog::Uniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
 		let gbuf = buf(&mut self.gbuf, "volsmoke extra", std::mem::size_of::<Extra>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-		let vbuf = buf(&mut self.vbuf, "volsmoke volumes", ((MAX_VOLS + fire_cut::MAX_CUTS) * std::mem::size_of::<Vol>()) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
 		let u = self.uniform(inp, &q, fresh, fsize);
+		let Some(tg) = self.t.as_mut() else { return false };
+		// Even the untiled shader has a runtime-sized array in the layout.
+		// Reserve at least one aligned tail and replace the buffer on growth;
+		// its identity is part of the existing bind-group key.
+		let tail = (std::mem::size_of_val(tg.masks.as_slice()) as u64).max(16).next_multiple_of(16);
+		if self.vbuf.as_ref().is_some_and(|b| b.size() < MASK_OFFSET + tail) { self.vbuf = None; }
+		let vbuf = buf(&mut self.vbuf, "volsmoke volumes", MASK_OFFSET + tail, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+		let boxes = if pipes.tiles {
+			tg.masks.fill([0; 2]);
+			let rects = scissor::project(&u.cam, fsize, u.march[1], &vols, &mut tg.masks);
+			queue.write_buffer(&vbuf, MASK_OFFSET, bytemuck::cast_slice(&tg.masks));
+			rects.filter(|_| scissor::mode() > 0)
+		} else if scissor::mode() > 0 {
+			scissor::march_rects(&u.cam, fsize, u.march[1], &vols)
+		} else { None };
 		let cuts = fire_cut::cuts(cores.iter().copied(), u.cam[0][..3].try_into().unwrap_or([0.0; 3]), u.cam[1][..3].try_into().unwrap_or([0.0; 3]), u.march[1], t("smoke_cut", 1.3));
 		queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&u));
 		queue.write_buffer(&gbuf, 0, bytemuck::bytes_of(&Self::extra(inp, &q, vols.len(), cuts.len(), fl)));
-		let vols_n = vols.len();
 		let mut all = vols;
 		all.extend_from_slice(&cuts);
 		queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&all));
-		let (Some(pipes), Some(tg)) = (&self.pipes, &self.t) else { return false };
 		let (read, write) = (self.flip, 1 - self.flip);
 		let group = |cur: &wgpu::TextureView, hist: &wgpu::TextureView| {
 			device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -537,7 +558,7 @@ impl VolSmoke {
 		let groups = binds.1[read].get_or_insert_with(|| [group(&pipes.dummy, &pipes.dummy), group(&tg.cur, &tg.hist[read]), group(&tg.hist[write], &pipes.dummy)]).clone();
 		self.binds = Some(binds);
 		// [PC] build 118 C8 (scissor.rs, RAC_C8): the passes only where the smoke can be; None = the whole targets as before.
-		let areas = (scissor::mode() > 0).then(|| scissor::march_rects(&u.cam, fsize, u.march[1], &all[..vols_n])).flatten().map(|b| scissor::plan(b, fsize, inp.size, q.div));
+		let areas = boxes.map(|b| scissor::plan(b, fsize, inp.size, q.div));
 		let clear = super::post::overwrite();
 		let part = |on: bool| if on { wgpu::LoadOp::Clear(scissor::EMPTY) } else { clear };
 		let (march, rest) = (areas.as_ref().map(|a| a.march.as_slice()), areas.as_ref().filter(|_| scissor::mode() >= 2));

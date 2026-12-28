@@ -3,6 +3,7 @@
 //! uploaded them: their face keys get texture slots here, so `append_props` / `regrow_props` can then place those classes. And
 //! R&C2's ties take the colours the game sends each field (rac2/tiecol.rs) instead of colours baked at load.
 
+mod fresh;
 use super::tex_ready::Ready;
 use super::*;
 
@@ -11,12 +12,11 @@ fn slot_for(key: u32) -> u32 {
 	key & (crate::mobies::KEY_MASK | 3 << crate::shrubs::WRAP_SHIFT) | kcode << crate::mobies::K_CODE_SHIFT
 }
 
-#[cfg(any(feature = "scene-winner", test))]
 fn refreshing(keys: &[u32], old: &HashSet<u32>) -> bool {
 	!old.is_empty() && keys.iter().any(|&key| old.contains(&slot_for(key)))
 }
 
-fn slot_requests(keys: &[u32], textures: &HashMap<u32, Texture>, slots: &HashMap<u32, usize>, old: &mut HashSet<u32>) -> (Vec<(u32, u32)>, Vec<u32>) {
+fn slot_requests(keys: &[u32], textures: &impl crate::viewer::gpu::plan64::TextureSet, slots: &HashMap<u32, usize>, old: &mut HashSet<u32>) -> (Vec<(u32, u32)>, Vec<u32>) {
 	let mut again = Vec::new();
 	let mut fresh: Vec<(u32, u32)> = Vec::new();
 	for &key in keys {
@@ -37,13 +37,14 @@ fn slot_requests(keys: &[u32], textures: &HashMap<u32, Texture>, slots: &HashMap
 
 /// [b159 V2b-2] Writes the levels `SceneCtx::upload_slot` would make for `t` (its own `chain`, else the box mips of the scene sampler, none
 /// for a wrap sampler) into `tex`. False, nothing written: another size or number of levels.
-fn write_levels(q: &crate::viewer::GatedQueue, tex: &wgpu::Texture, t: Option<&Texture>, chain: Option<&[Texture]>, wrap: u32) -> bool {
+pub(super) fn write_levels(q: &crate::viewer::GatedQueue, tex: &wgpu::Texture, t: Option<&Texture>, chain: Option<&[Texture]>, wrap: u32, mips: Option<&super::slot_pixels::Mips>) -> bool {
 	let Some(t) = t else { return false };
 	let full = |w: usize, h: usize| 32 - (w.max(h) as u32).leading_zeros();
 	let n = chain.map_or(if wrap == 0 { full(t.w, t.h) } else { 1 }, |c| c.len() as u32);
 	if (tex.width(), tex.height(), tex.mip_level_count()) != (t.w as u32, t.h as u32, n) || chain.is_some_and(|c| (c[0].w, c[0].h) != (t.w, t.h)) {
 		return false;
 	}
+	plan64::body_install::note_write(tex);
 	let put = |level: u32, w: u32, h: u32, px: &[[u8; 4]]| {
 		let to = wgpu::TexelCopyTextureInfo { texture: tex, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
 		q.write_texture(to, bytemuck::cast_slice(px), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
@@ -53,7 +54,12 @@ fn write_levels(q: &crate::viewer::GatedQueue, tex: &wgpu::Texture, t: Option<&T
 		None => {
 			put(0, t.w as u32, t.h as u32, &t.rgba);
 			if wrap == 0 {
-				crate::viewer::targets::mip_chain(t).iter().enumerate().for_each(|(k, (w, h, px))| put(k as u32 + 1, *w, *h, px));
+				let made;
+                let levels = match mips {
+                    Some(m) => m,
+                    None => { made = crate::viewer::targets::mip_chain(t); &made }
+                };
+                levels.iter().enumerate().for_each(|(k, (w, h, px))| put(k as u32 + 1, *w, *h, px));
 			}
 		}
 	}
@@ -65,11 +71,13 @@ impl Gpu {
 	/// none for yet its slot, uploaded as the scene build does (`SceneCtx::batch`; textures by `KEY_MASK` key): the bind group, its
 	/// moby draw word and see-through flag. Slots added here are not in the bindless array (ties and shrubs only) and take no
 	/// texture-pack replacement. Returns the number of slots added (0 without a scene).
-	pub fn add_texture_slots(&mut self, keys: &[u32], textures: &HashMap<u32, Texture>) -> usize {
+	pub fn add_texture_slots(&mut self, keys: &[u32], textures: &impl crate::viewer::gpu::plan64::TextureSet) -> usize {
 		self.feed_slots(keys, textures, |_, _| None)
 	}
 
-	pub fn add_body_textures(&mut self, keys: &[u32], pages: &[(u32, bool)], textures: &HashMap<u32, Texture>) -> usize {
+	pub fn add_body_textures(&mut self, keys: &[u32], pages: &[(u32, bool)], textures: &impl crate::viewer::gpu::plan64::TextureSet) -> usize {
+		let stamp = (super::slot_pixels::priming() && super::slot_pixels::enabled()).then(super::pixels::epoch);
+		let stale = || stamp.is_some_and(|at| at != super::pixels::epoch());
 		#[cfg(feature = "scene-winner")]
 		{
 			use crate::viewer::studio::winner::pages::early::pair;
@@ -83,11 +91,12 @@ impl Gpu {
 					let stage = g.metalenv.studio.winner.as_ref()?;
 					let batch = stage.body_pages(pages, textures)?;
 					let level = g.metalenv.studio.level;
-					let (ready, result) = batch.join(some.len(), || Ready::all(level, some, textures));
+					let batch_slots = super::slot_pixels::enabled();
+					let (ready, result) = batch.join(some.len(), || super::slot_pixels::fresh(batch_slots, level, some, textures));
 					made = Some(result);
 					Some(ready)
 				});
-				if !pair::current(generation) {
+				if !pair::current(generation) || stale() {
 					return n;
 				}
 				if let Some(batch) = made {
@@ -99,29 +108,51 @@ impl Gpu {
 			}
 		}
 		let n = self.add_texture_slots(keys, textures);
-		self.prepare_pages(pages, textures);
+		if !stale() { self.prepare_pages(pages, textures); }
 		n
 	}
 
-	fn feed_slots(&mut self, keys: &[u32], textures: &HashMap<u32, Texture>, first: impl FnOnce(&Self, &[(u32, u32)]) -> Option<Vec<Ready>>) -> usize {
+	fn feed_slots(&mut self, keys: &[u32], textures: &impl crate::viewer::gpu::plan64::TextureSet, first: impl FnOnce(&Self, &[(u32, u32)]) -> Option<Vec<Ready>>) -> usize {
 		let Some(mut scene) = self.scene.take() else { return 0 };
+		let batch = super::slot_pixels::enabled();
+		let at = super::pixels::epoch();
+		let defer = batch && fresh::enabled(&self.queue) && !refreshing(keys, &scene.old_slots);
 		let (fresh, again) = slot_requests(keys, textures, &scene.tex_slots, &mut scene.old_slots);
 		if !fresh.is_empty() {
 			let _s = super::profile::span("tex_slots");
-			let ctx = self.ctx(); // waits for the present thread's submit
+			// A batch builds only CPU data and keeps paired pages private.
+			// Leave the previous submit running until the first upload.
+			let prime = batch && super::slot_pixels::priming();
+			let mut context = if prime { None } else { Some(self.ctx()) };
 			let mut first = Some(first);
-			for some in fresh.chunks(super::tex_ready::AT_ONCE) {
+			let count = if batch { fresh.len() } else { super::tex_ready::AT_ONCE };
+			for some in fresh.chunks(count) {
 				let ready = first.take().and_then(|f| f(self, some)).unwrap_or_else(|| {
 					let _s = super::profile::span("tex_ready");
-					Ready::all(self.metalenv.studio.level, some, textures)
+					super::slot_pixels::fresh(batch, self.metalenv.studio.level, some, textures)
 				});
+				// Only the primed single batch can enter here without a
+				// context. Keep the epoch check after queue selection (and
+				// any required wait), before publishing the first slot.
+				let ctx = context.get_or_insert_with(|| {
+					if defer && again.is_empty() && fresh::fits(self, &ready, textures) {
+						return self.ctx_for_fresh();
+					}
+					let _wait = super::profile::span("tex_slots_gate");
+					self.ctx()
+				});
+				if batch && at != super::pixels::epoch() {
+					scene.old_slots.extend(scene.tex_slots.keys().copied().filter(|k| again.contains(&(k & crate::mobies::KEY_MASK))));
+					self.scene = Some(scene);
+					return 0;
+				}
 				let _gpu = super::profile::span("tex_slots_gpu");
 				for r in ready {
 					let tex = r.key & crate::mobies::KEY_MASK;
 					let sampler = if r.wrap != 0 { &ctx.wrap_samplers[r.wrap as usize - 1] } else { &ctx.sampler };
 					let bind = match &r.chain {
 						Some(c) => ctx.upload_chain(c, sampler),
-						None => ctx.upload_mips(textures.get(&tex), sampler, r.mips),
+						None => ctx.upload_mips(textures.get(&tex), sampler, r.mips.as_deref()),
 					};
 					scene.bind_groups.push(bind);
 					scene.tex_slots.insert(r.slot_key, scene.bind_groups.len() - 1);
@@ -133,15 +164,16 @@ impl Gpu {
 		}
 		let n = fresh.len();
 		self.scene = Some(scene);
-		for tex in again {
-			self.replace_texture_slots(tex, textures);
-		}
+		self.replace_body_textures(&again, textures);
+		if batch { textures.slots_fed(); }
 		n
 	}
 
 	/// The scene stays while the game's run begins anew: the pack numbers its texture keys from `first` on again, so what a slot of such a key
 	/// shows is another body's picture. The next `add_texture_slots` that names the key uploads the new one.
 	pub fn forget_run_textures(&mut self, first: u32) {
+		plan64::body_install::legacy_changed();
+		super::pixels::reset();
 		let Some(scene) = &mut self.scene else { return };
 		scene.old_slots = scene.tex_slots.keys().copied().filter(|k| k & crate::mobies::KEY_MASK >= first).collect();
 	}
@@ -149,7 +181,7 @@ impl Gpu {
 	/// The texels of texture key `tex` (`KEY_MASK` key) changed (R&C2's GS textures, refreshed from VRAM): every slot the scene
 	/// has for it is uploaded again in place (bind group, moby draw word, see-through flag), so the key keeps its one slot.
 	/// Returns the number of slots replaced (0 without a scene or a slot).
-	pub fn replace_texture_slots(&mut self, tex: u32, textures: &HashMap<u32, Texture>) -> usize {
+	pub fn replace_texture_slots(&mut self, tex: u32, textures: &impl crate::viewer::gpu::plan64::TextureSet) -> usize {
 		let Some(mut scene) = self.scene.take() else { return 0 };
 		let mut ctx = None; // [b159 V2b-2] made only for a new texture (it waits for the present thread's submit)
 		let t = textures.get(&tex);
@@ -177,7 +209,7 @@ impl Gpu {
 					// [b159 V2b-2] The same size and level count: the new texels go into the texture the slot has (bind group, view and
 					// bindless array stay valid); it was a new texture, view and bind group for every change.
 					let kept = scene.live_tex.get(&(tex, id)).filter(|(b, _)| *b == scene.bind_groups[i]);
-					let b = if let Some((b, _)) = kept.filter(|(_, v)| write_levels(&self.queue, v.texture(), t, levels, wrap)) {
+					let b = if let Some((b, _)) = kept.filter(|(_, v)| write_levels(&self.queue, v.texture(), t, levels, wrap, None)) {
 						b.clone()
 					} else {
 						let ctx = ctx.get_or_insert_with(|| self.ctx());
@@ -370,6 +402,8 @@ pub(in crate::viewer) fn same_lods(ids: &[usize], lod_now: &[u8], choice: impl F
 /// not change since its LOD was placed costs one compare. Jobs end in vertex order (the rewrite runs in parallel and the writes
 /// merge only then). Returns the LODs placed, their vertices, the time (RAC_TIE_MOVE_STATS=1) and the write-only ranges.
 pub(in crate::viewer) fn place_moved(scene: &mut Scene, jobs: &mut Vec<super::tiegpu::Job>, gcheck: bool) -> ((usize, usize, Option<std::time::Duration>), Vec<std::ops::Range<usize>>) {
+	use super::culling::move_card;
+	use super::tiegpu::Placement;
 	let _s = super::profile::span("ct_moved");
 	let t0 = moved_stats_on().then(std::time::Instant::now);
 	let mut todo: Vec<(usize, usize)> = scene
@@ -414,23 +448,53 @@ pub(in crate::viewer) fn place_moved(scene: &mut Scene, jobs: &mut Vec<super::ti
 	jobs.sort_by_key(|j| scene.tie_vranges[j.0][j.1].start);
 	let ranges: Vec<std::ops::Range<usize>> = todo.iter().map(|&(at, lod)| scene.tie_vranges[at][lod].clone()).collect();
 	let verts: usize = ranges.iter().map(|r| r.len()).sum();
+	let card = scene.tie_gpu.as_ref().is_some_and(|g| g.move_card) && !writes.is_empty();
 	{
 		let homes: Vec<&super::tiegpu::TieHome> = todo.iter().map(|(at, _)| &scene.tie_home[at]).collect();
 		let pieces = split_ranges(&mut scene.tie_base, &ranges).into_iter().zip(split_ranges(&mut scene.tie_morph, &ranges)).zip(split_ranges(&mut scene.tie_verts, &ranges));
 		let place = |k: usize, ((b, m), v): ((&mut [[f32; 3]], &mut [[f32; 3]]), &mut [Vertex])| {
 			let (h, lod, q) = (homes[k], todo[k].1, qs[k]);
+			// Only write-only ranges have current colours in both copies.
+			let mut send = card && writes.binary_search_by_key(&ranges[k].start, |r| r.start).is_ok();
+			let mut mode = Placement::PositionsAndNormals;
+			if send {
+				let translated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| move_card::translate(h, lod, q, b, m, v)));
+				match translated {
+					Ok(Some(p)) if !gcheck => return Some(p),
+					Ok(Some(p)) => mode = p,
+					Ok(None) => {}
+					Err(_) => send = false, // restore below and keep the original writes
+				}
+			}
 			for j in 0..b.len() {
-				b[j] = affine_point(&h.want, h.base[lod][j]);
-				m[j] = affine_dir(&h.want, h.morph[lod][j]);
-				v[j].pos = ties::morphed(b[j], m[j], q);
+				let base = affine_point(&h.want, h.base[lod][j]);
+				let morph = affine_dir(&h.want, h.morph[lod][j]);
+				let pos = ties::morphed(base, morph, q);
+				if gcheck && mode != Placement::PositionsAndNormals
+					&& (b[j].map(f32::to_bits) != base.map(f32::to_bits) || m[j].map(f32::to_bits) != morph.map(f32::to_bits)
+						|| v[j].pos.map(f32::to_bits) != pos.map(f32::to_bits)) {
+					super::tiegpu::mirror_mismatch(todo[k].0, lod, j);
+				}
+				(b[j], m[j], v[j].pos) = (base, morph, pos);
 				v[j].normal = turn_normal(&h.nrm, h.normal[lod][j]);
 			}
+			send.then_some(mode)
 		};
 		// A few small LODs are placed here, not through the frame worker pool's fork and join.
-		if verts < if crate::devtune::f32("small_serial", 1.) > 0.5 { PLACE_SERIAL } else { 3000 } {
-			pieces.enumerate().for_each(|(k, p)| place(k, p));
+		let serial = verts < if crate::devtune::f32("small_serial", 1.) > 0.5 { PLACE_SERIAL } else { 3000 };
+		if card {
+			let modes: Vec<_> = if serial {
+				pieces.enumerate().map(|(k, p)| place(k, p)).collect()
+			} else {
+				pieces.collect::<Vec<_>>().into_par_iter().enumerate().map(|(k, p)| place(k, p)).collect()
+			};
+			if let Some(g) = scene.tie_gpu.as_mut() {
+				move_card::stage(&mut g.moves, &mut writes, &ranges, &modes);
+			}
+		} else if serial {
+			pieces.enumerate().for_each(|(k, p)| { place(k, p); });
 		} else {
-			pieces.collect::<Vec<_>>().into_par_iter().enumerate().for_each(|(k, p)| place(k, p));
+			pieces.collect::<Vec<_>>().into_par_iter().enumerate().for_each(|(k, p)| { place(k, p); });
 		}
 	}
 	for &(at, lod) in &todo {
@@ -620,7 +684,7 @@ mod tests {
 		let slots = HashMap::from([(5, 0), (3, 1), (5 | wrap, 2), (9, 3)]);
 		let mut old = HashSet::from([5, 3, 5 | wrap, 9]);
 		let keys = [face, 5 | k, 3, face | crate::mobies::CULL_FRONT, 5 | wrap, 9, face ^ k];
-		let textures = [3, 5].map(|key| (key, Texture { w: 1, h: 1, rgba: vec![[0; 4]] })).into_iter().collect();
+		let textures: HashMap<_, _> = [3, 5].map(|key| (key, Texture { w: 1, h: 1, rgba: vec![[0; 4]] })).into_iter().collect();
 		assert!(!refreshing(&[face], &old));
 		assert!(refreshing(&keys, &old));
 		let (fresh, again) = slot_requests(&keys, &textures, &slots, &mut old);

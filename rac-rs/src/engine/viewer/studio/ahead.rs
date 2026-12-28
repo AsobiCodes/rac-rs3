@@ -10,6 +10,8 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 pub mod shot;
+pub mod images;
+pub(super) mod gear;
 
 const ROOM: usize = 320 << 20;
 const STEP_ROOM: usize = 32 << 20;
@@ -132,20 +134,23 @@ pub fn on() -> bool {
 
 /// Another level: what was read for the old one goes.
 pub fn level() {
+	crate::viewer::gpu::pixels::reset();
 	shot::cancel_regular();
 	let mut s = shelf();
 	*s = Shelf { level: s.level + 1, ..Shelf::default() };
 }
 
 /// This body belongs to the level; it may come into view. Any thread, returns at once.
-pub fn want(class: MobyClass) {
-	static LINE: OnceLock<Option<Mutex<Sender<(u64, MobyClass)>>>> = OnceLock::new();
+pub fn want(class: MobyClass, source: Box<dyn images::Images>) {
+    type Job = (u64, MobyClass, crate::viewer::gpu::pixels::Epoch, Box<dyn images::Images>);
+    static LINE: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
 	let line = LINE.get_or_init(|| {
-		let (to, from) = channel::<(u64, MobyClass)>();
+		let (to, from) = channel::<Job>();
 		let work = move || {
 			crate::hot::idle();
-			for (level, class) in from {
+			for (level, class, at, source) in from {
 				if shelf().level == level {
+					images::prepare(at, &class, source.as_ref());
 					prefetch(level, &class, false);
 				}
 			}
@@ -154,7 +159,7 @@ pub fn want(class: MobyClass) {
 	});
 	let level = shelf().level;
 	if let Some(to) = line {
-		let _ = to.lock().unwrap_or_else(|e| e.into_inner()).send((level, class));
+		let _ = to.lock().unwrap_or_else(|e| e.into_inner()).send((level, class, crate::viewer::gpu::pixels::epoch(), source));
 	}
 }
 
@@ -187,6 +192,8 @@ fn prefetch(level: u64, class: &MobyClass, shot: bool) {
 
 fn read(level: u64, class: &MobyClass, shot: bool, ticket: Option<Ticket>) -> Result<Prepared, &'static str> {
 	let check = || if ticket.is_none_or(Ticket::live) { Ok(()) } else { Err("expired") };
+	check()?;
+	images::warm(class);
 	check()?;
 	let equipment = detail::equipment_files(class);
 	check()?;
@@ -271,7 +278,23 @@ pub(super) fn form(path: &Path, id: u64, figure: bool) -> Option<detail::Form> {
 	None
 }
 
-/// Keep the unbound form from the second build on.
+/// A producer must never wait for the model shelf on the simulation thread.
+pub fn gear_level() -> Option<u64> {
+	let level = store().try_lock().ok()?.level;
+	(level != 0).then_some(level)
+}
+
+/// Called only by the equipment reader. Use the same budget, reject stale
+/// publications and leave live texture binding to Form::read_inner.
+pub fn warm_gear(level: u64, class: &MobyClass) -> bool {
+	if shelf().level != level { return false; }
+	if detail::equipment_files(class).is_empty() { return true; }
+	crate::texpack::body_mat::expect(super::visual_identity(class));
+	prefetch(level, class, true);
+	true
+}
+
+/// Keep unbound forms from the second build on, or first for warmed equipment.
 pub(super) fn again(path: &Path, id: u64, figure: bool, form: &detail::Form) {
 	let step = regular::enabled();
 	if step && let Some(start) = SYNC.take() {
@@ -286,11 +309,17 @@ pub(super) fn again(path: &Path, id: u64, figure: bool, form: &detail::Form) {
 	let late = s.discard(&key);
 	let n = s.made.entry(key.clone()).or_default();
 	*n += 1;
-	let repeat = *n >= 2 && s.bytes <= ROOM;
+	let again = *n >= 2;
+	let gear = !figure && crate::devtune::f32("gear_warm", 0.) > 0.5
+		&& path.parent().and_then(Path::parent).is_some_and(|p| p.ends_with("detail"));
+	let repeat = (again || gear) && s.bytes <= ROOM && (!gear || s.fits(form.bytes()));
 	if !step {
 		if repeat && crate::devtune::f32("form_again", 1.) > 0.5 {
+			if crate::devtune::f32("form_fast", 0.) > 0.5 && (!s.fits(form.bytes()) || s.forms.contains_key(&key)) {
+				return;
+			}
 			s.bytes += form.bytes();
-			s.forms.insert(key, form.clone());
+			s.forms.insert(key, form.shelf_copy());
 		}
 		return;
 	}
@@ -304,7 +333,7 @@ pub(super) fn again(path: &Path, id: u64, figure: bool, form: &detail::Form) {
 	if !keep || crate::devtune::f32("form_again", 1.) <= 0.5 {
 		return;
 	}
-	let copy = form.clone();
+	let copy = form.shelf_copy();
 	let Ok(mut s) = store().try_lock() else { return };
 	if level != s.level || epoch != regular::Epoch::now() || s.forms.contains_key(&key) || s.bytes + copy.bytes() > ROOM {
 		return;
@@ -316,20 +345,40 @@ pub(super) fn again(path: &Path, id: u64, figure: bool, form: &detail::Form) {
 	drop(evicted);
 }
 
-pub(super) fn file(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Consume the original level or step copy before any installed-file
+/// shortcut. Both paths release their charge exactly once.
+pub(super) fn take_hull(path: &Path) -> Option<Vec<u8>> {
 	let step = regular::enabled();
 	if let Some(mut s) = access(step) {
 		if let Some(b) = s.files.remove(path) {
 			s.bytes = s.bytes.saturating_sub(b.len());
-			return Ok(b);
+			return Some(b);
 		}
 		if step
 			&& s.step.epoch == regular::Epoch::now()
 			&& let Some(b) = s.step.files.remove(path)
 		{
 			s.step.bytes -= b.len();
-			return Ok(b);
+			return Some(b);
 		}
 	}
-	crate::slim::read(path)
+	None
+}
+
+pub(super) fn file(path: &Path) -> Option<Vec<u8>> {
+	const SIZE: std::ops::RangeInclusive<u64> = 40..=8_388_608;
+	let once = crate::devtune::f32("hull_once", 0.) > 0.5;
+	let loose = if once { crate::slim::bounded::Loose::open(path, SIZE).ok()? } else { None };
+	// Preserve the installed size guard before taking either shelf. A
+	// cached hull is consumed and charged only by the original helper.
+	if loose.is_none() && !SIZE.contains(&crate::slim::size(path).ok()?) { return None; }
+	if let Some(b) = take_hull(path) { return Some(b); }
+	let _sync = profile::span("hull_sync");
+	if let Some(file) = loose {
+		if let Ok(bytes) = file.read() { return Some(bytes); }
+		// A replacement or repair during the read needs a fresh guard
+		// before the ordinary loose / packed reader can retry.
+		if !SIZE.contains(&crate::slim::size(path).ok()?) { return None; }
+	}
+	crate::slim::read(path).ok()
 }

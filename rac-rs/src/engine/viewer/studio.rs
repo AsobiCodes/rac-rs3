@@ -264,6 +264,13 @@ pub(super) fn actor_surface(level:Option<usize>, t: Option<&Texture>)->u32 {
 	let preset=level.and_then(|k|profile()?.presets.get(&k)).filter(|art|art.family!=0);
 	surface(t,preset)
 }
+pub(super) fn actor_surface_rgb(level: Option<usize>, t: &Texture, id: u64) -> u32 {
+    let Some(art) = level.and_then(|k| profile()?.presets.get(&k)).filter(|art| art.family != 0) else {
+        return super::metalfx::texture_flag(Some(t));
+    };
+    art.materials.get(&id).copied().unwrap_or(0)
+}
+
 pub(super) fn floor(t: Option<&Texture>, art: Option<&Preset>) -> bool {
 	let word = surface(t, art);
 	match art {

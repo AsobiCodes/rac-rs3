@@ -2,6 +2,45 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+mod facade;
+pub(super) use facade::facade_only;
+
+impl crate::Renderer {
+    pub fn set_primary_near(&mut self, words: [f32; 2]) {
+        self.params[crate::frame_words::PRIMARY_NEAR.range()].copy_from_slice(&words);
+    }
+}
+
+// The room BLAS is unchanged. Only the extra primary query can be proven
+// empty this way. The regular scene and every reflection keep their rays.
+pub(super) fn primary(text: &mut String) {
+    if !text.contains("space:array<vec4f,6>") || text.contains("fn e28row(")
+        || crate::programs::geology::tuned("primary_span",0.) < 0.5 { return; }
+    let Some(at) = text.find("fn l03_primary(px:vec2i,k:f32)") else { return };
+    let Some(end) = text[at..].find("\n}") else { return };
+    let Some(anchor) = text[at..at+end].find("    if(farPlane<.48") else { return };
+    if crate::programs::geology::tuned("primary_span",0.) >= 1.5 {
+        // The current eye and jitter are part of the proof. Other programs
+        // or a changed camera contract keep the unmodified query.
+        if std::env::var_os("RAC_WGSL_DIR").is_some() || std::env::var_os("RAC_E28_TAP").is_some()
+            || !text.contains("let q=(vec2f(p)+.5-cam.now.yz-wh*.5)*cam.r.w/1280.;")
+            || !text.contains("return cam.f.xyz+cam.r.xyz*q.x-cam.u.xyz*q.y;")
+            || !text.contains("fn eye()->vec3f{return cam.eye.xyz+cam.r.xyz*cam.now.x;}")
+            || !text.contains("let reach=select(371.,572.,") {return;}
+        text.insert_str(at+anchor, r#"    let cell=min(vec2u(3u,1u),vec2u((vec2f(px)+.5)*vec2f(4.,2.)/wh));
+    let regions=u32(max(0.,-select(cam.space[5].z,cam.space[5].w,cell.y!=0u)));
+    let nearest=(regions>>(cell.x*6u))&63u;
+    if(nearest==63u || farPlane<10.*f32(nearest)){return vec4f(0.);}
+"#);
+        return;
+    }
+    text.insert_str(at + anchor, r#"    let octant=select(0u,1u,delta.x>=0.)|select(0u,2u,delta.y>=0.);
+    let bins=u32(select(cam.space[5].z,cam.space[5].w,delta.z>=0.));
+    let minimum=2.*f32((bins>>(6u*octant))&63u);
+    if(farPlane<minimum){return vec4f(0.);}
+"#);
+}
+
 static TAXIS: AtomicBool = AtomicBool::new(false);
 static ROCKS: AtomicBool = AtomicBool::new(false);
 /// Before a renderer is made: far rocks of ours inside the level's caves and rooms (`l03_indoors`), as before. The original has none there.

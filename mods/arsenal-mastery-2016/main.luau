@@ -20,6 +20,7 @@ local host = {
 local g = G.new(host, Built.off)
 for _, l in g.log do say(l) end
 g.rebalanced = omni.setting("balance") == "rebalanced"
+g.lv.xp_limit = omni.setting("xp_limit") ~= false
 g.on = omni.setting("active") ~= false
 g.off = not g.on
 local herofx: any = nil
@@ -77,8 +78,14 @@ do
 				return if b >= 2 and b <= 5 then b - 1 else 0
 			end, changed = function() G.bought(g) end })
 		pages = Pages.new({ page = Page, logic = logic, say = say, base_of = function(base) return names[base] end, known = function(id) return g.st.own[id] ~= nil end,
-			first = function()
+			first = function(hero)
 				local l = logic.strip(g.st)
+				if not hero then
+					local ok, held = pcall(host.held)
+					local id = ok and held and names[held]
+					if id and g.st.own[id] then return id end
+					for _, entry in l do if entry.grid ~= "ratchet" then return entry.grid end end
+				end
 				return l[1] and l[1].grid
 			end })
 	end)
@@ -137,6 +144,7 @@ omni.on("setting", function(key, value)
 		copy = value
 		if value == true then safe(G.take_kept, g) end
 	end
+	if key == "xp_limit" then g.lv.xp_limit = value ~= false; g.changes += 1 end
 	if key == "balance" then g.rebalanced = value == "rebalanced"; g.fresh = true end
 	if key == "active" then
 		g.on = faults < 3 and value ~= false

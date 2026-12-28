@@ -2,7 +2,8 @@
 //! middle of the window at the game's picture shape), reads keys and the controller, ends when the game thread ends.
 
 use crate::shared::Shared;
-use rac_engine::gsfull::ovl_pipe::GsPipe;
+use crate::scene_draw::body64::{self, field_owner};
+use rac_engine::gsfull::ovl_pipe::{GsPipe, PriorLayers};
 use rac_engine::viewer::pace::Pace;
 use rac_engine::viewer::{Camera, Gpu};
 use rac_formats::occlusion::Occlusion;
@@ -58,6 +59,7 @@ struct Incoming {
 	saved: Option<u64>,
 	standalone: bool,
 	layers: Option<(bool, bool, Vec<rac_engine::gsfull::layer_tris::LayerTri>)>,
+	prior: Option<PriorLayers>,
 }
 
 struct App {
@@ -126,6 +128,7 @@ fn take_world(g: &mut Gpu, shared: &Shared, on: &mut bool, water: &mut crate::wa
 	crate::serve::kept::step(g);
 	if *on && shared.native.lock().is_ok_and(|s| !s.world_ok && s.world.is_none()) {
 		*on = false;
+		field_owner::pin(None);
 		g.leave_level();
 		crate::serve::kept::gone();
 	}
@@ -135,6 +138,8 @@ fn take_world(g: &mut Gpu, shared: &Shared, on: &mut bool, water: &mut crate::wa
 			*on = false;
 		}
 		let w = s.world.take()?;
+		let (key, reader) = (s.resident, s.moby_level);
+		s.bodies.install(key, reader);
 		s.world_ok = true;
 		let upload = s.upload.take();
 		// The first GS frame may not exist yet, especially on a direct restore.
@@ -146,6 +151,7 @@ fn take_world(g: &mut Gpu, shared: &Shared, on: &mut bool, water: &mut crate::wa
 		if *on { g.shrink_level(); }
 		return;
 	};
+	field_owner::pin(None);
 	if let Some(u) = &upload { u.installing(); } // [b159 P11a-1] the game waits for this install, however long it takes
 	let t = std::time::Instant::now();
 	let streamed = ready.streamed;
@@ -218,6 +224,8 @@ impl App {
 	/// [b16 Q2] quit.rs: the game thread finishes its card save first; the window keeps drawing meanwhile.
 	fn begin_quit(&mut self) {
 		if self.quitting.is_none() {
+			field_owner::stop(&self.shared, true);
+			field_owner::pin(None);
 			crate::movie::abort();
 			self.shared.quit_req.store(true, Ordering::Relaxed);
 			self.quitting = Some(std::time::Instant::now());
@@ -264,7 +272,7 @@ impl App {
 		// [b16 M2] The cursor is free while the PC page or the retail Options page is up (the entry and the page are clicked).
 		self.grab.update(&g.window, grab_want(self.focused, self.hidden));
 		rac_engine::omni::input::note_captured(self.grab.active());
-		let available = self.world_on && self.view.is_some() && (!self.hidden || rac_engine::devcam::scripted()); // [b73 D] a fed free camera flies in a hidden run; with F1 the game draws the PS2 picture from it
+		let available = (self.world_on && self.view.is_some() || crate::director::console_pose().is_some()) && (!self.hidden || rac_engine::devcam::scripted()); // [b73 D] a fed free camera flies in a hidden run; with F1 the game draws the PS2 picture from it
 		let (b, s) = self.flight.poll(&mut self.held, &mut self.mouse, available, self.focused,
 			self.frozen || crate::host_screens_sub3::shown()); // [b17 F] menus read the standard layout
 		self.shared.pad.store(crate::input::pack(crate::upgrade::big::buttons(crate::upgrade::big::From::Window, b), s), Ordering::Relaxed);
@@ -275,7 +283,11 @@ impl App {
 		let mut saved = None;
 		let mut standalone = self.standalone;
 		let mut layers = None;
-		if let Some(mut f) = self.gs.take() {
+		let mut prior = None;
+		let carry = mode == crate::native::Picture::Native && self.world_on && self.frame_overlay
+			&& !self.frozen && crate::orb_layers::want_prior();
+		if let Some((mut f, skipped)) = self.gs.take_with_prior(carry) {
+			prior = skipped;
 			layers = Some((f.overlay, f.frozen, std::mem::take(&mut f.layers))); // [b22 X2]
 			self.upload.put(g, &f, &mut self.smooth);
 			if let Some(p) = f.beside.take() { crate::split_view::arrived(&self.shared, f.field, p); } // F10
@@ -315,12 +327,24 @@ impl App {
 			true => crate::native::Picture::Gs,
 			false => mode,
 		};
-		Some(Incoming { previous, mode, pic, saved, standalone, layers })
+		if body64::enabled() {
+			if field_owner::ending(&self.shared) {
+				field_owner::stop(&self.shared, true);
+				field_owner::pin(None);
+			} else if layers.is_some() {
+				let overlay = self.frame_overlay && mode == crate::native::Picture::Native;
+				let supported = self.world_on && self.view.is_some() && !standalone && !self.frozen
+					&& crate::scenery::view().is_none() && pic != crate::native::Picture::Gs
+					&& (overlay || pic == crate::native::Picture::Compare);
+				field_owner::arrive(&self.shared, self.field, supported, overlay);
+			}
+		}
+		Some(Incoming { previous, mode, pic, saved, standalone, layers, prior })
 	}
 
 	fn paint(&mut self) {
 		if rac_engine::serve::on() && !serving::step(self) { return; }
-		let Some(Incoming { previous, mode, pic, saved, standalone, layers }) = self.incoming() else { return };
+		let Some(Incoming { previous, mode, pic, saved, standalone, layers, prior }) = self.incoming() else { return };
 		let Some(g) = self.gpu.as_mut() else { return };
 		if crate::level_gate::paint(g, &self.shared) { self.redraw.frame(&g.window, self.field); return; } // [P84 GATE]
 		let fixes = rac_engine::viewer::pace::presentation_fixes();
@@ -333,10 +357,13 @@ impl App {
 		let replace = self.pause.reserve(self.field, native);
 		let scenery = crate::scenery::view().is_some();
 		let show_layers = !scenery && !replace && native && self.frame_overlay;
+		g.adapt_dlss_input(show_layers && !self.frozen);
 		let packets = profile::span("r3_packets");
 		// [b73 M3] Under the modern pause the world's layers (level 7 lava, glass) stay as they were: feeding the opener's unfrozen fields with
 		// no view cleared them (`Stream::update` -> Clear), and the frozen fields after only hold.
 		let layers = layers.filter(|_| !replace);
+		let gap = previous.checked_add(2) == Some(self.field) && show_layers && !self.frozen
+			&& self.orb.can_recover(previous, g.level);
 		self.orb.receive(g, layers, self.view.as_ref().filter(|_| show_layers), &self.shared, self.field);
 		// [b16 O3b] Frame smoothing (smooth.rs): the camera between the field before the newest and the newest; the GS overlay follows it.
 		// `native` runs every redraw (with `on` false it resets the mobies' blend before scene_draw::frame).
@@ -354,6 +381,9 @@ impl App {
 		if !scenery && mode != crate::native::Picture::Gs {
 			crate::native::tie_frame(g, &self.shared, vfield, self.frozen, &mut cut);
 			g.reserved_lights = crate::dynlights::reserved_now(g.level as i32); // [b76 GX, G11] code-set light slots 12..15 (gold bolts)
+		}
+		if gap {
+			self.orb.recover(&self.shared, g.level, self.field, prior, self.view.filter(|_| smooth_on && !cut));
 		}
 		g.set_retail_overlay_warp(warp);
 		self.shared.native_live.store(self.world_on && self.view.is_some(), Ordering::Release);
@@ -694,7 +724,7 @@ impl App {
 			if let PhysicalKey::Code(k) = event.physical_key {
 				let shift = self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight);
 				if event.state == ElementState::Pressed && self.flight.press(k, shift, event.repeat,
-					self.focused && self.world_on && self.view.is_some() && !self.frozen && !self.hidden
+					self.focused && (self.world_on && self.view.is_some() || crate::director::console_pose().is_some()) && !self.frozen && !self.hidden
 					&& !rac_engine::ui::is_open()
 					&& !owner::current().captures_pointer() && !crate::modern_open::door_up()) { return; }
 			}
@@ -780,7 +810,8 @@ impl App {
 							self.shared.save_req.store(true, Ordering::Relaxed);
 						}
 						if k == KeyCode::F9 && !event.repeat && crate::states::interactive_load_ready()
-                && crate::states::restart_into_quick(&self.shared.field) {
+                && field_owner::restart(&self.shared) {
+							field_owner::pin(None);
 							crate::movie::abort();
 							self.shared.quit.store(true, Ordering::Relaxed);
 							if let Some(event_loop) = el { event_loop.exit(); }
@@ -881,6 +912,8 @@ pub fn run(gs: Arc<GsPipe>, shared: Arc<Shared>, shots: Option<crate::shots::Sho
 	let aspect = aspect_of(std::env::var("RAC3_ASPECT").ok().as_deref());
 	shared.pad.store(crate::input::pack(0, [0x80; 4]), Ordering::Relaxed);
 	rac_engine::viewer::profile::init_from_env();
+	let window_shared = shared.clone();
+	let _bodies = field_owner::Run(&window_shared);
 	let mut app = App { gpu: None, gs, upload: Default::default(), shared, held: HashSet::new(), mouse: [false; 5], pace: Pace::new(), redraw: redraw::Redraw::new(hidden), mod_art: Default::default(), aspect, shots, hidden, view: None, world_on: false, frame_overlay: false, standalone: false, frozen: false, flight: Default::default(), pause: Default::default(), focused: false, grab: Default::default(), water: Default::default(), coll: None, field: 0, iso, movies: Default::default(), quitting: None, quit_done: false, note: None, pc: Default::default(), smooth: Default::default(), ui_pos: None, orb: Default::default() };
 	// The window plays the game's movies from here on (RAC3_MOVIES=0: never, movie.rs).
 	crate::movie::set_serviced(true);
@@ -892,6 +925,7 @@ pub fn run(gs: Arc<GsPipe>, shared: Arc<Shared>, shots: Option<crate::shots::Sho
 	};
 	#[cfg(not(windows))]
 	let r = el.run_app(&mut app).map_err(|e| e.to_string());
+	field_owner::pin(None);
 	rac_engine::viewer::framecsv::flush();
 	crate::movie::abort();
 	r

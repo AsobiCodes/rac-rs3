@@ -56,13 +56,27 @@ pub fn filter<S: Copy>(field: u64, w: &mut Vec<WorldTri>, boards: &mut Vec<Optio
 	if crate::weapon_fx::log_on() {
 		log(field, &own, w, boards);
 	}
+	let compact = rac_engine::devtune::f32("blast_walk", 0.) > 0.5;
 	for o in own.iter_mut().filter(|o| o.known.is_none()) {
-		o.known = Some(w.iter().filter(|t| dist(middle(t), o.pos) < REACH).map(|t| t.id).collect());
+		let mut ids: Vec<_> = w.iter().filter(|t| dist(middle(t), o.pos) < REACH).map(|t| t.id).collect();
+		if compact {
+			// Membership only. A single picture may own thousands of triangles.
+			ids.sort_unstable();
+			ids.dedup();
+		}
+		o.known = Some(ids);
 	}
 	let keep: Vec<bool> = w
 		.iter()
 		.zip(boards.iter())
 		.map(|(t, b)| {
+			if compact {
+				if b.is_some() || t.replace { return true; }
+				let centre = middle(t);
+				let range = if flat(t) { REACH } else { NEAR };
+				return !own.iter().any(|o| dist(centre, o.pos) < range
+					&& o.known.as_ref().is_some_and(|ids| !ids.contains(&t.id)));
+			}
 			let m = middle(t);
 			let ring = b.is_none() && !t.replace;
 			!(ring && own.iter().any(|o| dist(m, o.pos) < if flat(t) { REACH } else { NEAR } && o.known.as_ref().is_some_and(|k| !k.contains(&t.id))))

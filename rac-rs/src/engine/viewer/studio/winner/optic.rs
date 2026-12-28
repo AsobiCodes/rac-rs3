@@ -135,6 +135,9 @@ impl Cache {
             eprintln!("winner glass: family {family}, high-alpha panels {high}, {:.1} ms",begin.elapsed().as_secs_f64()*1000.);
         }
     }
+    pub(in crate::viewer) fn pane_slot(&self,texture:usize)->bool {
+        self.slots.iter().any(|&(slot,_)|slot==texture)
+    }
     pub(in crate::viewer) fn prepare(&mut self,d:&Device,enc:&mut CommandEncoder,u:&BindGroup,pg:&PropsGpu,
         s:&Scene,full:Extent3d,family:usize,enabled:bool,metal:&crate::viewer::MetalDraw){
         self.sheets.clear();

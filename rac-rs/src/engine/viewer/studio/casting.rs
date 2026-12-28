@@ -51,6 +51,7 @@ pub(super) fn form_file(base: &MobyClass) -> Option<(PathBuf, u64, bool)> {
 }
 impl Library {
 	pub fn read(root: &Path, grade: u32) -> Self {
+		super::ahead::gear::start(root, detail::equipment_tiers(grade));
 		let mut out = Self::default();
 		let dir = root.join("figures");
 		let small = grade < 3;
@@ -96,9 +97,9 @@ impl Library {
 	}
 }
 
-struct Hull {
-	samples: Vec<usize>,
-	faces: Vec<(u32, [u32; 3])>,
+pub(super) struct Hull {
+	pub(super) samples: Vec<usize>,
+	pub(super) faces: Vec<(u32, [u32; 3])>,
 }
 fn word(bytes: &mut &[u8]) -> Option<u32> {
 	let (h, rest) = bytes.split_at_checked(4)?;
@@ -106,12 +107,22 @@ fn word(bytes: &mut &[u8]) -> Option<u32> {
 	Some(u32::from_le_bytes(h.try_into().ok()?))
 }
 impl Hull {
-	fn read(path: &Path, points: usize, faces: usize) -> Option<Self> {
-		let size = crate::slim::size(path).ok()?;
-		if !(40..=8_388_608).contains(&size) {
-			return None;
-		}
-		let src = super::ahead::file(path).ok()?;
+	fn read(path: &Path, points: usize, faces: usize) -> Option<std::sync::Arc<Self>> {
+		let read = crate::viewer::profile::span("hull_read");
+		let src = if let Some(hull) = super::ahead::gear::hull(path, points, faces) {
+			// A verified stamp already includes the installed size. The
+			// original level and step shelves keep priority and accounting.
+			let Some(bytes) = super::ahead::take_hull(path) else { return Some(hull) };
+			bytes
+		} else {
+			super::ahead::file(path)?
+		};
+		drop(read);
+		let _parse = crate::viewer::profile::span("hull_parse");
+		Self::parse(&src, points, faces).map(std::sync::Arc::new)
+	}
+
+	pub(super) fn parse(src: &[u8], points: usize, faces: usize) -> Option<Self> {
 		let mut b = src.strip_prefix(b"SHADOW01")?;
 		let n = word(&mut b)? as usize;
 		if n > points || n < 3 || word(&mut b)? as usize != faces || b.len() != 4 * n + 12 * faces {
@@ -139,12 +150,13 @@ impl Hull {
 		})
 	}
 }
+#[derive(Clone)]
 struct Template {
 	/// Which body it is (for the log).
 	id: u64,
 	points: usize,
 	radius: f32,
-	hull: Hull,
+	hull: std::sync::Arc<Hull>,
 	/// [P83 OWN-PAGE] Its page has another layout than the PS2 mesh's.
 	own: bool,
 	/// [P83 PAGE-WAIT] Its pages are not decoded yet: the PS2 body is drawn meanwhile (`hold`).
@@ -168,6 +180,62 @@ pub struct Instance {
 	pub scale: f32,
 }
 impl Casting {
+	/// Only templates cross the thread boundary. Places and hysteresis stay live.
+	pub fn templates(&self) -> Self {
+		Self { shapes: self.shapes.clone(), ..Self::default() }
+	}
+
+	pub fn template_bytes(&self) -> usize {
+		self.shapes.capacity() * 256
+	}
+
+	pub fn forget_template(&mut self, alias: u32) { self.shapes.remove(&alias); }
+
+	pub fn swap_templates(&mut self, other: &mut Self) {
+		std::mem::swap(&mut self.shapes, &mut other.shapes);
+	}
+
+	/// Preview the same ranking without touching live places. A possible eviction
+	/// needs the actual idle history and goes through aim on the window.
+	pub fn preview(&mut self, live: &Self, level: usize, film: bool, eye: Option<[f32; 3]>,
+		anchor: [f32; 3], items: impl Iterator<Item = Instance>) -> bool {
+		self.near.clear();
+		if self.shapes.is_empty() { return true }
+		let Some(profile) = super::profile() else { return true };
+		if !profile.presets.get(&level).is_some_and(|p| p.family != 2 && !p.match_keys.is_empty()) {
+			return true;
+		}
+		let film = eye.is_some() && film && crate::devtune::f32("cast_film", 1.) > 0.5;
+		self.near.clone_from(&live.near);
+		let demand = self.demand(profile, film, eye, anchor, items);
+		self.near.clear();
+		let mut left = profile.forms.budget;
+		let maximum = profile.forms.maximum;
+		let mut used = live.places.used();
+		for (&alias, before) in &live.shapes {
+			let count = live.places.count(alias);
+			if let Some(next) = self.shapes.get(&alias) {
+				used = used.saturating_sub(count * before.points).saturating_add(count * next.points);
+			}
+		}
+		let mut copies = HashMap::<u32, usize>::new();
+		for (_, alias, id, far) in demand {
+			let n = self.shapes[&alias].points;
+			if n > left { continue }
+			left -= n;
+			let count = copies.entry(alias).or_default();
+			if *count >= live.places.count(alias) {
+				if far && used + n + maximum / 3 > maximum { continue }
+				used += n;
+				if used > maximum { return false }
+			}
+			*count += 1;
+			self.near.insert((alias, id));
+		}
+		true
+	}
+
+
 	/// The alias belongs exclusively to this pack. Reuse an existing model
 	/// only when its topology, joints and texture coordinates all match.
 	pub fn make(&mut self, alias: u32, base: &mut MobyClass) -> Option<MobyClass> {
@@ -191,6 +259,9 @@ impl Casting {
 		let &kind = lib.styles.get(&id)?;
 		let offset = 1152. + ((kind - 32) * 96) as f32;
 		let path = lib.form_path(id, base)?;
+		if crate::devtune::f32("face_probe", 0.) > 0.5 {
+			eprintln!("face_probe: candidate alias={alias:#x} key={id:016x} mesh={}", path.display());
+		}
         let (high, kept) = detail::shape(base, &path, id, offset)?;
         let own = kept < 0.5;
 		let points = high.mesh.positions.len();
@@ -356,6 +427,11 @@ impl Casting {
         self.shapes.get(&alias).is_some_and(|t| t.own)
     }
 
+	/// The loaded form's source geometry, including forms temporarily held for their pages.
+	pub fn form_key(&self, alias: u32) -> Option<u64> {
+		self.shapes.get(&alias).map(|t| t.id)
+	}
+
 	pub fn pending(&self, alias: u32) -> bool {
 		self.shapes.get(&alias).is_some_and(|t| t.wait || t.bare)
 	}
@@ -378,7 +454,7 @@ impl Casting {
 		if points.len() != form.points {
 			return false;
 		}
-		scene.sampled(points, &form.hull.samples, &form.hull.faces, origin, rows, scale);
+		scene.sampled_hull(points, &form.hull, origin, rows, scale);
 		true
 	}
 }

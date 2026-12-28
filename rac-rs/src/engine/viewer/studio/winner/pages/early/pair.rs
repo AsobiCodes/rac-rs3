@@ -1,5 +1,7 @@
 //! Prepare the first slot batch and the missing bank pages together.
-use super::{Key, Page, Source, Texture, make, pages, select};
+use super::{Key, Page, Source, make, pages, select};
+#[cfg(test)]
+use super::Texture;
 use crate::viewer::{framecsv, profile};
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -34,7 +36,7 @@ pub(in crate::viewer) struct Made {
 }
 
 impl<'a> Batch<'a> {
-	pub(in crate::viewer) fn new(want: &[Key], textures: &'a HashMap<u32, Texture>, wants: impl Fn(u32, bool) -> bool) -> Option<Self> {
+	pub(in crate::viewer) fn new(want: &[Key], textures: &'a impl crate::viewer::gpu::plan64::TextureSet, wants: impl Fn(u32, bool) -> bool) -> Option<Self> {
 		let generation = crate::serve::generation();
 		let sources = select(want, textures, wants);
 		(!sources.is_empty() && current(generation)).then_some(Self { sources, generation })
@@ -42,8 +44,12 @@ impl<'a> Batch<'a> {
 
 	fn build(&self) -> Made {
 		let generation = self.generation;
-		let items = self
-			.sources
+		if super::pixels::enabled("page_batch") && current(generation) {
+            let items = super::pixels::attempt(|| super::build(&self.sources, true)).unwrap_or_default();
+            return Made { items, generation };
+        }
+        let items = self
+            .sources
 			.par_iter()
 			.filter_map(|&(at, t)| {
 				if !current(generation) {
@@ -67,6 +73,15 @@ impl<'a> Batch<'a> {
 		if profile::on() {
 			a.report("tex_ready");
 			b.report("page_early");
+			if crate::devtune::f32("page_flight", 0.) > 0.5 {
+				// Logical input texels, counting each requested key once.
+				let requested = self.sources.iter().map(|(_, t)| t.rgba.len()).sum::<usize>();
+				let reused = result.1.items.iter()
+					.filter(|(_, p)| matches!(p.source.as_ref(), Some((_, super::Snapshot::Live(..)))))
+					.map(|(_, p)| p.size.0 * p.size.1).sum::<usize>();
+				profile::span_add("page_n_source", requested as f32 * 1e-3);
+				profile::span_add("page_n_flight", reused as f32 * 1e-3);
+			}
 			if !retry {
 				profile::span_add("tex_pair_join", end.duration_since(a.end).as_secs_f32() * 1000.);
 			}
@@ -128,12 +143,19 @@ thread_local! {
 	static STATS: RefCell<Stats> = RefCell::new(Stats::default());
 }
 
+pub(super) fn publish_extra(items: Vec<(Key, Page)>) {
+    if !items.is_empty() {
+        super::publish(items);
+        PUBLISHED.set(true);
+    }
+}
+
 impl Made {
 	pub(in crate::viewer) fn publish(self) {
 		if self.items.is_empty() || !current(self.generation) {
 			return;
 		}
-		pages().extend(self.items);
+		super::publish(self.items);
 		PUBLISHED.set(true);
 	}
 }
@@ -286,7 +308,7 @@ mod tests {
 		let (_, made) = batch.join(1, || 1);
 		assert!(!pages().contains_key(&at));
 		let page = &made.items[0].1;
-		let copy = |paired| Page { sum: page.sum, size: page.size, paired, sets: page.sets.clone() };
+		let copy = |paired| Page { source: page.source.clone(), sum: page.sum, size: page.size, paired, sets: page.sets.clone() };
 		let initial = copy(false);
 		let skipped = copy(true);
 		let changed = copy(true);

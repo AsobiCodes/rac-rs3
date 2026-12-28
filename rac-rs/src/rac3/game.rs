@@ -2,6 +2,7 @@
 //! of the window before each, the field's graphics jobs to the GS threads and its sound to the SPU2 mixer.
 
 use crate::shared::Shared;
+use crate::scene_draw::body64::{self, field_owner};
 use ee_oracle::Machine;
 use ee_oracle::gs::Job;
 use rac_engine::gsfull::crtc::Crtc;
@@ -153,7 +154,10 @@ impl Controls {
 		// The PC's own pad rules (save questions, map gate, pause) hold with a mod running too. A save question gets the pad before the
 		// scripts, the scripts before the menus; each script callback runs once a field.
 		let (mods, menu, mut seen) = (crate::mods_omni::mods_running(), rac_engine::ui::is_open(), None);
-		if mods { crate::omni_pc::sample(hidden); }
+		if mods {
+			crate::omni_pc::sample(hidden);
+			if hidden && let Some(feed) = &self.keyfeed { feed.publish(); }
+		}
 		let start = pb & 0x800 != 0;
 		if start && !mods { crate::host_screens::pause_press(field+1); }
 		let blocked = crate::pc_save::input(&mut pb);
@@ -246,8 +250,31 @@ impl Drop for FormRun {
 	}
 }
 
+fn replay_pacing(r: &Run, hidden: bool) -> (bool, u64) {
+	// Speed tests: RAC3_FAST=1 runs the fields without the 50 / 60 a second pacing.
+	let fast = std::env::var_os("RAC3_FAST").is_some();
+	// Only the unscored prefix of a hidden scripted replay. Keep the
+	// same control samples, emulated fields, clock and state transitions.
+	let prefix = if hidden && r.state.is_some() && std::env::var_os("RAC3_PAD").is_some() && !fast {
+		rac_engine::devtune::f32("prefix_fast", 0.).clamp(0., 100000.) as u64
+	} else { 0 };
+	(fast, prefix)
+}
+
+fn pace_field(next: &mut Instant, field: u64, fast: bool, prefix: u64) {
+	if prefix > 0 && field == prefix {
+		*next = Instant::now();
+		eprintln!("script: normal pacing from field {field}");
+	}
+	if !fast && field >= prefix {
+		crate::load_pace::pace(next, field, field_time());
+	}
+}
+
 fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
+	let (_body_report, bodies) = (rac_engine::viewer::gpu::plan64::why::begin(), field_owner::Run(shared));
 	let mut forms = FormRun::begin();
+	let _awake = rac_engine::disc_awake::start(std::path::Path::new(&r.iso));
 	crate::split_view::boot();
 	let Some((mut m, rx)) = start(r) else {return};
 	let sh = shared.clone();
@@ -263,8 +290,7 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 	eprintln!("rac3: renderer ready before first field");
 	if r.state.is_some() && !crate::level_gate::resumed(&mut m, shared) { return; } // [P84 GATE]
 	let (mut next, t0) = (Instant::now(), Instant::now());
-	// Speed tests: RAC3_FAST=1 runs the fields without the 50 / 60 a second pacing.
-	let fast = std::env::var_os("RAC3_FAST").is_some();
+	let (fast, prefix) = replay_pacing(r, hidden);
 	let beat = crate::hang_phase::start(); // [b76 SY] step marker + stall monitor (log only)
 	let (mut field, mut last, mut qsave) = (rac_engine::serve::run_base(), r.fields, crate::states::SaveGate::default());
 	let (mut unwind_wait, mut travel) = (0u32, crate::travel::Travel::from_env());
@@ -278,15 +304,16 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 	let jobs_in = crate::native_hud::Jobs::new(rx);
 	while !shared.quit.load(Ordering::Relaxed) && (last == 0 || field < last || crate::serve::more(field, &mut last, &mut controls, r, shared)) {
 		forms.check();
+		if body64::enabled() && field_owner::ending(shared) { field_owner::stop(shared, true); }
 		crate::held_field::feed(field);
 		// Held (Debug mode, P). Not while a save is asked for: it is made at the end of a field that counts (F5, a lost graphics card).
 		let again = !shared.quit_req.load(Ordering::Relaxed) && !shared.save_req.load(Ordering::Relaxed) && !qsave.waiting() && crate::director::wait();
 		if !again { still.over(&mut m); }
-		else if !still.again(&m, shared.emu.load(Ordering::Relaxed)) { std::thread::sleep(Duration::from_millis(4)); next=Instant::now(); continue; }
+		else if !still.again(&m, shared.emu.load(Ordering::Relaxed) || crate::director::console_only()) { std::thread::sleep(Duration::from_millis(4)); next=Instant::now(); continue; }
 		if again && let Err(e) = still.build(&mut m, field, &jobs_in, tracker.as_ref(), shared) { eprintln!("rac3-play: held field {field}: {e}"); break; }
 		crate::hang_phase::PHASE.set(crate::hang_phase::PRE); // [b76 SY]
 		let tick = rac_engine::diag::on().then(Instant::now);
-		let ps2 = crate::ps2_view::field(shared, field + 1); // F1, before the retail UI's lock of this field
+		let ps2 = crate::ps2_view::field(shared, field + 1, &m.cpu.mem.ram); // F1, before the retail UI's lock of this field
 		let held = crate::ps2_view::hold(field + 1);
 		if held { r.gs.hold_picture(field + 1); }
 		crate::split_view::field(&r.gs, shared, field + 1, ps2 || held); // F10
@@ -335,12 +362,7 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 		beat.field(field);
 		shared.field.store(field, Ordering::Relaxed);
 		let ready = tracker.as_mut().is_some_and(|t| t.track(field, if again { still.ram() } else { &m.cpu.mem.ram }, m.cpu.g(28) as u32, shared));
-		if again { let _ = rac_engine::spumix::drain(&mut m); }
-		else if let Some(a) = audio.as_mut() {
-			let b = crate::nm1_hush::hushed(rac_engine::spumix::drain(&mut m)); // [b33 NM1] retail's bank sounds dropped under a native page
-			rac_engine::spumix::field(a, b); // [b159 R4-2] attach + push, shared by every pack
-			crate::nm1_hush::bank::drain(&m, a); // R3 menu samples from the loaded 989snd bank
-		}
+		field_audio(again, &mut m, audio.as_mut());
 		// The compiled frames of the game thread are unwound every few fields, only while it waits for the vblank (unwind.rs).
 		let (due, now) = crate::unwind::step(unwind_wait, field as u32, m.cpu.pc == m.cpu.vblank_pc);
 		unwind_wait = due;
@@ -373,7 +395,8 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
             crate::native_hud::entry_hud(&m.cpu.mem.ram, field);
         }
 		shared.aim.route_opening(field, &mut jobs, overlay, opening);
-        rac_engine::gsfull::gs::lash_descriptors(field, &m.cpu.mem.ram);
+        let lash = tracker.as_ref().and_then(|t| t.lash_descriptors(field));
+        rac_engine::gsfull::gs::lash_descriptors(field, &m.cpu.mem.ram, lash);
 		if crate::movie_skin::torn(field) { jobs.clear(); }
 		let fi = FieldIn { field, jobs, crtc: Crtc::from_regs(&m.cpu.mem.gs), overlay, grab, space: false };
 		// The counter before m.frame() belongs to the previous picture. Use the actual queued field,
@@ -388,13 +411,21 @@ fn run(r: &Run, tx: SyncSender<FieldIn>, shared: &Arc<Shared>) {
 			break;
 		}
 		if stop_after(field, shared, &mut quit_gate, &m) { break; }
-		if again { still.back(&mut m, ps2); }
-		if !fast {
-			crate::load_pace::pace(&mut next, field, field_time());
-		}
+		if again { still.back(&mut m, ps2 || crate::director::console_only()); }
+		pace_field(&mut next, field, fast, prefix);
 	}
+	drop(bodies);
 	drop(forms);
 	finish_run(r, &m, log, field, t0, longest);
+}
+
+fn field_audio(again: bool, m: &mut Machine, audio: Option<&mut rac_engine::audio::Audio>) {
+	if again { let _ = rac_engine::spumix::drain(m); }
+	else if let Some(a) = audio {
+		let b = crate::nm1_hush::hushed(rac_engine::spumix::drain(m));
+		rac_engine::spumix::field(a, b);
+		crate::nm1_hush::bank::drain(m, a);
+	}
 }
 
 fn finish_run(r: &Run, m: &Machine, log: bool, field: u64, t0: Instant, longest: (f64, u64)) {
@@ -449,7 +480,7 @@ fn capture_wait() -> Duration {
 
 fn stop_after(field: u64, shared: &Arc<Shared>, quit_gate: &mut crate::quit::QuitGate, m: &Machine) -> bool {
 	// [R3Q] RAC3_QLOAD_AT: the quick load of F9 (a restart from quick.r3s); this process then ends like a closed window.
-	if crate::states::load_at() == Some(field) && crate::states::restart_into_quick(&shared.field) {
+	if crate::states::load_at() == Some(field) && field_owner::restart(shared) {
 		crate::movie::abort();
 		shared.quit.store(true, Ordering::Relaxed);
 		return true;

@@ -1,9 +1,12 @@
 //! Inject after backend specialisation and before the bindless rewrite. Only the optional profile
 //! supplies the material functions. The game's alternate passes retain their own discard and depth tests.
 mod specialize;
+mod dome;
+mod anchor;
 mod meter;
 mod ordered_depth;
 mod gas;
+mod embers;
 fn source(file: &str) -> Option<String> {
 	let dir = &super::profile()?.dir;
 	// [P83 INSTALL] `RAC_STUDIO_SKY=low`: the general sky (`sky_low.wgsl`, `film_low.wgsl`) of the lower cloud rows, in the same folder.
@@ -80,6 +83,7 @@ pub(in crate::viewer) fn level_source(device: &wgpu::Device, mut s: String) -> S
 		"if (st_active() && lit_by_fire && i.c.a >= 0.0) {return st_actor(i,c,gn);}\n\t",
 	);
 	if let Some(sky) = source("sky.wgsl") {
+		let sky=dome::adapt(sky,&code);
 		// Use the original sky direction for atmospheric scattering. A separate HUD
 		// entry draws sprites in clip coordinates and must never get the sky grade.
 		insert(&mut s,"@vertex fn vs_sky(","o.pos =", "o.w = p;\n\t");
@@ -92,7 +96,7 @@ pub(in crate::viewer) fn level_source(device: &wgpu::Device, mut s: String) -> S
 		s.push('\n');
 		s.push_str(&sky);
 	}
-	if let Some(effect) = source("particles.wgsl").map(gas::own_picture) {
+	if let Some(effect) = source("particles.wgsl").map(embers::adapt).map(gas::own_picture) {
 		// Native additive glows keep the game's motion, depth and blend. Their falloff
 		// can be art directed separately from the opaque material and from the HUD.
 		let target = "var c = textureSample(tex, samp, i.uv) * i.c;";
@@ -122,6 +126,7 @@ pub(in crate::viewer) fn level_source(device: &wgpu::Device, mut s: String) -> S
 			}
 		}
 	}
+    embers::entries(&mut s);
     finish_scene(device,s,code)
 }
 /// The captured layers that are surfaces of the scene take the scene's own air by their distance (part_soft.wgsl `layer_haze`).
@@ -236,6 +241,7 @@ fn finish_scene(device:&wgpu::Device, mut s:String, code:String)->String{
             "if(i.style==0u && i.c.a< -1.5 && shrub_alpha(i,c)==0.){return vec3f(0.);}\n");
     }
     if super::subject_z(device){s.push_str(include_str!("subject_z.wgsl"));}
+    specialize::forward_budget::adapt(&mut s);
     ordered_depth::ordered(device,s)
 }
 

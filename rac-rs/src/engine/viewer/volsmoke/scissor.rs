@@ -92,15 +92,50 @@ fn vol_rect(cam: &[[f32; 4]; 4], grid: (u32, u32), cap: f32, v: &Vol) -> Result<
 
 /// The march boxes of `vols` (one per volume that can be hit), or None = the whole grid.
 pub(super) fn march_rects(cam: &[[f32; 4]; 4], grid: (u32, u32), cap: f32, vols: &[Vol]) -> Option<Vec<Rect>> {
+	project(cam, grid, cap, vols, &mut [])
+}
+
+// One bit per source in original order, before merging overlapping scissor
+// boxes. An unbounded source covers all tiles but does not stop projection
+// of the others. The pass still uses the original full-screen fallback.
+pub(super) const TILE: u32 = 16;
+
+pub(super) fn project(cam: &[[f32; 4]; 4], grid: (u32, u32), cap: f32, vols: &[Vol], masks: &mut [[u32; 2]]) -> Option<Vec<Rect>> {
+	let pitch = grid.0.div_ceil(TILE);
 	let mut out = Vec::with_capacity(vols.len());
-	for v in vols.iter().take(64) {
-		match vol_rect(cam, grid, cap, v) {
-			Err(()) => return None,
-			Ok(Some(r)) => out.push(r),
+	let mut full = false;
+	let mut everywhere = [0u32; 2];
+	let valid = cap.is_finite() && cam.iter().flatten().all(|x| x.is_finite());
+	for (i, v) in vols.iter().take(64).enumerate() {
+		let word = i / 32;
+		let bit = 1u32 << (i % 32);
+		let bounds = vol_rect(cam, grid, cap, v);
+		if !valid || !v.mo[3].is_finite() || bounds.is_err() {
+			everywhere[word] |= bit;
+		}
+		match bounds {
+			Err(()) if masks.is_empty() => return None,
+			Err(()) => full = true,
 			Ok(None) => {}
+			Ok(Some(r)) => {
+				out.push(r);
+				if masks.is_empty() { continue; }
+				for y in r[1] / TILE..r[3].div_ceil(TILE) {
+					let row = y * pitch;
+					for m in &mut masks[(row + r[0] / TILE) as usize..(row + r[2].div_ceil(TILE)) as usize] {
+						m[word] |= bit;
+					}
+				}
+			}
 		}
 	}
-	Some(out)
+	if everywhere != [0, 0] {
+		for m in masks {
+			m[0] |= everywhere[0];
+			m[1] |= everywhere[1];
+		}
+	}
+	(!full).then_some(out)
 }
 
 fn union(a: Rect, b: Rect) -> Rect {

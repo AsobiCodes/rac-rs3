@@ -53,6 +53,10 @@ impl Drop for Stop {
 struct Job(std::thread::JoinHandle<Texture>, Stop);
 
 fn start(t: Texture) -> Option<Job> {
+	launch(move || t)
+}
+
+fn launch(source: impl FnOnce() -> Texture + Send + std::panic::UnwindSafe + 'static) -> Option<Job> {
 	let mark = Arc::new(AtomicBool::new(false));
 	let stop = mark.clone();
 	let none = || Texture { w: 0, h: 0, rgba: Vec::new() };
@@ -65,7 +69,7 @@ fn start(t: Texture) -> Option<Job> {
 		}
 		*busy += 1;
 		drop(busy);
-		let t = std::panic::catch_unwind(move || smooth(t, &stop));
+		let t = std::panic::catch_unwind(move || smooth(source(), &stop));
 		*BUSY.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
 		BUSY.1.notify_all();
 		t.unwrap_or_else(|_| none())
@@ -75,29 +79,51 @@ fn start(t: Texture) -> Option<Job> {
 fn copy(t: &Texture) -> Texture {
 	Texture { w: t.w, h: t.h, rgba: t.rgba.clone() }
 }
+/// A calm page polls its own slot even when the unsmoothed picture was
+/// just installed. Use that copy only after matching every source byte.
+fn shared(k: u32, tex: &rac_engine::viewer::gpu::plan64::Images, old: Option<u32>) -> Result<Arc<Texture>, Repl> {
+	let name = rac_engine::texpack::prepared::moby_name(k).ok_or(Repl::None)?;
+	let previous = old.and_then(|key| tex.get(&key).map(|t| (key, t)));
+	rac_engine::gsfull::layer_repl::shared_named(&name, tex.handle(&k), previous)
+}
+
 /// One field of a page that is being smoothed. The finished page, and whether nothing more comes.
-pub(super) fn follow(p: &Page, c: &mut Calming, tex: &HashMap<u32, Texture>) -> (Option<Texture>, bool) {
+pub(super) fn follow(p: &Page, c: &mut Calming, tex: &rac_engine::viewer::gpu::plan64::Images) -> (Option<Arc<Texture>>, bool) {
 	if !c.last {
-		match p.from.page(Set::Calm) {
-			Some(Repl::Pending) => {}
-			Some(Repl::Done(mut t)) => {
-				if let Some(old) = tex.get(&p.key) {
-					rac_engine::texpack::veil::keep(p.key, old, &mut t); // the game's own texels until now
+		let next = if let From::Level(k) = p.from && rac_engine::devtune::f32("paint_live", 0.) > 0.5 {
+			shared(k, tex, Some(p.key))
+		} else {
+			match p.from.page(Set::Calm) {
+				Some(Repl::Done(mut t)) => {
+					if let Some(old) = tex.get(&p.key) {
+						rac_engine::texpack::veil::keep(p.key, old, &mut t);
+					}
+					Ok(Arc::new(t))
 				}
+				state => Err(state.unwrap_or(Repl::None)),
+			}
+		};
+		match next {
+			Err(Repl::Pending) => {}
+			Ok(t) => {
 				if as_it_is(&t) {
 					c.job = None;
 					return (Some(t), true);
 				}
-				(c.job, c.last) = (start(t), true);
+				let job = match Arc::try_unwrap(t) {
+					Ok(t) => start(t),
+					Err(t) => launch(move || copy(&t)),
+				};
+				(c.job, c.last) = (job, true);
 			}
-			None | Some(_) => c.last = true,
+			Err(_) => c.last = true,
 		}
 	}
 	if c.job.as_ref().is_some_and(|j| !j.0.is_finished()) {
 		return (None, false);
 	}
 	let page = c.job.take().and_then(|Job(j, _stop)| j.join().ok()).filter(|t| !t.rgba.is_empty());
-	(page, c.last)
+	(page.map(Arc::new), c.last)
 }
 
 /// Smooths what differs little from its surroundings; the picture repeats at its edges.
@@ -145,7 +171,31 @@ fn smooth(mut t: Texture, stop: &AtomicBool) -> Texture {
 
 impl Plain {
 	/// For the detailed mesh of the body `id` after `give`: pages that `give` has set stay.
-	pub fn give_calm(&mut self, id: u64, mesh: &mut Mesh, gs: &HashMap<u32, u64>, level: impl Fn(u32) -> Option<Texture>, tex: &mut HashMap<u32, Texture>) {
+	pub fn give_calm(&mut self, id: u64, mesh: &mut Mesh, gs: &HashMap<u32, u64>, level: impl Fn(u32) -> Option<Texture>, tex: &mut rac_engine::viewer::gpu::plan64::Images) {
+		let _span = rac_engine::viewer::profile::span("body_calm");
+		if super::quick::on() {
+			if rac_engine::devtune::f32("calm_pages", 1.) < 0.5 { return; }
+			let mut count = 0;
+			for &(material, f) in &mesh.faces {
+				if (material & KEY_MASK) >> 16 == GROUP { return; }
+				count += usize::from(on_page(mesh, &f));
+			}
+			if count * 20 < mesh.faces.len() || (mesh.faces.len() - count) * 5 < mesh.faces.len() { return; }
+			let mut own = super::quick::Remap::default();
+			for i in 0..mesh.faces.len() {
+				let (material, f) = mesh.faces[i];
+				if !on_page(mesh, &f) { continue; }
+				let k = material & KEY_MASK;
+				if let Some(n) = own.get(k, || {
+					if gs.contains_key(&k) { None } else { self.calm_key(k, &level, tex) }
+				}) {
+					mesh.faces[i].0 = material & 0xf << 24 | n;
+				}
+			}
+			let n = own.assigned();
+			if n > 0 { eprintln!("studio: body {id:016x}: new parts beside the game's picture, {n} pages smoothed for it"); }
+			return;
+		}
 		if rac_engine::devtune::f32("calm_pages", 1.) < 0.5 || !mixed(mesh) || mesh.faces.iter().any(|f| (f.0 & KEY_MASK) >> 16 == GROUP) {
 			return;
 		}
@@ -166,7 +216,7 @@ impl Plain {
 		}
 	}
 
-	fn calm_key(&mut self, k: u32, level: &impl Fn(u32) -> Option<Texture>, tex: &mut HashMap<u32, Texture>) -> Option<u32> {
+	fn calm_key(&mut self, k: u32, level: &impl Fn(u32) -> Option<Texture>, tex: &mut rac_engine::viewer::gpu::plan64::Images) -> Option<u32> {
 		if let Some(p) = self.pages.get(&(Set::Calm, k)) {
 			return Some(p.key);
 		}
@@ -174,23 +224,45 @@ impl Plain {
 			return None; // drawn anew for a detailed body: not the game's picture
 		}
 		let from = From::Level(k);
-		let (page, done) = match from.page(Set::Calm) {
-			Some(Repl::Done(t)) => (t, true),
-			Some(Repl::Pending) => (level(k)?, false),
-			_ => (level(k)?, true),
+		let live = self.private_body.is_none() && rac_engine::devtune::f32("paint_live", 0.) > 0.5;
+		let next = if live {
+			shared(k, tex, None)
+		} else {
+			match from.page(Set::Calm) {
+				Some(Repl::Done(t)) => Ok(Arc::new(t)),
+				state => Err(state.unwrap_or(Repl::None)),
+			}
+		};
+		let (page, done) = match next {
+			Ok(t) => (t, true),
+			Err(Repl::Pending) => (Arc::new(level(k)?), false),
+			Err(_) => (Arc::new(level(k)?), true),
 		};
 		let key = GROUP << 16 | (self.pages.len() as u32 + 1).min(0xffff);
-		let ahead = rac_engine::devtune::f32("calm_ahead", 1.) > 0.5;
+		let ahead = self.private_body.is_none() && rac_engine::devtune::f32("calm_ahead", 1.) > 0.5;
 		let bare = as_it_is(&page);
-		let job = if ahead && !bare { start(copy(&page)) } else { None };
+		let (job, page) = if ahead && !bare && super::quick::on() {
+			// Publish the original immediately. The existing worker copies
+			// pixels only after it has a smoothing slot, never while waiting.
+			let read = page.clone();
+			(launch(move || copy(&read)), page)
+		} else {
+			let job = if ahead && !bare { start(copy(&page)) } else { None };
+			(job, page)
+		};
 		// Nothing to smooth: finished, or only the packs' page is waited for.
 		if job.is_some() || ahead && bare && !done {
 			self.calming.insert(key, Calming { job, last: done });
-			tex.insert(key, page);
+			tex.share(key, page);
 			self.pages.insert((Set::Calm, k), Page { key, from, set: Set::Calm, turn: Turn::new(false, false, None), name: None, worn: true });
 			return Some(key);
 		}
-		tex.insert(key, calm(page));
+		if live && bare {
+			tex.share(key, page);
+		} else {
+			let page = Arc::try_unwrap(page).unwrap_or_else(|p| copy(&p));
+			tex.insert(key, calm(page));
+		}
 		self.pages.insert((Set::Calm, k), Page { key, from, set: Set::Calm, turn: Turn::new(done, false, None), name: None, worn: true });
 		Some(key)
 	}

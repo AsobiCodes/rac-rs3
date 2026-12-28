@@ -6,23 +6,52 @@
 
 use super::clip::PropFace;
 use super::props_append::{class_prop_faces, faces_at, meshes_known};
+use super::props_replace::patch;
 use super::*;
 
 /// What a retexture changes in the props layout.
 pub(super) struct Retex {
 	pub(super) draws: Vec<Draw>,
 	pub(super) slot_runs: Vec<Vec<(u32, u32, u32)>>,
+	/// Full layout unless patch is present, then only its fresh runs.
 	pub(super) indices: Vec<u32>,
+	patch: Option<patch::Patch>,
 	/// The clippable faces of every slot whose class is in `changed` (slot, faces).
 	pub(super) faces: Vec<(usize, Vec<PropFace>)>,
 }
 
 /// The layout for the slot order `order` with the class faces `cf` (already holding the new keys of `changed`).
 pub(super) fn retexture(cf: &HashMap<u32, ClassFaces>, tex_slots: &HashMap<u32, usize>, classes: &[u32], ranges: &[std::ops::Range<usize>], order: &[usize], changed: &[u32]) -> Retex {
-	let (draws, slot_runs, indices) = prop_layout(cf, tex_slots, classes, ranges, order);
+	retexture_with(cf, tex_slots, classes, ranges, order, changed, None)
+}
+
+pub(super) fn retexture_with(cf: &HashMap<u32, ClassFaces>, tex_slots: &HashMap<u32, usize>, classes: &[u32], ranges: &[std::ops::Range<usize>], order: &[usize], changed: &[u32], scene: Option<&Scene>) -> Retex {
+	let update = scene.filter(|_| crate::devtune::f32("ap_patch", 0.) > 0.5)
+		.and_then(|s| patch::layout(s, classes, ranges, changed));
+	let (draws, slot_runs, indices, patch) = if let Some((draws, runs, indices, patch)) = update {
+		(draws, runs, indices, Some(patch))
+	} else {
+		let _fallback = super::profile::span("ap_full_layout");
+		let (draws, runs, indices) = prop_layout(cf, tex_slots, classes, ranges, order);
+		(draws, runs, indices, None)
+	};
 	let templates: HashMap<u32, Vec<PropFace>> = changed.iter().map(|&c| (c, class_prop_faces(&cf[&c], tex_slots))).collect();
 	let faces = classes.iter().enumerate().filter_map(|(s, c)| templates.get(c).map(|t| (s, faces_at(ranges[s].start as u32, t)))).collect();
-	Retex { draws, slot_runs, indices, faces }
+	Retex { draws, slot_runs, indices, faces, patch }
+}
+
+impl Retex {
+	pub(super) fn index_bytes(&self) -> usize {
+		self.patch.as_ref().map_or(self.indices.len(), |p| p.total as usize) * 4
+	}
+
+	pub(super) fn upload(&self, device: &wgpu::Device, queue: &GatedQueue, scene: &mut Scene) {
+		if let Some(patch) = &self.patch {
+			patch.upload(device, queue, scene, &self.indices);
+		} else {
+			queue.write_buffer(&scene.props.ibuf, 0, bytemuck::cast_slice(&self.indices));
+		}
+	}
 }
 
 impl Gpu {
@@ -52,8 +81,8 @@ impl Gpu {
 		for (&c, m) in changed.iter().zip(&meshes) {
 			scene.class_faces.insert(c, ClassFaces::of(m));
 		}
-		let r = retexture(&scene.class_faces, &scene.tex_slots, &scene.props_class, &scene.props_ranges, &scene.props_order, &changed);
-		if r.indices.len() * 4 > scene.props.ibuf.size() as usize {
+		let r = retexture_with(&scene.class_faces, &scene.tex_slots, &scene.props_class, &scene.props_ranges, &scene.props_order, &changed, Some(scene));
+		if r.index_bytes() > scene.props.ibuf.size() as usize {
 			for (&c, o) in changed.iter().zip(old) {
 				match o {
 					Some(o) => scene.class_faces.insert(c, o),
@@ -62,7 +91,7 @@ impl Gpu {
 			}
 			return false;
 		}
-		queue.write_buffer(&scene.props.ibuf, 0, bytemuck::cast_slice(&r.indices));
+		r.upload(&self.device, queue, scene);
 		scene.props.draws = r.draws;
 		scene.slot_runs = r.slot_runs;
 		for (s, f) in r.faces {
@@ -79,6 +108,7 @@ impl Gpu {
 		scene.clip_masked = Vec::new();
 		scene.clip_view = None;
 		scene.clip_queue = Vec::new();
+		plan64::body_install::legacy_changed();
 		true
 	}
 }

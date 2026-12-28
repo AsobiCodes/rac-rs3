@@ -36,6 +36,7 @@ pub(super) mod receivers;
 mod setup; pub(crate) use setup::configure_surface; // [PC] fgen/present.rs: wgpu's surface configured as always
 pub mod renderer;
 pub mod arrival;
+pub mod plan64;
 pub(in crate::viewer) mod again; // test server only
 mod device_plan; // [PC] v0.5.2 (#98): the device ladder (features / limits that degrade)
 mod dlss_vk; // [PC] DLSS: the window's Vulkan instance / device with NGX's extensions (upscale/dlss.rs)
@@ -49,6 +50,7 @@ pub(in crate::viewer) mod repl_upload;
 pub(in crate::viewer) mod split_orig;
 mod scene_build;
 mod props_layout;
+mod index_window;
 mod props_append;
 mod props_retex;
 mod props_reshape; // [b51 G2]
@@ -61,6 +63,10 @@ pub(in crate::viewer) mod moby_add;
 pub(in crate::viewer) mod moby_fire;
 mod props_set;
 mod pack_feed;
+mod refresh;
+pub use refresh::{Replacement, repair_alpha};
+pub(crate) mod pixels;
+pub(crate) mod slot_pixels;
 mod tex_ready; // a new texture slot's values, many beside each other
 pub(in crate::viewer) mod ov_depth;
 pub mod menu_art_anim;
@@ -78,6 +84,7 @@ pub mod menu_model; // [b37 WX2] a pack's menu model (R&C3 vendor weapon), defau
 pub mod glass;
 pub mod soft_sheet;
 mod metal;
+pub(in crate::viewer) mod metal_reuse;
 mod lighting;
 mod culling;
 mod tie_rewrite;

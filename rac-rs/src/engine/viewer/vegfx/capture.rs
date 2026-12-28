@@ -12,7 +12,7 @@ pub(super) struct Capture {
 }
 
 impl Gpu {
-    pub fn planting_field(&mut self, field: u64, textures: &HashMap<u32, Texture>) {
+    pub fn planting_field(&mut self, field: u64, textures: &impl crate::viewer::gpu::plan64::TextureSet) {
         if let Some(c) = self.veg.capture.as_mut() {
             c.field = field;
             if field == c.target && !c.done {

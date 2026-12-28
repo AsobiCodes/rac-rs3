@@ -22,6 +22,8 @@ const P_GOD: u32 = 1;
 const P_AMMO: u32 = 2;
 const P_BOLTS: u32 = 4;
 const P_HIDE: u32 = 8;
+// Window already applied F4. The next field still records debug use.
+const P_HIDE_APPLIED: u32 = 16;
 /// Test feed only: the weapon in hand gets the experience its next level needs.
 const P_LEVEL: u32 = 1 << 16;
 
@@ -54,7 +56,14 @@ pub(crate) fn key(k: KeyCode) -> bool {
 	if !on() {
 		return false;
 	}
-	PENDING.fetch_or(bit, Ordering::SeqCst);
+	if bit == P_HIDE && clean_f4() {
+		// In a frozen scene there may be no next field until P is pressed.
+		let h = !HIDE.fetch_xor(true, Ordering::Relaxed);
+		eprintln!("rac3-debug: hide HUD {h}");
+		PENDING.fetch_or(P_HIDE_APPLIED, Ordering::SeqCst);
+	} else {
+		PENDING.fetch_or(bit, Ordering::SeqCst);
+	}
 	true
 }
 
@@ -87,6 +96,15 @@ pub fn title_suffix() -> String {
 /// The HUD is hidden (Debug mode On, F4): the render thread strips the HUD quads in gameplay.
 pub fn hidden() -> bool {
 	HIDE.load(Ordering::Relaxed) && on()
+}
+
+fn clean_f4() -> bool {
+	rac_engine::devtune::f32("clean_f4", 0.) > 0.5
+}
+
+/// Suppress debug text without toggling the separate Shift+F10 preference.
+pub(crate) fn hide_debug_text() -> bool {
+	hidden() && clean_f4()
 }
 
 pub(crate) fn rd(ram: &[u8], a: usize) -> i32 {
@@ -161,8 +179,7 @@ pub(crate) fn field(ram: &mut [u8], field: u64) -> bool {
 		eprintln!("rac3-debug: infinite ammo {}", s.ammo);
 	}
 	if bits & P_HIDE != 0 {
-		let h = !HIDE.load(Ordering::Relaxed);
-		HIDE.store(h, Ordering::Relaxed);
+		let h = !HIDE.fetch_xor(true, Ordering::Relaxed);
 		eprintln!("rac3-debug: hide HUD {h}");
 	}
 	if bits & P_BOLTS != 0 {

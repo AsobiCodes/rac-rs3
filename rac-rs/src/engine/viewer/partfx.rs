@@ -12,6 +12,7 @@
 //! before.
 
 use super::*;
+use super::gpu::layer_fx::LightInput;
 
 /// Soft fade distance (world units) and glow gain.
 const FADE: f32 = 0.6;
@@ -31,6 +32,10 @@ const FX_FLOOR: f32 = 0.15;
 const FX_REACH: (f32, f32, f32) = (3.0, 1.4, 10.0);
 /// How much the effect lights brighten the alpha-blended smoke (grey texels; coloured flame texels barely move).
 const SMOKE: f32 = 1.2;
+
+pub(super) fn walk() -> bool {
+	crate::devtune::f32("fx_walk", 0.) > 0.5
+}
 
 /// The frame's effect lights: per light (position, reach), (rgb, 0); `n` in use.
 #[derive(Clone, Copy, Default)]
@@ -74,6 +79,10 @@ pub(super) fn tint_of(t: &Texture) -> [f32; 3] {
 /// and spark textures carry the hue, their vertex colours are mostly grey). A quad weighs its alpha x area; a light takes the weighted mean position and hue, brightness
 /// `FX_GAIN` x sqrt(sum of weight x luminance) (capped, faded out below `FX_FLOOR`..2 x `FX_FLOOR`) and reach `FX_REACH.0 + FX_REACH.1` x sqrt(sum of weights), at most `FX_REACH.2`.
 pub(super) fn lights<'a>(quads: impl Iterator<Item = (u32, &'a [Vertex])>, tints: &HashMap<u32, [f32; 3]>, eye: [f32; 3], max: usize) -> FxLights {
+	lights_with(quads, &BTreeMap::new(), |key| tints.get(&key).copied(), eye, max)
+}
+
+pub(super) fn lights_with<'a>(quads: impl Iterator<Item = (u32, &'a [Vertex])>, inputs: &BTreeMap<u32, Vec<LightInput>>, lookup: impl Fn(u32) -> Option<[f32; 3]>, eye: [f32; 3], max: usize) -> FxLights {
 	struct E {
 		p: [f32; 3],
 		c: [f32; 3],
@@ -82,22 +91,35 @@ pub(super) fn lights<'a>(quads: impl Iterator<Item = (u32, &'a [Vertex])>, tints
 	let mut es: Vec<E> = Vec::new();
 	let soft = crate::view_cull::on();
 	let end = if soft { FX_OUT.1 } else { FX_FAR };
+	let tint_for = |key: u32| lookup(key & !((crate::prims::FX_CLAMP | crate::prims::FX_NOMIP) as u32)).unwrap_or([0.4; 3]);
+	let visibility = |p: [f32; 3]| {
+		let away = (0..3).map(|k| (p[k] - eye[k]) * (p[k] - eye[k])).sum::<f32>();
+		if away > end * end { return None; }
+		Some(if soft { ((FX_OUT.1 - away.sqrt()) / (FX_OUT.1 - FX_OUT.0)).clamp(0.0, 1.0) } else { 1.0 })
+	};
+	let mut emit = |p: [f32; 3], area: f32, col: [f32; 4], tint: [f32; 3], stay: f32| {
+		let w = col[3].max(0.0) * area * stay * stay;
+		let c = std::array::from_fn(|k| col[k].max(0.0) * tint[k]);
+		if w * (c[0] + c[1] + c[2]) > 1e-4 {
+			es.push(E { p, c, w });
+		}
+	};
+	// Pool vertices always come first. The captured layers follow in key
+	// order, either at the end of quads or in inputs, never in both.
 	for (key, verts) in quads {
-		let tint = tints.get(&(key & !((crate::prims::FX_CLAMP | crate::prims::FX_NOMIP) as u32))).copied().unwrap_or([0.4; 3]);
+		let tint = tint_for(key);
 		for q in verts.chunks_exact(4) {
-			let p = std::array::from_fn(|k| (q[0].pos[k] + q[1].pos[k] + q[2].pos[k] + q[3].pos[k]) * 0.25);
-			let away = (0..3).map(|k| (p[k] - eye[k]) * (p[k] - eye[k])).sum::<f32>();
-			if away > end * end {
-				continue;
+			let p = LightInput::center(q);
+			if let Some(stay) = visibility(p) {
+				emit(p, LightInput::area(q), q[0].colour, tint, stay);
 			}
-			let stay = if soft { ((FX_OUT.1 - away.sqrt()) / (FX_OUT.1 - FX_OUT.0)).clamp(0.0, 1.0) } else { 1.0 };
-			let d2 = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]) * (a[k] - b[k])).sum::<f32>();
-			let area = (d2(q[0].pos, q[2].pos) * d2(q[1].pos, q[3].pos)).sqrt() * 0.5;
-			let col = q[0].colour;
-			let w = col[3].max(0.0) * area * stay * stay;
-			let c = std::array::from_fn(|k| col[k].max(0.0) * tint[k]);
-			if w * (c[0] + c[1] + c[2]) > 1e-4 {
-				es.push(E { p, c, w });
+		}
+	}
+	for (&key, batch) in inputs {
+		let tint = tint_for(key);
+		for q in batch {
+			if let Some(stay) = visibility(q.center) {
+				emit(q.center, q.area, q.colour, tint, stay);
 			}
 		}
 	}

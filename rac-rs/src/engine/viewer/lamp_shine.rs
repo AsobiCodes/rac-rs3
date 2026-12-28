@@ -247,56 +247,96 @@ impl RetailGlow {
 	/// After the opaque world, before the effects: `scene` = its single-sample picture, `into` = the attachment the effects go on with.
 	/// No pass may be open.
 	pub(in crate::viewer) fn shine_core(&mut self, device: &wgpu::Device, queue: &presenter::GatedQueue, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView, scene: &wgpu::TextureView, depth: &wgpu::TextureView, bloom: wgpu::TextureFormat, u: &Uniforms, front: Option<Front>) {
+		let _core = crate::viewer::profile::span("lamp_core_cpu");
 		if let Some(s) = self.shine.as_mut() {
 			s.bind = None;
 		}
 		if on() && !crate::viewer::no_world::on() {
 			self.mirror_layer(device, queue, enc, (msaa, scene), depth, u);
+		} else {
+			self.bindings.mirror = None;
 		}
 		if !on() || crate::viewer::no_world::on() || (self.src.is_none() && self.dyns.draws.is_empty()) {
+			self.bindings.core = None;
+			self.bindings.halo = None;
 			return;
 		}
 		let Some(p) = self.pipes.as_ref() else { return };
 		let tune = crate::devtune::f32;
 		let from = scene.texture();
 		if !from.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+			self.bindings.core = None;
+			self.bindings.halo = None;
 			return;
 		}
 		let s = self.shine.get_or_insert_with(|| Shine::new(device, p));
 		s.make(device, (from.format(), msaa.texture().sample_count()), bloom);
-		if s.copy.as_ref().is_none_or(|(t, _)| t.size() != from.size() || t.format() != from.format()) {
+        // The level (or mirror) already resolved scene. At 4x the core
+        // writes into an independent MSAA texture, and the particle pass
+        // always resolves that texture next. No intermediate pass samples
+        // the core output. FSR's snapshot also reads MSAA directly.
+        let direct = front.is_some() && msaa.texture().sample_count()==4
+            && from.sample_count()==1 && from.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            // The barrier pass can read a copy before particles resolve.
+            && !crate::viewer::energyfield::wants_movers()
+            && tune("r5_resolve",0.)<=0.5 && tune("lamp_direct",0.)>0.5;
+        if direct {
+            s.copy=None;
+        } else if s.copy.as_ref().is_none_or(|(t, _)| t.size() != from.size() || t.format() != from.format()) {
 			let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("lamp shine scene"), size: from.size(), mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: from.format(), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
 			let bind = picture(device, p, &t.create_view(&Default::default()));
 			s.copy = Some((t, bind));
 		}
 		let front = front.filter(|_| tune("lamp_cover", 1.) > 0.5);
 		let moving = front.as_ref().map_or(0., |f| f.moving as f32);
+		let write = crate::viewer::profile::span("lamp_uniform");
 		queue.write_buffer(&p.ubuf, 0, bytemuck::bytes_of(&GlowU { vp: u.view_proj, p: [tune("lamp_ztol", 0.003), tune("glow_aref", A_REF), if crate::viewer::lamp_reach::on() { crate::viewer::lamp_reach::STEP } else { 0. }, moving], k: [tune("lamp_core", 1.).clamp(0., 1.), tune("lamp_halo", HALO).max(0.), clock(), tune("treasure_gleam", 1.).max(0.)], svp: u.sky_view_proj, o: u.eye }));
-		let z = depth.texture().create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-		s.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("lamp shine"), layout: &s.group,
-			entries: &[wgpu::BindGroupEntry { binding: 0, resource: p.ubuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&z) },
-				wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(front.as_ref().map_or(&s.none.0, |f| &f.depth)) },
-				wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(front.as_ref().map_or(&s.none.1, |f| &f.words)) }] }));
+		drop(write);
+		let setup = crate::viewer::profile::span("lamp_bind");
+		let views = front.as_ref().map_or([&s.none.0, &s.none.1], |f| [&f.depth, &f.words]);
+		s.bind = Some(bindings::group(&mut self.bindings.core, device, "lamp shine", &s.group, &p.ubuf, depth, Some(views)));
+		drop(setup);
 		let s = self.shine.as_ref().expect("lamp shine");
-		let (copy, picture) = s.copy.as_ref().expect("lamp shine scene");
-		enc.copy_texture_to_texture(from.as_image_copy(), copy.as_image_copy(), from.size());
+		let _draw = crate::viewer::profile::span("lamp_draw");
+        let picture = if direct {
+            let slot = &mut self.bindings.halo;
+            if slot.as_ref().is_none_or(|(v, _)| v != scene) {
+                *slot = Some((scene.clone(), picture(device, p, scene)));
+            }
+            slot.as_ref().expect("lamp scene").1.clone()
+        } else {
+            let (copy, bind) = s.copy.as_ref().expect("lamp shine scene");
+            enc.copy_texture_to_texture(from.as_image_copy(), copy.as_image_copy(), from.size());
+            bind.clone()
+        };
 		let keep = wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store };
 		{
-			let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("lamp shine core"), color_attachments: &[Some(crate::viewer::scene_msaa::level_att(msaa, scene, true, true, keep))],
+			let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("lamp shine core"), color_attachments: &[Some(crate::viewer::scene_msaa::level_att(msaa, scene, true, !direct, keep))],
 				depth_stencil_attachment: None, timestamp_writes: crate::viewer::passtime::rw("lamp shine core"), occlusion_query_set: None, multiview_mask: None });
 			pass.set_pipeline(&s.core.as_ref().expect("lamp shine core").1);
 			pass.set_bind_group(0, s.bind.as_ref(), &[]);
-			pass.set_bind_group(2, picture, &[]);
+			pass.set_bind_group(2, &picture, &[]);
 			self.shine_faces(&mut pass);
 		}
 		crate::viewer::scene_msaa::flush(enc);
 	}
 
 	/// After the bright part of `scene` went into the first bloom level: the lit surfaces' own light on top.
-	pub(in crate::viewer) fn shine_halo(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, bloom: &wgpu::TextureView) {
+	pub(in crate::viewer) fn shine_halo(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, bloom: &wgpu::TextureView) {
 		let (Some(p), Some(s)) = (self.pipes.as_ref(), self.shine.as_ref()) else { return };
 		let (Some(bind), Some((_, pipe))) = (s.bind.as_ref(), s.halo.as_ref()) else { return };
-		let picture = picture(device, p, scene);
+		let _halo = crate::viewer::profile::span("lamp_halo_cpu");
+		// The sampler and layout belong to the same immutable Pipes as the core copy.
+		let picture = if bindings::reuse() {
+			let slot = &mut self.bindings.halo;
+			if slot.as_ref().is_none_or(|(v, _)| v != scene) {
+				*slot = Some((scene.clone(), picture(device, p, scene)));
+			}
+			slot.as_ref().expect("lamp halo scene").1.clone()
+		} else {
+			self.bindings.halo = None;
+			picture(device, p, scene)
+		};
 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("lamp shine halo"),
 			color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: bloom, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
 			depth_stencil_attachment: None, timestamp_writes: crate::viewer::passtime::rw("lamp shine halo"), occlusion_query_set: None, multiview_mask: None });

@@ -363,9 +363,11 @@ pub fn field(ram: &[u8], field: u64, buttons: &mut u16, sticks: &mut [u8; 4], na
 	}
 	// Keep the PC page open above the root in every style, including Classic.
 	crate::modern2_vendor::field(ram, field, native && !refused && style.modern(), shut, buttons, sticks, &owners);
-	let root = !refused && crate::pause_root::field(ram, field, CODE_GEN.load(Ordering::Relaxed), style, shut, buttons, sticks, native, &mut st.finder);
+	let (root, saber_square) = if refused { (false, false) } else {
+		crate::pause_root::field(ram, field, CODE_GEN.load(Ordering::Relaxed), style, shut, buttons, sticks, native, &mut st.finder)
+	};
 	ROOT_DOOR.store(root, Ordering::Relaxed);
-	if st.door.field(options_up() || root, shut, buttons, sticks) {
+	if st.door.field((options_up() || root) && !saber_square, shut, buttons, sticks) {
 		REQUEST.store(true, Ordering::Relaxed);
 	}
 	if crate::retail_ui::active() { crate::retail_ui::screens::input(field, shut || refused, buttons); }

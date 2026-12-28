@@ -1,7 +1,48 @@
 //! Prop slot layout: class faces, draw layout, slot allocation, and growing the props batch (append / regrow).
 
-use super::props_append::{class_prop_faces, faces_at, meshes_known, new_slot_faces, new_slots, NewSlots};
+use super::props_append::{arrive, class_prop_faces, faces_at, meshes_known, new_slot_faces, new_slots, new_slots_into, NewSlots};
 use super::*;
+use std::ops::Range;
+mod stream;
+
+fn build_appended(scene: &mut Scene, classes: &[u32], meshes: &[&Mesh], v0: usize, fast: bool)
+	-> (Option<Vec<Vertex>>, Vec<Range<usize>>, Vec<f32>) {
+	let (model, table, prior) = (&mut scene.props_model, &mut scene.class_faces, &scene.props_class);
+	let direct = crate::devtune::f32("ap_direct", 1.) > 0.5;
+	let mut faces = || fresh_faces(table, prior, classes, meshes);
+	if let Some(burst) = super::props_append::burst::plan(classes, meshes, direct) {
+		let ((ranges, rad, elapsed), _) = rayon::join(|| {
+			let started = super::profile::on().then(std::time::Instant::now);
+			let (ranges, rad) = burst.append(meshes, v0, model.tail());
+			(ranges, rad, started.map(|s| s.elapsed()))
+		}, faces);
+		// The profile is thread-local. Report only the vertex job on the
+		// caller, even if a Rayon worker took it while faces were built.
+		if let Some(d) = elapsed { super::profile::span_add("ap_verts", d.as_secs_f32() * 1000.); }
+		return (None, ranges, rad);
+	}
+	let mut build = || {
+		let _v = super::profile::span("ap_verts");
+		if direct && arrive::enabled(meshes) {
+			let NewSlots { verts, ranges, rad } = arrive::slots(meshes, v0);
+			model.append_owned(verts);
+			(None, ranges, rad)
+		} else if direct {
+			let (ranges, rad) = new_slots_into(meshes, v0, model.tail());
+			(None, ranges, rad)
+		} else {
+			let NewSlots { verts, ranges, rad } = new_slots(meshes, v0);
+			(Some(verts), ranges, rad)
+		}
+	};
+	if fast && meshes.iter().any(|m| m.positions.len() >= 8192) {
+		rayon::join(build, faces).0
+	} else {
+		let made = build();
+		faces();
+		made
+	}
+}
 
 impl Gpu {
 
@@ -14,7 +55,7 @@ impl Gpu {
 		self.regrow_props_reserved(props, prop_meshes, 0)
 	}
 
-	/// Reserve both banks up front. The append plan alternates them on every insert.
+	/// Reserve a second bank or a bounded transfer window on small cards.
 	pub fn regrow_props_reserved(&mut self, props: &[u32], prop_meshes: &HashMap<u32, Mesh>, cast_room: usize) -> bool {
 		let Some(scene) = self.scene.as_ref() else { return false };
 		let empty = Mesh::new(String::new());
@@ -31,10 +72,10 @@ impl Gpu {
 		scene.tex_slots = slots;
 		scene.props = p.batch;
 		scene.props_ibuf_spare = (cast_room != 0).then(|| sized_buffer(&self.device, "cast index bank",
-			scene.props.ibuf.size() as usize, wgpu::BufferUsages::INDEX));
-		scene.props_model = p.model;
+			super::index_window::capacity(scene.props.ibuf.size() as usize), wgpu::BufferUsages::INDEX));
+		scene.props_model = p.model.into();
 		// Address room only: the memory comes with the points. Outgrown, the whole list moves in one picture (23 to 28 ms for a full pool).
-		if cast_room != 0 { scene.props_model.reserve_exact(cast_room + (1 << 16) + crate::devtune::f32("model_room", 1_048_576.).max(0.) as usize); }
+		if cast_room != 0 { scene.props_model.tail().reserve_exact(cast_room + (1 << 16) + crate::devtune::f32("model_room", 1_048_576.).max(0.) as usize); }
 		scene.props_sj = p.sj;
 		scene.props_rad = p.rad;
 		scene.props_inst = Vec::new();
@@ -54,6 +95,7 @@ impl Gpu {
 		scene.clip_view = None;
 		scene.clip_queue = Vec::new();
 		scene.prompt_slot = p.prompt_slot.filter(|_| scene.prompt.is_some());
+		plan64::body_install::legacy_changed();
 		true
 	}
 
@@ -80,11 +122,8 @@ impl Gpu {
 		let mut all_classes = scene.props_class.clone();
 		all_classes.splice(at..at, classes.iter().copied());
 		let v0 = scene.props_model.len();
-		let NewSlots { verts, ranges, rad } = {
-			let _v = super::profile::span("ap_verts");
-			new_slots(&meshes, v0)
-		};
-		fresh_faces(&mut scene.class_faces, &scene.props_class, classes, &meshes);
+		let fast = crate::devtune::f32("ap_stream", 0.) > 0.5;
+		let (staged, ranges, rad) = build_appended(scene, classes, &meshes, v0, fast);
 		let mut all_ranges = scene.props_ranges.clone();
 		all_ranges.splice(at..at, ranges.iter().cloned());
 		let mut plan = {
@@ -98,8 +137,9 @@ impl Gpu {
 		// Room short: larger buffers (a 16th spare again), the old slots' vertices and (slot, vertex) attributes moved over by
 		// a GPU copy; the indices are written whole below (rebuild) or copied over (`plan`).
 		let vsz = std::mem::size_of::<Vertex>();
-		let need = v0 + verts.len();
+		let need = ranges.last().map_or(v0, |r| r.end);
 		let vcap = (scene.props.vbuf.size() as usize / vsz).min(scene.props_sj.as_ref().map_or(usize::MAX, |b| b.size() as usize / 8));
+		let vcap = plan64::body_install::legacy_capacity(scene, vcap);
 		let mut enc = None;
 		if need > vcap || (plan.is_none() && n_idx > scene.props.ibuf.size() as usize / 4) {
 			let _g = super::profile::span("ap_grow");
@@ -125,25 +165,39 @@ impl Gpu {
 		let (prop_faces, clip_masked) = match plan.as_mut() {
 			Some(plan) => {
 				let _s = super::profile::span("ap_insert");
-				// The old indices around the new slots' faces into the spare index buffer (as large as the current one; larger,
-				// a 16th spare again, when the indices outgrow it).
-				let size = scene.props.ibuf.size() as usize;
-				let ibuf = match scene.props_ibuf_spare.take() {
-					Some(b) if b.size() as usize >= size.max(n_idx * 4) => b,
-					_ => sized_buffer(device, "indices", if n_idx * 4 > size { (n_idx + (n_idx / 16).max(3 << 16)) * 4 } else { size }, wgpu::BufferUsages::INDEX),
-				};
-				let e = enc.get_or_insert_with(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("props grow") }));
-				for &(src, dst, len) in &plan.copies {
-					e.copy_buffer_to_buffer(&scene.props.ibuf, src as u64 * 4, &ibuf, dst as u64 * 4, len as u64 * 4);
+				if !(enc.is_none() && ((fast && stream::in_place(scene, queue, plan))
+					|| super::index_window::append(device, queue, scene, plan))) {
+					// The old indices around the new slots' faces into the spare index buffer (as large as the current one; larger,
+					// a 16th spare again, when the indices outgrow it).
+					let size = scene.props.ibuf.size() as usize;
+					let ibuf = match scene.props_ibuf_spare.take() {
+						Some(b) if plan64::body_install::available(&b) && b.size() as usize >= size.max(n_idx * 4) => b,
+						_ => sized_buffer(device, "indices", if n_idx * 4 > size { (n_idx + (n_idx / 16).max(3 << 16)) * 4 } else { size }, wgpu::BufferUsages::INDEX),
+					};
+					// Only a clean encoder can be listed: growth also references
+					// vertex and slot buffers which must keep their original sync.
+					let index_only = enc.is_none() && can_list_bank(queue, &scene.props.ibuf, &ibuf,
+						plan, staged.as_ref().map_or_else(|| scene.props_model.len().saturating_sub(v0), Vec::len),
+						&all_ranges[at..]);
+					let mut e = enc.unwrap_or_else(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("props grow") }));
+					for &(src, dst, len) in &plan.copies {
+						e.copy_buffer_to_buffer(&scene.props.ibuf, src as u64 * 4, &ibuf, dst as u64 * 4, len as u64 * 4);
+					}
+					{
+						let _c = super::profile::span("ap_submit");
+						if index_only {
+							// The list owns the command buffer. The bank copy
+							// precedes fresh ranges even across repeated swaps.
+							queue.move_indices(e.finish());
+						} else {
+							submit_copies(queue, e);
+						}
+					}
+					for (dst, r) in &plan.chunks {
+						queue.write_buffer(&ibuf, *dst as u64 * 4, bytemuck::cast_slice(&plan.fresh[r.clone()]));
+					}
+					scene.props_ibuf_spare = Some(std::mem::replace(&mut scene.props.ibuf, ibuf));
 				}
-				{
-					let _c = super::profile::span("ap_submit");
-					queue.sync().submit(enc.take().map(|e| e.finish()));
-				}
-				for (dst, r) in &plan.chunks {
-					queue.write_buffer(&ibuf, *dst as u64 * 4, bytemuck::cast_slice(&plan.fresh[r.clone()]));
-				}
-				scene.props_ibuf_spare = Some(std::mem::replace(&mut scene.props.ibuf, ibuf));
 				// The old runs only move (and change draw numbers when a texture key is new); the new slots' runs go in at `at`.
 				let slot_runs = plan.moved_runs(std::mem::take(&mut scene.slot_runs), at);
 				scene.props.draws = std::mem::take(&mut plan.draws);
@@ -158,8 +212,8 @@ impl Gpu {
 			None => {
 				let _s = super::profile::span("ap_index");
 				let (draws, slot_runs, indices) = prop_layout(&scene.class_faces, &scene.tex_slots, &all_classes, &all_ranges, order);
-				if let Some(e) = enc.take() {
-					queue.sync().submit(Some(e.finish()));
+				if let Some(e) = enc {
+					submit_copies(queue, e);
 				}
 				queue.write_buffer(&scene.props.ibuf, 0, bytemuck::cast_slice(&indices));
 				scene.props.draws = draws;
@@ -179,41 +233,18 @@ impl Gpu {
 			prop_faces.par_iter_mut().enumerate().filter(|(s, faces)| faces.len() != cf[&all_classes[*s]].clipped.len()).for_each(|(s, faces)| *faces = faces_of(s));
 		}
 		drop(_s);
-		let _s = super::profile::span("ap_write");
-		queue.write_buffer(&scene.props.vbuf, (v0 * std::mem::size_of::<Vertex>()) as u64, bytemuck::cast_slice(&verts));
-		if let Some(sj) = &scene.props_sj {
-			// The new slots' (slot, vertex) attribute, and the scene actors' slot numbers moved up by `m` (one write per run of
-			// slots whose vertices follow each other).
-			let put = |slots: &mut dyn Iterator<Item = (usize, &std::ops::Range<usize>)>| {
-				let (mut at_v, mut attr) = (0usize, Vec::<[u32; 2]>::new());
-				for (s, r) in slots.filter(|(_, r)| !r.is_empty()) {
-					if !attr.is_empty() && r.start != at_v + attr.len() {
-						queue.write_buffer(sj, at_v as u64 * 8, bytemuck::cast_slice(&attr));
-						attr.clear();
-					}
-					if attr.is_empty() {
-						at_v = r.start;
-					}
-					attr.extend((0..r.len() as u32).map(|j| [s as u32, j]));
-				}
-				if !attr.is_empty() {
-					queue.write_buffer(sj, at_v as u64 * 8, bytemuck::cast_slice(&attr));
-				}
-			};
-			put(&mut ranges.iter().enumerate().map(|(k, r)| (at + k, r)));
-			put(&mut scene.props_ranges.iter().enumerate().skip(at).map(|(s, r)| (s + m, r)));
-		}
-		drop(_s);
+		write_appended(queue, scene, at, &ranges, v0, staged.as_deref());
 		scene.props_rad.splice(at..at, rad);
 		scene.prop_faces = prop_faces;
 		scene.clip_masked = clip_masked;
-		{
+		if let Some(verts) = staged {
 			let _e = super::profile::span("ap_extend");
-			scene.props_model.extend(verts);
+			scene.props_model.tail().extend(verts);
 		}
 		scene.props_ranges = all_ranges;
 		scene.props_class = all_classes;
 		scene.props_order = order.to_vec();
+		plan64::body_install::legacy_changed();
 		scene.prompt_slot = scene.prompt_slot.map(|p| if p >= at { p + m } else { p });
 		for pi in scene.props_late.iter_mut().filter(|pi| **pi >= at) {
 			*pi += m;
@@ -222,6 +253,95 @@ impl Gpu {
 			scene.props_vis.splice(at..at, vec![false; m]);
 		}
 		true
+	}
+}
+
+fn can_list_bank(queue: &GatedQueue, src: &wgpu::Buffer, dst: &wgpu::Buffer, plan: &GrowPlan, vertices: usize, slots: &[Range<usize>]) -> bool {
+	if !cfg!(feature = "scene-winner") || crate::devtune::f32("fresh_slots", 0.) <= 0.5
+		|| crate::devtune::f32("ap_finish", 1.) <= 0.5 || crate::devtune::f32("ap_list", 0.) <= 0.5
+		|| crate::devtune::f32("body_ready", 0.) >= 0.5 || !queue.defers_writes()
+		|| plan.copies.is_empty() || src == dst || src.size() != dst.size()
+		|| !src.usage().contains(wgpu::BufferUsages::COPY_SRC)
+		|| !dst.usage().contains(wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC)
+		|| plan.copies.iter().any(|&(from, to, n)| n == 0 || (u64::from(from.max(to)) + u64::from(n)) * 4 > src.size())
+	{
+		return false;
+	}
+	// Include qdefer/index.rs's retained command charge, fresh index
+	// ranges, appended vertices and slot attributes of both the inserted
+	// models and the old slots renumbered after the insertion point.
+	let attrs = slots.iter().fold(0usize, |n, slot| n.saturating_add(slot.len()));
+	let bytes = (256usize << 10).saturating_add(plan.fresh.len().saturating_mul(4))
+		.saturating_add(vertices.saturating_mul(std::mem::size_of::<Vertex>()))
+		.saturating_add(attrs.saturating_mul(8));
+	queue.room_for_writes(bytes)
+}
+
+fn submit_copies(queue: &GatedQueue, enc: wgpu::CommandEncoder) {
+	if crate::devtune::f32("ap_finish", 1.) > 0.5 {
+		let copies = enc.finish();
+		queue.sync().submit(Some(copies));
+	} else {
+		queue.sync().submit(Some(enc.finish()));
+	}
+}
+
+fn write_appended(queue: &GatedQueue, scene: &Scene, at: usize, ranges: &[Range<usize>], v0: usize, staged: Option<&[Vertex]>) {
+	let _s = super::profile::span("ap_write");
+	// Drain earlier index writes only if the submit gate is open.
+	#[cfg(feature = "scene-winner")]
+	let direct = if staged.is_none() { queue.try_direct_batch() } else { None };
+	#[cfg(feature = "scene-winner")]
+	let queue = direct.as_ref().unwrap_or(queue);
+	let verts = staged.unwrap_or(&scene.props_model[v0..]);
+	queue.write_buffer(&scene.props.vbuf, (v0 * std::mem::size_of::<Vertex>()) as u64, bytemuck::cast_slice(verts));
+	if let Some(sj) = &scene.props_sj {
+		slot_attributes(at, ranges, &scene.props_ranges, |offset, attr| queue.write_buffer(sj, offset, bytemuck::cast_slice(attr)));
+	}
+}
+
+/// Write new slots first, then renumber the actors without moving their vertices.
+fn slot_attributes(at: usize, new: &[Range<usize>], old: &[Range<usize>], mut write: impl FnMut(u64, &[[u32; 2]])) {
+	for (first, slots) in [(at, new), (at + new.len(), &old[at..])] {
+		let (mut at_v, mut attr) = (0usize, Vec::<[u32; 2]>::new());
+		for (k, r) in slots.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+			if !attr.is_empty() && r.start != at_v + attr.len() {
+				write(at_v as u64 * 8, &attr);
+				attr.clear();
+			}
+			if attr.is_empty() {
+				at_v = r.start;
+			}
+			attr.extend((0..r.len() as u32).map(|j| [(first + k) as u32, j]));
+		}
+		if !attr.is_empty() {
+			write(at_v as u64 * 8, &attr);
+		}
+	}
+}
+
+#[cfg(test)]
+mod append_tests {
+	use super::*;
+
+	#[test]
+	fn attributes_keep_empty_slot_numbers_and_split_at_gaps() {
+		let old = [0..2, 6..8, 8..8, 8..9, 3..5];
+		let new = [10..11, 11..11, 11..13];
+		let mut writes = Vec::new();
+		slot_attributes(1, &new, &old, |offset, attr| writes.push((offset, attr.to_vec())));
+		assert_eq!(writes, [
+			(80, vec![[1, 0], [3, 0], [3, 1]]),
+			(48, vec![[4, 0], [4, 1], [6, 0]]),
+			(24, vec![[7, 0], [7, 1]]),
+		]);
+	}
+
+	#[test]
+	fn an_empty_mesh_still_shifts_actor_slots() {
+		let mut writes = Vec::new();
+		slot_attributes(0, &[2..2], &[0..2], |offset, attr| writes.push((offset, attr.to_vec())));
+		assert_eq!(writes, [(0, vec![[1, 0], [1, 1]])]);
 	}
 }
 
@@ -244,13 +364,27 @@ pub(super) struct PropSlots {
 
 /// A class mesh's faces as `Gpu::batch` groups them: per texture key (ascending) its indices in mesh order, and the
 /// clippable faces in mesh order as (group, rank in the group, mesh indices, strip phase) (`clip::replay_faces`).
-pub(in crate::viewer) struct ClassFaces {
+#[derive(Clone, PartialEq)]
+pub(in crate::viewer) struct ClassFaces(std::sync::Arc<FaceData>);
+
+impl std::ops::Deref for ClassFaces {
+    type Target = FaceData;
+    fn deref(&self) -> &FaceData { &self.0 }
+}
+
+#[derive(PartialEq)]
+pub(in crate::viewer) struct FaceData {
+    pub(super) tint_proof: super::props_live::tint::TintProof,
     pub(super) subject: Vec<bool>,
 	pub(super) groups: Vec<(u32, Vec<u32>)>,
 	pub(super) clipped: Vec<(usize, u32, [u32; 3], u8)>,
 }
 
 impl ClassFaces {
+    #[cfg(test)]
+    pub(super) fn test(groups: Vec<(u32, Vec<u32>)>, clipped: Vec<(usize, u32, [u32; 3], u8)>) -> Self {
+        Self(std::sync::Arc::new(FaceData { tint_proof: Default::default(), subject: Vec::new(), groups, clipped }))
+    }
 	pub(super) fn of(m: &Mesh) -> ClassFaces {
 		let mut by: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
 		let mut rest = m.faces.as_slice();
@@ -267,8 +401,13 @@ impl ClassFaces {
 		let phased = m.strip_phase.len() == m.faces.len();
 		let mut rank = vec![0u32; gi.len()];
 		let mut clipped = Vec::new();
+		let runs = phased && crate::devtune::f32("ap_stream", 0.) > 0.5;
+		let mut recent = None;
 		for (i, &(key, f)) in m.faces.iter().enumerate().filter(|_| phased) {
-			let g = gi[&key];
+			let g = if runs {
+				if let Some((_, group)) = recent.filter(|&(prior, _)| prior == key) { group }
+				else { let group = gi[&key]; recent = Some((key, group)); group }
+			} else { gi[&key] };
 			if m.strip_phase[i] != crate::mesh::NO_PHASE {
 				clipped.push((g, rank[g], f, m.strip_phase[i]));
 			}
@@ -281,7 +420,7 @@ impl ClassFaces {
             by.values().map(|faces|faces.iter().all(|&id|m.uvs.get(id as usize)
                 .is_some_and(|uv|uv[0]>=261. && uv[0]<499.))).collect()
         }else{Vec::new()};
-        ClassFaces { groups: by.into_iter().collect(), clipped, subject }
+        Self(std::sync::Arc::new(FaceData { tint_proof: Default::default(), groups: by.into_iter().collect(), clipped, subject }))
 	}
 }
 
@@ -318,6 +457,10 @@ mod fresh_faces_tests {
 /// ascending order holding each slot's faces of that key in `order`; per slot its runs (draw, first index, count) in key
 /// order; the indices (the class faces moved to each slot's vertices, `ranges`).
 pub(super) fn prop_layout(class_faces: &HashMap<u32, ClassFaces>, tex_slots: &HashMap<u32, usize>, classes: &[u32], ranges: &[std::ops::Range<usize>], order: &[usize]) -> (Vec<Draw>, Vec<Vec<(u32, u32, u32)>>, Vec<u32>) {
+	layout_with(class_faces, tex_slots, classes, ranges, order, true)
+}
+
+pub(super) fn layout_with(class_faces: &HashMap<u32, ClassFaces>, tex_slots: &HashMap<u32, usize>, classes: &[u32], ranges: &[std::ops::Range<usize>], order: &[usize], parallel: bool) -> (Vec<Draw>, Vec<Vec<(u32, u32, u32)>>, Vec<u32>) {
 	let mut count: BTreeMap<u32, u32> = BTreeMap::new();
 	for c in classes {
 		for (key, f) in &class_faces[c].groups {
@@ -355,7 +498,7 @@ pub(super) fn prop_layout(class_faces: &HashMap<u32, ClassFaces>, tex_slots: &Ha
 			outs.push(a);
 			rest = b;
 		}
-		outs.into_par_iter().zip(per_draw.par_iter()).for_each(|(out, segs)| {
+		let fill = |(out, segs): (&mut [u32], &Vec<(u32, &[u32])>)| {
 			let mut k = 0;
 			for &(base, f) in segs {
 				for (o, &i) in out[k..k + f.len()].iter_mut().zip(f) {
@@ -363,7 +506,12 @@ pub(super) fn prop_layout(class_faces: &HashMap<u32, ClassFaces>, tex_slots: &Ha
 				}
 				k += f.len();
 			}
-		});
+		};
+		if parallel {
+			outs.into_par_iter().zip(per_draw.par_iter()).for_each(fill);
+		} else {
+			outs.into_iter().zip(&per_draw).for_each(fill);
+		}
 	}
 	(draws, slot_runs, indices)
 }
@@ -481,33 +629,57 @@ pub(super) fn grow_plan(old: &GrowOld, at: usize, classes: &[u32], ranges: &[std
 	// Per new slot (in `order`) and face run the old index position it goes in before.
 	let mut by_q: Vec<usize> = (0..m).collect();
 	by_q.sort_unstable_by_key(|&k| q_of[k]);
-	let mut ins_at: Vec<Vec<u32>> = vec![Vec::new(); m];
 	let mut items: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
-	for &k in &by_q {
-		let groups = &cf[&classes[k]].groups;
-		let mut here = Vec::with_capacity(groups.len());
-		for (g, &(key, _)) in groups.iter().enumerate() {
-			let mut found = None;
-			for &s in order[..q_of[k]].iter().rev() {
-				if new.contains(&s) {
-					if let Some(gj) = has(classes[s - at], key) {
-						found = Some(ins_at[s - at][gj]);
-						break;
-					}
-				} else {
-					let so = if s < at { s } else { s - m };
-					if let Some(gj) = has(old_classes[so], key) {
-						let r = old_runs[so][gj];
-						found = Some(r.1 + r.2);
-						break;
-					}
+	let many = crate::devtune::f32("ap_arrive", 0.) > 0.5
+		&& classes.iter().map(|c| cf[c].groups.len()).sum::<usize>() >= 12;
+	if many {
+		// Inserting another run at the same old position never advances
+		// that position. Track preceding old runs in one forward walk.
+		let mut last = HashMap::new();
+		let mut cursor = 0;
+		for &k in &by_q {
+			for &s in &order[cursor..q_of[k]] {
+				if new.contains(&s) { continue; }
+				let so = if s < at { s } else { s - m };
+				for (g, (key, _)) in cf.get(old_classes.get(so)?)?.groups.iter().enumerate() {
+					let &(_, start, len) = old_runs.get(so)?.get(g)?;
+					last.insert(*key, start.checked_add(len)?);
 				}
 			}
-			let p = found.unwrap_or_else(|| old_draws.get(keys.partition_point(|&x| x < key)).map_or(old_n, |d| d.start));
-			here.push(p);
-			items.push((p, key, q_of[k], k, g));
+			cursor = q_of[k] + 1;
+			for (g, &(key, _)) in cf[&classes[k]].groups.iter().enumerate() {
+				let p = last.get(&key).copied().unwrap_or_else(|| old_draws.get(keys.partition_point(|&x| x < key)).map_or(old_n, |d| d.start));
+				items.push((p, key, q_of[k], k, g));
+			}
 		}
-		ins_at[k] = here;
+	} else {
+		let mut ins_at: Vec<Vec<u32>> = vec![Vec::new(); m];
+		for &k in &by_q {
+			let groups = &cf[&classes[k]].groups;
+			let mut here = Vec::with_capacity(groups.len());
+			for (g, &(key, _)) in groups.iter().enumerate() {
+				let mut found = None;
+				for &s in order[..q_of[k]].iter().rev() {
+					if new.contains(&s) {
+						if let Some(gj) = has(classes[s - at], key) {
+							found = Some(ins_at[s - at][gj]);
+							break;
+						}
+					} else {
+						let so = if s < at { s } else { s - m };
+						if let Some(gj) = has(old_classes[so], key) {
+							let r = old_runs[so][gj];
+							found = Some(r.1 + r.2);
+							break;
+						}
+					}
+				}
+				let p = found.unwrap_or_else(|| old_draws.get(keys.partition_point(|&x| x < key)).map_or(old_n, |d| d.start));
+				here.push(p);
+				items.push((p, key, q_of[k], k, g));
+			}
+			ins_at[k] = here;
+		}
 	}
 	items.sort_unstable_by_key(|&(p, key, q, _, _)| (p, key, q));
 	// The new draws.

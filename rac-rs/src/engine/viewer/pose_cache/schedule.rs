@@ -23,7 +23,27 @@ pub(super) fn enabled() -> bool {
 		&& !stopping()
 }
 
-fn pose((_, class, mats): &Job, form: &Form, spare: &mut Option<Posed>, serial_parts: bool) -> Done {
+pub(super) fn row_mode() -> bool {
+	cfg!(all(target_arch = "x86_64", not(target_feature = "avx"), panic = "unwind"))
+		&& crate::devtune::f32("pose_rows", 0.) > 0.5
+		&& bgpool::local_frame_threads() >= 2 && !FAILED.load(Ordering::Acquire)
+		&& crate::devtune::f32("pose_batch", 0.) > 0.5
+		&& crate::devtune::f32("pose_fast", 0.) > 0.5
+		&& crate::devtune::f32("pose_split", 1.) >= 0.5 && !stopping()
+}
+
+type ShellBuffer = Option<Vec<[f32; 3]>>;
+
+pub(super) fn pose(job: &Job, form: &Form, spare: &mut Option<Posed>, serial_parts: bool) -> Done {
+	pose_into(job, form, spare, serial_parts, None)
+}
+
+fn pose_into((_, class, mats): &Job, form: &Form, spare: &mut Option<Posed>, serial_parts: bool,
+	_shell: ShellBuffer) -> Done {
+	#[cfg(all(target_arch = "x86_64", not(target_feature = "avx")))]
+	if large::fast::enabled(class, form) {
+		return large::fast::pose(class, mats, form, spare.take(), serial_parts, _shell);
+	}
 	let shell = form.as_ref().map(|f| (f.clone(), Arc::new(f.bend(class, mats, serial_parts))));
 	let posed = large::skin(class, mats, spare.take(), form.as_deref(), serial_parts);
 	(Arc::new(posed), shell)
@@ -200,7 +220,46 @@ fn guarded(
 	}
 }
 
-pub(super) fn eval(jobs: &[Job], forms: &[Form], spares: &mut [Option<Posed>], use_groups: bool) -> Vec<Done> {
+fn direct(jobs: &[Job], forms: &[Form], spares: &mut [Option<Posed>],
+	shells: &mut [ShellBuffer], buffer: Option<Vec<Done>>) -> (Vec<Done>, &'static str) {
+	#[cfg(all(target_arch = "x86_64", not(target_feature = "avx")))]
+	if jobs.len() == shells.len() && !jobs.is_empty() && row_mode()
+		&& spares.iter().any(|s| s.as_ref().is_some_and(|p| p.0.len() >= 4096))
+	{
+		return match catch_unwind(AssertUnwindSafe(|| large::fast::rows::eval(jobs, forms, spares, shells))) {
+			Ok(done) => (done, "rows"),
+			Err(_) => {
+				FAILED.store(true, Ordering::Release);
+				spares.fill_with(|| None);
+				let _retry = profile::span("pose_retry");
+				(original(jobs, forms, spares), "panic_retry")
+			}
+		};
+	}
+	if jobs.len() == shells.len() && let Some(mut done) = buffer {
+		// Keep the ordinary indexed order and grain. Each job receives its
+		// own vector once, with no cross-worker pool or shared mutation.
+		let eval = |(((job, spare), form), shell): (((&Job, &mut Option<Posed>), &Form), &mut ShellBuffer)| {
+			pose_into(job, form, spare, false, shell.take())
+		};
+		if jobs.len() < PAR_MIN {
+			done.extend(jobs.iter().zip(spares).zip(forms).zip(shells).map(eval));
+		} else {
+			jobs.par_iter().zip(spares).zip(forms).zip(shells).map(eval).collect_into_vec(&mut done);
+		}
+		return (done, "storage");
+	}
+	let branch = if FAILED.load(Ordering::Acquire) { "disabled_after_panic" } else { "original" };
+	(original(jobs, forms, spares), branch)
+}
+
+#[cfg(test)]
+fn eval(jobs: &[Job], forms: &[Form], spares: &mut [Option<Posed>], use_groups: bool) -> Vec<Done> {
+	evaluate(jobs, forms, spares, &mut [], use_groups, None)
+}
+
+pub(super) fn evaluate(jobs: &[Job], forms: &[Form], spares: &mut [Option<Posed>],
+	shells: &mut [ShellBuffer], use_groups: bool, buffer: Option<Vec<Done>>) -> Vec<Done> {
 	let span = profile::span("pose_eval");
 	let mut stats = Stats::default();
 	let (done, branch) = if use_groups {
@@ -211,8 +270,7 @@ pub(super) fn eval(jobs: &[Job], forms: &[Form], spares: &mut [Option<Posed>], u
 			stats.lean = forms.iter().filter(|f| f.is_some()).count();
 			stats.vertices = jobs.iter().zip(forms).zip(&*spares).map(|((j, f), s)| cost(j, f, s)).sum();
 		}
-		let branch = if FAILED.load(Ordering::Acquire) { "disabled_after_panic" } else { "original" };
-		(original(jobs, forms, spares), branch)
+		direct(jobs, forms, spares, shells, buffer)
 	};
 	drop(span);
 	if profile::on() {

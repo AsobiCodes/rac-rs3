@@ -10,6 +10,7 @@
 
 use super::*;
 use std::sync::OnceLock;
+pub(in crate::viewer) mod adaptive;
 
 const SHADER: &str = include_str!("rscale.wgsl");
 
@@ -93,6 +94,7 @@ struct Pipe {
 /// window size) the offscreen picture and the copy pipeline.
 #[derive(Default)]
 pub(in crate::viewer) struct RScale {
+	adaptive: adaptive::Control,
 	win: (u32, u32),
 	pct: u32,
 	/// The upscaler setting the sizes were planned for (`rscale_sync` plans again when `slot::active` differs: a menu change).
@@ -189,6 +191,7 @@ impl Gpu {
 
 	/// Window size `real` and the percentage in effect: the render size for them, with the offscreen picture made or dropped.
 	pub(super) fn rscale_plan(&mut self, real: (u32, u32)) -> (u32, u32) {
+		self.rscale.adaptive = Default::default();
 		let win = self.abox_plan(real); // [PC] Aspect ratio (aspect_pass.rs): the box inside the window is the window from here on
 		let pct = wanted_pct();
 		// [PC] The upscaler (upscale/slot.rs): its pipelines are built (pipe-guarded) before the sizes are planned, so a refusal

@@ -8,9 +8,24 @@
 
 use super::*;
 
+mod depth;
+pub(super) mod tint;
+
+// Presentation fixes are optional. The effect clock has no frame stamp
+// when they are off. Only optional CPU reports use this wall-clock value.
+fn report_stamp() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |v| v.as_nanos() as u64)
+}
+#[cfg(feature="scene-winner")]
+pub(super) mod frustum;
+
 pub(in crate::viewer) struct Ordered {
     pub lists:[Vec<Draw>;2],
     pub immediate:Vec<bool>,
+    // Families are selected from the full regular list, even when only
+    // a subset reaches either blend pass. None keeps the original scan.
+    pub family_culls:Option<[bool;2]>,
 }
 
 /// Does `vs_props_pose` pose this record's slot (true) or collapse it to `HIDDEN_POS` (false)? `k0` = `PropInst::k[0]`.
@@ -40,7 +55,13 @@ pub(super) fn draws_of(draws: &[Draw], runs: &[Vec<(u32, u32, u32)>], take: impl
 /// flag, `add`) or for the additive pass (`additive` true: the slots with it). The two selections of one frame share `live` and `add`,
 /// so they split the live slots: every face of a live slot is in exactly one of them (`moby_add.rs` tests).
 pub(super) fn split_draws(draws: &[Draw], runs: &[Vec<(u32, u32, u32)>], live: impl Fn(usize) -> bool, add: impl Fn(usize) -> bool, additive: bool, take: impl Fn(usize) -> bool) -> Vec<Draw> {
-	draws_of(draws, runs, |s| take(s) && live(s) && add(s) == additive)
+	// Slot membership and auxiliary-view tests are read-only. Avoid
+	// asking them about empty, dead or opposite-pass slots.
+	if crate::devtune::f32("prop_lists", 0.) > 0.5 {
+		draws_of(draws, runs, |s| !runs[s].is_empty() && live(s) && add(s) == additive && take(s))
+	} else {
+		draws_of(draws, runs, |s| take(s) && live(s) && add(s) == additive)
+	}
 }
 
 /// [probe] RAC_PROPS_LIVE=0 draws every slot again (the dead ones too), for A/B runs of one exe.
@@ -63,12 +84,32 @@ pub(super) fn stats_enabled() -> bool {
 }
 
 impl Scene {
+    // With no volume split the regular list in props_level_draws is
+    // precisely the live non-additive, non-late, non-transferred slots.
+    // Sorting and merging runs of the same draw cannot change its cull.
+    // Do not filter by visibility, solidity, tint or ABE thresholds here.
+    #[cfg(feature="scene-winner")]
+    pub(super) fn family_culls(&self, stage:&crate::viewer::studio::winner::Stage)->[bool;2] {
+        let mut have = [false;2];
+        for (s,runs) in self.slot_runs.iter().enumerate() {
+            if runs.is_empty() || !self.prop_live(s) || self.tail.in_add(s) || self.tail.is_late(s)
+                || stage.blended(s) || stage.faded(s) { continue; }
+            for &(di,_,count) in runs {
+                if count==0 { continue; }
+                let Some(d) = self.props.draws.get(di as usize) else { continue };
+                have[usize::from(d.cull!=0)] = true;
+                if have == [true,true] { return have; }
+            }
+        }
+        have
+    }
+
     /// Only filter opaque submissions. The full regular lists are still
     /// required by the ordered blend and additive rounds.
     #[cfg(feature="scene-winner")]
-    pub(in crate::viewer) fn winner_draws(&self,stage:&crate::viewer::studio::winner::Stage,volumes:bool)
+    pub(in crate::viewer) fn winner_draws(&self,stage:&crate::viewer::studio::winner::Stage,volumes:bool,visible:&[bool])
         ->(Vec<Draw>,Vec<Draw>){
-        let keep=|s|!self.tail.is_late(s) && !stage.covered(s) && !stage.blended(s) && !self.blend_only(s);
+        let keep=|s|visible.get(s)!=Some(&false) && !self.tail.is_late(s) && !stage.covered(s) && !stage.blended(s) && !self.blend_only(s);
         let late=|s|self.props_late.contains(&s);
         let main=self.props_live_draws(|s|keep(s) && (!volumes || !late(s)));
         let after=if volumes {self.props_live_draws(|s|keep(s) && late(s))}else{Vec::new()};
@@ -95,7 +136,16 @@ impl Scene {
     }
     #[cfg(feature="scene-winner")]
     pub(in crate::viewer) fn ordered_draws(&self,take:impl Fn(usize)->bool)->Ordered{
-        if self.props_sj.is_none() || !enabled(){return Ordered{lists:std::array::from_fn(|_|self.props_live_draws(&take)),immediate:Vec::new()};}
+        self.ordered_display(take,None)
+    }
+    #[cfg(feature="scene-winner")]
+    pub(in crate::viewer) fn ordered_display(&self,take:impl Fn(usize)->bool,
+        stage:Option<&crate::viewer::studio::winner::Stage>)->Ordered{
+        let prune=stage.is_some() && crate::devtune::f32("ordered_tint",0.)>0.5;
+        let extra=stage.is_some() && self.tie_alpha.has_ordered() && !crate::splitview::two_passes()
+            && crate::devtune::f32("slot_alpha",0.)>0.5;
+        let visor=(prune || extra).then(||crate::viewer::studio::visor::slot(self)).flatten();
+        if self.props_sj.is_none() || !enabled(){return Ordered{lists:std::array::from_fn(|_|self.props_live_draws(&take)),immediate:Vec::new(),family_culls:None};}
         let mut ranges=Vec::new();
         for (s,runs) in self.slot_runs.iter().enumerate(){
             if runs.is_empty() || !self.prop_live(s) || self.tail.in_add(s) || !take(s){continue;}
@@ -110,11 +160,28 @@ impl Scene {
                 let Some(d)=self.props.draws.get(di as usize) else{continue};
                 let (lo,hi)=self.tie_alpha.bound(d.texture);
                 if count==0 || hi==0 || (solid && lo==255){continue;}
+                // Additional proof only for ordinary, constant-alpha actors.
+                // Full opacity discards both rounds only at unit vertex alpha.
+                // Leave depth-writing shortcuts and tint classification alone.
+                let mut low_only=false;
+                if extra && constant && (0.0..8.0).contains(&i.a[1])
+                    && let Some((min,max))=self.tie_alpha.ordered(d.texture,&self.bind_groups)
+                    && visor!=Some(d.texture)
+                    && !stage.and_then(|w|w.optics.as_ref()).is_some_and(|o|o.pane_slot(d.texture))
+                {
+                    if max==0 || (solid && min==255) {continue;}
+                    low_only=max<=186;
+                }
+                let (start,count)=if prune && !constant && lo==255 && visor!=Some(d.texture)
+                    && !stage.and_then(|w|w.optics.as_ref()).is_some_and(|o|o.pane_slot(d.texture)) {
+                    tint::possible(self,s,g,d,start,count).unwrap_or((start,count))
+                }else{(start,count)};
+                if count==0 {continue;}
                 // moby_a rounds the fractional vertex fade in 1/512 units.
                 // Keep both passes near 96/128 or at a possible tint boundary.
                 // Only a certified opaque texture at every mip permits B to go.
                 let known=constant && i.a[1].is_finite() && i.a[1].abs()<8.;
-                let draw_a=hi>186 && !(known && fade>0.066);
+                let draw_a=!low_only && hi>186 && !(known && fade>0.066);
                 let draw_b=!(known && lo==255 && fade<0.060);
                 // The only admitted pipeline writes depth on every fragment. A
                 // constant lit alpha 97..127, no UV shift, and every mip opaque
@@ -144,7 +211,7 @@ impl Scene {
             let n:u32=rounds[0].iter().zip(&immediate).filter(|(_,ok)|**ok).map(|(d,_)|d.count/3).sum();
             eprintln!("subject Z: {} of {} high-alpha triangles",n,rounds[0].iter().map(|d|d.count/3).sum::<u32>());
         }
-        Ordered{lists:rounds,immediate}
+        Ordered{lists:rounds,immediate,family_culls:None}
     }
     #[cfg(feature="scene-winner")]
     pub(in crate::viewer) fn fully_solid(&self,slot:usize)->bool{

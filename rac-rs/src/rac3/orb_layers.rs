@@ -9,10 +9,13 @@ use crate::fx_motion::{Billboard, History};
 use rac_engine::gsfull::layer_tris::LayerTri;
 #[cfg(test)]
 use rac_engine::gsfull::{fx_native::WVert, layer_tris::LayerVert};
-use rac_engine::viewer::gpu::layer_fx::{WorldTri, projection::{Held, Projection}};
+use rac_engine::viewer::gpu::layer_fx::{WorldTri, projection::{Held, HeldBounds, Projection}};
 use rac_engine::viewer::Gpu;
 
 use rac_engine::viewer::gpu::layer_fx::stream::{Capture, Stream, Update};
+
+mod prior;
+pub(crate) use prior::want_prior;
 
 pub fn enable(native: bool) {
 	Capture::with_switches("RAC3_LAYERS", "RAC3_FXNATIVE").install(native);
@@ -46,6 +49,10 @@ pub fn hero_group(sh: &crate::shared::Shared, field: u64) -> Vec<[f32; 4]> {
 	let Some((_, list)) = s.mobies.iter().rev().find(|(f, _)| *f <= field) else {
 		return Vec::new();
 	};
+	hero_spheres(list)
+}
+
+fn hero_spheres(list: &[crate::scene::MobyRec]) -> Vec<[f32; 4]> {
 	let Some(h) = list.iter().filter(|m| m.addr != 0 && m.class == m.hdr).min_by_key(|m| m.addr) else {
 		return Vec::new();
 	};
@@ -60,22 +67,34 @@ pub fn hero_group(sh: &crate::shared::Shared, field: u64) -> Vec<[f32; 4]> {
 }
 
 /// The weapon in the hand as a box, if one of these sprites is near it. Its class lies in the held-weapon buffer of the boot data.
-fn held(sh: &crate::shared::Shared, field: u64, eye: [f32; 3], tris: &[LayerTri]) -> Option<Held> {
+fn held(sh: &crate::shared::Shared, field: u64, eye: [f32; 3], tris: &[LayerTri], bounds: Option<&mut HeldBounds>) -> Option<Held> {
 	if rac_engine::devtune::f32("fx_held", 1.) < 0.5 {
 		return None;
 	}
 	let (m, class) = {
 		let s = sh.native.lock().ok()?;
 		let list = &s.mobies.iter().rev().find(|(f, _)| *f <= field)?.1;
-		let near = |m: &crate::scene::MobyRec| tris.iter().filter(|t| t.depth).filter_map(|t| t.world).any(|w| (0..3).map(|k| (eye[k] + w[0].p[k] - m.pos[k]).powi(2)).sum::<f32>() < 1.5 * 1.5);
-		let m = list.iter().find(|m| m.class == m.hdr && crate::addrs_moby::BOOT_DATA.contains(&m.hdr) && near(m))?.clone();
+		let m = nearby_held(list, eye, tris)?.clone();
 		let class = s.moby_classes.iter().find(|c| c.hdr == m.hdr)?.class.clone();
 		(m, class)
 	};
+	held_box(&m, &class, bounds)
+}
+
+fn nearby_held<'a>(list: &'a [crate::scene::MobyRec], eye: [f32; 3], tris: &[LayerTri]) -> Option<&'a crate::scene::MobyRec> {
+	let near = |m: &crate::scene::MobyRec| tris.iter().filter(|t| t.depth).filter_map(|t| t.world)
+		.any(|w| (0..3).map(|k| (eye[k] + w[0].p[k] - m.pos[k]).powi(2)).sum::<f32>() < 1.5 * 1.5);
+	list.iter().find(|m| m.class == m.hdr && crate::addrs_moby::BOOT_DATA.contains(&m.hdr) && near(m))
+}
+
+fn held_box(m: &crate::scene::MobyRec, class: &std::sync::Arc<rac_formats::mobies::MobyClass>, bounds: Option<&mut HeldBounds>) -> Option<Held> {
 	let k = m.scale / class.scale.max(1e-6);
 	let axes = m.rows.map(|r| r.map(|x| x * k));
+	if let Some(cache) = bounds {
+		return cache.place(m.pos, axes, class, m.pose.as_ref());
+	}
 	match &m.pose {
-		Some(p) => Held::new(m.pos, axes, &rac_formats::anim::skin(&class, p).0),
+		Some(p) => Held::new(m.pos, axes, &rac_formats::anim::skin(class, p).0),
 		None => Held::new(m.pos, axes, &class.mesh.positions),
 	}
 }
@@ -101,19 +120,42 @@ fn world(tris: &[LayerTri], v: &View, hero: &[[f32; 4]], offset: f32) -> (Vec<Wo
 	place(tris, v, hero, None, offset, &mut History::default(), 0, &mut Vec::new())
 }
 
+fn project_one(camera: &Projection, t: &LayerTri, hero: &[[f32; 4]], fast: bool) -> Option<(WorldTri, Option<Billboard>)> {
+	// Different signed zeroes compare equal as billboard anchors but
+	// must still use each corner's original arithmetic for placement.
+	let common = t.world.as_ref().filter(|w| fast &&
+		w.iter().all(|c| c.p.map(f32::to_bits) == w[0].p.map(f32::to_bits))
+			&& w.iter().any(|c| c.off != [0.; 2]));
+	if let Some(record) = common {
+		camera.sprite(t, hero).map(|(w, xy, pull)| {
+			let rel = record[0].p;
+			let centre = std::array::from_fn(|k| camera.eye[k] + rel[k]);
+			(w, Some(Billboard { centre, xy, pull }))
+		})
+	} else {
+		camera.triangle(t, hero).map(|w| (w, billboard(camera, t, hero)))
+	}
+}
+
 fn place(tris: &[LayerTri], v: &View, hero: &[[f32; 4]], held: Option<Held>, offset: f32, history: &mut History, field: u64, sources: &mut Vec<Option<(u8,u64)>>) -> (Vec<WorldTri>, Vec<Option<Billboard>>) {
 	let camera = Projection { held, ..projection(v, offset) };
 	sources.clear();
 	let (mut world, mut boards) = history.buffers(tris.len());
+	let fast = rac_engine::devtune::f32("packet_share", 0.) > 0.5;
 	let trace = rac_engine::gsfull::gs::trace32(field);
 	if trace { eprintln!("E32 placed f={field} layers={}",tris.len()); }
-	for (i,t) in tris.iter().enumerate() {
-		if let Some(w) = camera.triangle(t, hero) {
-			if trace { eprintln!("E32 layer f={field} layer={i} world={} tex={:016x} {}x{} xyz={:?} xy={:?} uv={:?} rgba={:?} fx={} add={} depth={} replace={} zw={}",
-				world.len(),w.id,w.tex.w,w.tex.h,w.pos,t.v.map(|v|[v.px,v.py]),w.uv,w.col,w.effect,w.additive,w.depth,w.replace,w.zwrite); }
-			sources.push(t.lash_source);
-			world.push(w);
-			boards.push(billboard(&camera, t, hero));
+	let project = |t: &LayerTri| project_one(&camera, t, hero, fast);
+	if !trace && rac_engine::devtune::f32("packet_match", 0.) > 0.5 {
+		history.placement.place(tris, &mut world, &mut boards, sources, project);
+	} else {
+		for (i,t) in tris.iter().enumerate() {
+			if let Some((w, sprite)) = project(t) {
+				if trace { eprintln!("E32 layer f={field} layer={i} world={} tex={:016x} {}x{} xyz={:?} xy={:?} uv={:?} rgba={:?} fx={} add={} depth={} replace={} zw={}",
+					world.len(),w.id,w.tex.w,w.tex.h,w.pos,t.v.map(|v|[v.px,v.py]),w.uv,w.col,w.effect,w.additive,w.depth,w.replace,w.zwrite); }
+				sources.push(t.lash_source);
+				world.push(w);
+				boards.push(sprite);
+			}
 		}
 	}
     if trace || std::env::var_os("RAC3_WFXLOG").is_some() {
@@ -133,6 +175,7 @@ fn place(tris: &[LayerTri], v: &View, hero: &[[f32; 4]], held: Option<Held>, off
 #[derive(Default)]
 pub struct Layers {
 	stream: Stream,
+	held_bounds: HeldBounds,
 	/// This field's placed layers, handed to the engine by `apply` (see there).
 	history: History,
 	sources: Vec<Option<(u8,u64)>>,
@@ -163,6 +206,7 @@ impl Layers {
 			Vec::new()
 		};
 		if crate::fx_carriers::on() {
+			let _span = rac_engine::viewer::profile::span("packet_carriers");
 			let at = field.saturating_sub(crate::field_lag::mobies());
 			let (old, new) = sh.native.lock().map_or((None, None), |s| {
 				let list = |k: u64| s.mobies.iter().rev().find(|(f, _)| *f == k).map(|(_, l)| l.clone());
@@ -172,7 +216,10 @@ impl Layers {
 		} else {
 			self.bodies.now.clear();
 		}
-		let held = view.filter(|_| !tris.is_empty() && !frozen).and_then(|v| held(sh, field.saturating_sub(crate::field_lag::mobies()), v.eye, &tris));
+		let held_span = rac_engine::viewer::profile::span("packet_held");
+		let fast = rac_engine::devtune::f32("packet_share", 0.) > 0.5;
+		let held = view.filter(|_| !tris.is_empty() && !frozen).and_then(|v| held(sh, field.saturating_sub(crate::field_lag::mobies()), v.eye, &tris, fast.then_some(&mut self.held_bounds)));
+		drop(held_span);
 		let target = field.saturating_sub(crate::field_lag::view());
 		let pool = sh.native.lock().ok().and_then(|s| s.bursts.iter().rev().find(|(f, _)| *f == target).map(|(_, p)| p.clone()));
 		let rain: &[[[f32; 3]; 2]] = pool.as_ref().map_or(&[], |p| &p.rain);
@@ -216,7 +263,10 @@ impl Layers {
 		match self.stream.update(g.level as u32, overlay, frozen, view) {
 			Update::Place { view: v, reset } => {
 				if reset { self.history = History::default(); }
+				let placing = rac_engine::viewer::profile::span("packet_place");
 				let (mut w, mut sprites) = place(tris, v, hero, held, rac_engine::gsfull::layer_tris::z_offset_for(field), &mut self.history, field, &mut self.sources);
+				drop(placing);
+				let filtering = rac_engine::viewer::profile::span("packet_filter");
 				crate::blast_layers::filter(field, &mut w, &mut sprites, &mut self.sources);
 				crate::water_fx::filter(field, water, &mut w, &mut sprites, &mut self.sources);
 				crate::rain::filter(rain, &mut w, &mut sprites, &mut self.sources);
@@ -241,6 +291,7 @@ impl Layers {
 						}
 					}
 				}
+				drop(filtering);
 				self.history.carriers.clone_from(&self.bodies.now);
 				self.history.push(field, g.level as u32, w, sprites);
 			}

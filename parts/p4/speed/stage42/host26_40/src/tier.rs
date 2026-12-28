@@ -1,5 +1,6 @@
 //! Native scene budgets. The High path is unchanged. Medium and Low keep
 //! the same visibility, actors, material tables, output dimensions and rig.
+mod secondary;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Tier{Low,Medium,High}
 
@@ -46,5 +47,16 @@ pub(super) fn specialize(text:&mut String){
         }
         text.replace_range(i..i+n,&f);
     }
-    text.push_str(BUDGET);
+    secondary::apply(text);
+    // The render tier is chosen when the application starts. Only fold
+    // these selectors. The medium/low/high sample sets and the frame data
+    // stay identical, including the independent shadow and material budgets.
+    if std::env::var("RAC_STATIC_TIER").as_deref() == Ok("1") {
+        let term = match current() { Tier::Low => "low", Tier::Medium => "medium", Tier::High => "high" };
+        text.push_str("\nfn budget(high:f32,medium:f32,low:f32)->f32{return ");
+        text.push_str(term);
+        text.push_str(";}\n");
+    } else {
+        text.push_str(BUDGET);
+    }
 }

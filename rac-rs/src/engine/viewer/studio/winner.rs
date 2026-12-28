@@ -17,6 +17,7 @@ mod recess;
 mod visibility_log;
 mod paths;
 mod actors;
+pub(super) mod primary;
 mod admission;
 mod report;
 mod policy;
@@ -45,7 +46,7 @@ fn mode()->u32 {
     let v=crate::devtune::f32("studio_winner",0.) as u32;
     if matches!(v,1|3) || v==2 && std::env::var("RAC_TEST_WINDOW").is_ok_and(|v|v=="hidden"){v}else{0}
 }
-pub(super) enum Scenery { Query, Raster(backend::SceneryMesh) }
+pub(super) enum Scenery { Query(Option<primary::Regions>), Raster(backend::SceneryMesh) }
 pub(super) fn scenery(d:&Device,art:Option<&super::Preset>,lights:&[u8],xyz:&[u8],hits:&[u8])
     ->Option<Scenery> {
     let p=art?;
@@ -53,7 +54,7 @@ pub(super) fn scenery(d:&Device,art:Option<&super::Preset>,lights:&[u8],xyz:&[u8
     let marker=lights.len().checked_sub(32)?+8;
     if lights.get(marker..marker+4)?!=82473f32.to_le_bytes(){return None;}
     match std::env::var("RAC_L03").as_deref(){
-        Ok("1") | Err(_) if hits.chunks_exact(16).any(|a|a[13]&8!=0)=>Some(Scenery::Query),
+        Ok("1") | Err(_) if hits.chunks_exact(16).any(|a|a[13]&8!=0)=>Some(Scenery::Query(primary::Regions::read(xyz,hits))),
         Ok("2")=>backend::SceneryMesh::from_room(d,xyz,hits).map(Scenery::Raster),
         _=>None,
     }
@@ -81,6 +82,7 @@ pub(super) fn request(a:&wgpu::Adapter,d:&mut wgpu::DeviceDescriptor<'_>){
 pub(in crate::viewer) struct Stage {
     pub(in crate::viewer) shadow_map:Option<super::trace::shadow_map::ShadowMap>,
     map_id:usize, pub(in crate::viewer) chunk:usize, pub(in crate::viewer) shown:u32, renderer:backend::Renderer, present:Option<Present>, active:bool, actors:Option<actors::Cast>,
+    primary_frame:Option<(primary::Regions,bool)>,
     shadows:Option<bool>,
     pub(in crate::viewer) coverage:crate::viewer::gpu::coverage::Packet,
     recess:recess::Recess,
@@ -638,6 +640,10 @@ impl Stage {
         if let Some(set)=&trace?.scenery {
             input.geometry.insert("studio_scenery".into(),vec![p.level as u8]);
             if let Scenery::Raster(batch)=set {mesh=Some(batch.clone());}
+            if mesh.is_none() && trace?.facade_only {
+                input.geometry.insert("facade_only".into(),Vec::new());
+                eprintln!("winner: all marked primary hits use facade material");
+            }
             eprintln!("winner: shared Studio scenery on level {} ({})",p.level,
                 if mesh.is_some() {"raster"} else {"query"});
         }
@@ -712,7 +718,7 @@ impl Stage {
         eprintln!("winner: resident shared packet for level {}, chunk {chunk}, live rig {}, display AA {}",p.level,actors.is_some(),mode()==2);
         let shadow_map=renderer.shadow_map.as_ref().and_then(|b|trace.map(|t|
             super::trace::shadow_map::ShadowMap::new(d,b,t)));
-        Some(Self {shadow_map,map_id:p.level,chunk,shown:0,renderer,coverage,recess,bay,sea,offshore:offshore::Surface::load(p.level),native_quads,optics:optic::Cache::load(p.level),visor:Default::default(),
+        Some(Self {primary_frame:None,shadow_map,map_id:p.level,chunk,shown:0,renderer,coverage,recess,bay,sea,offshore:offshore::Surface::load(p.level),native_quads,optics:optic::Cache::load(p.level),visor:Default::default(),
             strips,area_strips,lamp_rows:Vec::new(),lamp_log:None,
             direct_strips:area_strips && backend::tier::current()==backend::tier::Tier::Low,
             response:response::Response::read(p.level),present:None,film:false,active:false,actors,shadows:None,ordered:Default::default()})
@@ -777,6 +783,9 @@ impl Stage {
         let up=cross(right,forward);
         let camera=backend::Camera{eye:cam.pos,right,up,forward,tan_half:[cam.tan_half*tex.width() as f32/tex.height() as f32,cam.tan_half],
             jitter:[jitter[0]*size.0 as f32/tex.width() as f32,jitter[1]*size.1 as f32/tex.height() as f32],seconds,occlusion:crate::devtune::f32("winner_hiz",0.)>0.5};
+        if let Some((regions,first))=self.primary_frame.take() {
+            self.renderer.set_primary_near(regions.project(camera,size,first));
+        }
         self.coverage.pick(cam.pos,[right,up,forward],camera.tan_half);self.coverage.look_through(scene,cam.pos,[right,up,forward],camera.tan_half,&mut self.renderer,q);
         self.coverage.lod_check(cam.pos,[right,up,forward],camera.tan_half,wide,scene);
         // The game replays stencil shadows only in rooms without sun cascades.
@@ -789,7 +798,16 @@ impl Stage {
         self.renderer.set_face_normals(crate::devtune::f32("winner_face_normals",1.)>0.5);self.renderer.set_sun_edge(crate::devtune::f32("sun_edge",1.)>0.5);self.renderer.set_lamp_order(crate::devtune::f32("lamp_order",1.)>0.5,crate::devtune::f32("lamp_back",0.));
         if let Some(cast)=&mut self.actors {let _s=crate::viewer::profile::span("w_cast"); cast.upload(q,&mut self.renderer,scene);}
         let stamp=passtime::open(enc,if self.actors.is_some(){"winner incl skins"}else{"static winner"});
-        let marks=passtime::winner_marks(d);
+        let sample=if crate::devtune::f32("light_sweep",0.)>=0.5
+            && std::env::var("RAC_TEST_WINDOW").as_deref()==Ok("hidden")
+            && std::env::var("RAC_GPU_PASSES").as_deref()==Ok("1")
+            && crate::devtune::f32("lamp_order",1.)>0.5 && super::super::framecsv::on() {
+            let f=super::super::framecsv::FIELD.load(std::sync::atomic::Ordering::Relaxed);
+            let mode=if f&1==0 {0} else {1+(((f>>1)+(f>>4)*3)&7) as u8};
+            Some((f,mode))
+        }else{None};
+        let marks=passtime::winner_marks(d,sample);
+        if marks.is_some() && let Some((_,step))=sample {self.renderer.light_sample(step);}
         self.renderer.extended_timing=marks.is_some();
         let tap=super::tap28::field();
         if tap && let Some(b)=&self.renderer.diag {q.write_buffer(b,0,bytemuck::cast_slice(&[0u32,400]));}
@@ -818,21 +836,31 @@ impl Stage {
         self.active=true;
     }
     pub(in crate::viewer) fn active(&self)->bool {self.active}
+    pub(in crate::viewer) fn plant_depth(&self)->Option<(&wgpu::TextureView,&wgpu::Buffer,[u32;2])> {
+        if !self.active || self.bay.is_some() || self.sea.is_some() {return None;}
+        let p=self.present.as_ref()?;
+        if self.renderer.size()!=(p.key.3,p.key.4) {return None;}
+        Some((&self.renderer.depth,&p.plane,[p.key.3,p.key.4]))
+    }
     pub(in crate::viewer) fn covered(&self,slot:usize)->bool{
         self.active && self.actors.as_ref().is_some_and(|c|c.covered(slot))
     }
-    pub(in crate::viewer) fn prime_sky(&self,pass:&mut wgpu::RenderPass<'_>)->bool {
+    pub(in crate::viewer) fn prime_sky(&self,pass:&mut wgpu::RenderPass<'_>,joined:bool)->bool {
         if !self.active || crate::devtune::f32("winner_sky",1.)<0.5{return false;}
-        if let Some(p)=&self.present {p.prime(pass);return true;}
+        if let Some(p)=&self.present {
+            if joined {p.draw(pass);} else {p.prime(pass);}
+            return true;
+        }
         false
     }
-    pub(in crate::viewer) fn merge(&self,pass:&mut wgpu::RenderPass<'_>,world:&wgpu::BindGroup)->bool{
+    pub(in crate::viewer) fn merge(&self,pass:&mut wgpu::RenderPass<'_>,world:&wgpu::BindGroup,joined:bool)->bool{
         if !self.active{return false;}
         let Some(p)=&self.present else{return false};
         if crate::devtune::f32("winner_report",0.)>=2. {
             eprintln!("winner merge: field {} chunk {}",crate::viewer::framecsv::FIELD.load(std::sync::atomic::Ordering::Relaxed),self.chunk);
         }
-        p.draw(pass);
+        // The separate sea composites over both sky and land in either mode.
+        if !joined {p.draw(pass);}
         if !self.ordered.offshore && !self.ordered.no_sea && let Some(surface)=&self.offshore {surface.draw(pass,world);}
         true
     }

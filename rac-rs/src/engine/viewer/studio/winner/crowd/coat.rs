@@ -114,8 +114,23 @@ impl Worn {
 	}
 }
 
+// A blade depends only on the uncombed source triangle. Keep this
+// arithmetic identical for sequential and parallel insertion.
+fn blade(b: &grow::Blade, [p, q, tip]: [[f32; 16]; 3]) -> [[f32; 16]; 5] {
+	std::array::from_fn(|k| {
+		let point = &b.points[k];
+		let mut v = match k { 4 => tip, 1 | 3 => q, _ => p };
+		let share = match k { 4 => 0., 2 | 3 => b.share + (1. - b.share) * grow::MIDDLE, _ => b.share };
+		for i in [8, 9] { v[i] += (tip[i] - v[i]) * share }
+		v[..3].copy_from_slice(&point.at);
+		pack(&mut v, [tip[4], tip[5], tip[6]], point.way, point.fall);
+		v
+	})
+}
+
 /// The suit's streams while they are built.
 pub(super) struct Streams<'a> {
+	pub direct: bool,
 	pub vertices: &'a mut Vec<[f32; 16]>,
 	pub indices: &'a mut Vec<u32>,
 	pub hair: &'a mut Vec<u32>,
@@ -131,16 +146,21 @@ impl Crowd {
 		}
 		let corners = |b: u32| { let t = strands[b as usize] as usize * 3; [0, 1, 2].map(|k| s.indices[t + k] as usize) };
 		let first = s.vertices.len();
-		let mut added = Vec::with_capacity(count);
-		for b in &coat.blades {
-			let [p, q, tip] = corners(b.strand).map(|i| s.vertices[i]);
-			for (k, point) in b.points.iter().enumerate() {
-				let mut v = match k { 4 => tip, 1 | 3 => q, _ => p };
-				let share = match k { 4 => 0., 2 | 3 => b.share + (1. - b.share) * grow::MIDDLE, _ => b.share };
-				for i in [8, 9] { v[i] += (tip[i] - v[i]) * share }
-				v[..3].copy_from_slice(&point.at);
-				pack(&mut v, [tip[4], tip[5], tip[6]], point.way, point.fall);
-				added.push(v);
+		// Source faces all precede first. Append the new blade vertices
+		// directly into the reserved tail while their tips are uncombed.
+		let mut added = Vec::with_capacity(if s.direct { 0 } else { count });
+		if s.direct && count >= 16384 && crate::viewer::bgpool::local_frame_threads() >= 2 && super::arrive::enabled() {
+			use rayon::prelude::*;
+			let _span = crate::viewer::profile::span("cast_blades");
+			s.vertices.resize(first + count, [0.; 16]);
+			let (src, dst) = s.vertices.split_at_mut(first);
+			let src = &*src;
+			dst.par_chunks_exact_mut(5).zip(coat.blades.par_iter()).with_min_len(1024)
+				.for_each(|(out, b)| out.copy_from_slice(&blade(b, corners(b.strand).map(|i| src[i]))));
+		} else {
+			for b in &coat.blades {
+				let group = blade(b, corners(b.strand).map(|i| s.vertices[i]));
+				if s.direct { s.vertices.extend_from_slice(&group); } else { added.extend_from_slice(&group); }
 			}
 		}
 		for &(strand, way) in &coat.combed {
@@ -148,7 +168,7 @@ impl Crowd {
 			let v = &mut s.vertices[i];
 			if v[12] < 1.5 { let n = [v[4], v[5], v[6]]; pack(v, n, way, 0.); }
 		}
-		let worn = Worn::new(&added);
+		let worn = Worn::new(if s.direct { &s.vertices[first..] } else { &added });
 		s.vertices.extend(added);
 		if tinted { s.patches.push(TintRun { offset: first as u32, len: count as u32 }) }
 		for b in 0..coat.blades.len() {

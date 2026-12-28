@@ -2,7 +2,7 @@
   "format": 2,
   "id": "arsenal-mastery-2016",
   "name": "Arsenal Mastery",
-  "version": "1.1.8",
+  "version": "1.1.9",
   "author": "AsobiCodes",
   "description": "Every weapon levels up past its last level and has a grid of its own: small nodes, perks and decisions, bought with Raritanium Shards.",
   "license": "MIT",
@@ -19,6 +19,7 @@
     { "key": "active", "name": "Arsenal Mastery", "type": "bool", "default": true, "description": "Off: the weapons are the game's own again at once. What you earned and bought is kept." },
     { "key": "kept_copy", "name": "Take the kept copy", "type": "bool", "default": false, "description": "When a save came without its Mastery, a copy of the last state is kept. Switch on to take the newest copy; what you have now is kept in its place." },
     { "key": "open_key", "name": "Open the grids", "type": "keybind", "default": "KeyU", "description": "In the pause menu or at a weapon shop. On a controller: press the right stick." },
+    { "key": "xp_limit", "name": "Limit weapon XP per enemy", "type": "bool", "default": true, "description": "Weapon XP after bonuses is capped at 10% of a level per normal enemy and one full level per boss, including in Challenge Mode. Smaller rewards are unchanged." },
     { "key": "balance", "name": "Weapon balance", "type": "choice", "default": "rebalanced",
       "choices": [ { "value": "original", "name": "Original" }, { "value": "rebalanced", "name": "Rebalanced" } ],
       "description": "Original: the game's own weapon strengths. Rebalanced: every weapon is worth using, bosses last longer." }

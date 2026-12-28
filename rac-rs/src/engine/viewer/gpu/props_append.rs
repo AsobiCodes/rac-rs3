@@ -3,6 +3,8 @@
 //! radius and clippable faces (the faces differ only by the slot's first vertex). Each is built once per class (the vertex
 //! builds in parallel) and copied to the slots, instead of once per slot: the same values, a fraction of the time.
 
+pub(super) mod arrive;
+pub(super) mod burst;
 use super::clip::PropFace;
 use super::*;
 
@@ -13,9 +15,43 @@ pub(super) struct NewSlots {
 	pub(super) rad: Vec<f32>,
 }
 
+pub(super) fn model_vertices(m: &Mesh) -> (Vec<Vertex>, f32) {
+	let mut v = Vec::with_capacity(m.positions.len());
+	let rad = append_model(m, &mut v);
+	(v, rad)
+}
+
+fn append_model(m: &Mesh, verts: &mut Vec<Vertex>) -> f32 {
+	let start = verts.len();
+	let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+	push_mesh_vertices(m, 0, None, verts, &mut lo, &mut hi);
+	verts[start..].iter().map(|v| (v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2]).sqrt()).fold(0.0, f32::max)
+}
+
 /// `push_mesh_vertices` for every slot's mesh (no baked colours), the radius `max |pos|` per slot. A mesh that several
 /// slots share (same reference: `slot_meshes` hands out the class's mesh) is built once.
 pub(super) fn new_slots(meshes: &[&Mesh], v0: usize) -> NewSlots {
+	let mut verts = Vec::new();
+	let (ranges, rad) = new_slots_into(meshes, v0, &mut verts);
+	NewSlots { verts, ranges, rad }
+}
+
+/// Append in slot order. The first new vertex has model index `v0` even in a temporary buffer.
+pub(super) fn new_slots_into(meshes: &[&Mesh], v0: usize, verts: &mut Vec<Vertex>) -> (Vec<std::ops::Range<usize>>, Vec<f32>) {
+	// One mesh (possibly repeated) needs no intermediate vertex buffer.
+	// Model tails can start above zero, so v0 and the local offset differ.
+	if let Some(&m) = meshes.first() && crate::devtune::f32("ap_stream", 0.) > 0.5
+		&& meshes.iter().all(|&other| std::ptr::eq(m, other))
+	{
+		let n = m.positions.len();
+		let total = n * meshes.len();
+		if verts.is_empty() { verts.reserve_exact(total); } else { verts.reserve(total); }
+		let local = verts.len();
+		let radius = append_model(m, verts);
+		for _ in 1..meshes.len() { verts.extend_from_within(local..local + n); }
+		let ranges = (0..meshes.len()).map(|i| v0 + i*n..v0 + (i+1)*n).collect();
+		return (ranges, vec![radius; meshes.len()]);
+	}
 	let mut first: HashMap<*const Mesh, usize> = HashMap::new();
 	let mut distinct: Vec<&Mesh> = Vec::new();
 	let which: Vec<usize> = meshes
@@ -29,22 +65,25 @@ pub(super) fn new_slots(meshes: &[&Mesh], v0: usize) -> NewSlots {
 		.collect();
 	let built: Vec<(Vec<Vertex>, f32)> = distinct
 		.par_iter()
-		.map(|m| {
-			let (mut v, mut lo, mut hi) = (Vec::new(), [f32::MAX; 3], [f32::MIN; 3]);
-			push_mesh_vertices(m, 0, None, &mut v, &mut lo, &mut hi);
-			let rad = v.iter().map(|v| (v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2]).sqrt()).fold(0.0, f32::max);
-			(v, rad)
-		})
+		.map(|m| model_vertices(m))
 		.collect();
 	let total: usize = which.iter().map(|&w| built[w].0.len()).sum();
-	let (mut verts, mut ranges, mut rad) = (Vec::with_capacity(total), Vec::with_capacity(meshes.len()), Vec::with_capacity(meshes.len()));
-	for &w in &which {
-		let base = v0 + verts.len();
-		verts.extend_from_slice(&built[w].0);
-		ranges.push(base..v0 + verts.len());
-		rad.push(built[w].1);
+	if verts.is_empty() {
+		verts.reserve_exact(total);
+	} else {
+		verts.reserve(total);
 	}
-	NewSlots { verts, ranges, rad }
+	let (mut ranges, mut rad) = (Vec::with_capacity(meshes.len()), Vec::with_capacity(meshes.len()));
+	let mut base = v0;
+	for &w in &which {
+		let (vertices, radius) = &built[w];
+		verts.extend_from_slice(vertices);
+		let end = base + vertices.len();
+		ranges.push(base..end);
+		base = end;
+		rad.push(*radius);
+	}
+	(ranges, rad)
 }
 
 /// Every face of every mesh uses a texture the scene has uploaded (slots of one class share their mesh: each is checked once).
@@ -124,12 +163,34 @@ mod tests {
 	}
 
 	#[test]
+	fn append_preserves_prefix_and_matches_per_slot_bytes() {
+		let (a, b, empty) = (mesh(1, 9), mesh(2, 14), Mesh::new(String::new()));
+		let meshes = [&empty, &b, &a, &empty, &b, &empty];
+		let prefix = per_slot(&[&a], 0).verts;
+		let v0 = prefix.len();
+		let want = per_slot(&meshes, v0);
+		for spare in [0, want.verts.len()] {
+			let mut model = Vec::with_capacity(v0 + spare);
+			model.extend_from_slice(&prefix);
+			let before = model.as_ptr();
+			let (ranges, rad) = new_slots_into(&meshes, v0, &mut model);
+			if spare > 0 {
+				assert_eq!(model.as_ptr(), before);
+			}
+			assert_eq!(ranges, want.ranges);
+			assert_eq!(bytemuck::cast_slice::<f32, u8>(&rad), bytemuck::cast_slice::<f32, u8>(&want.rad));
+			assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&model[..v0]), bytemuck::cast_slice::<Vertex, u8>(&prefix));
+			assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&model[v0..]), bytemuck::cast_slice::<Vertex, u8>(&want.verts));
+		}
+	}
+
+	#[test]
 	fn slot_faces_match_the_per_slot_build() {
 		let groups = vec![(5u32, vec![0, 1, 2, 3, 4, 5]), (2 | (1 << 24), vec![1, 2, 3])];
 		let clipped = vec![(0usize, 0u32, [0u32, 1, 2], 0u8), (1, 0, [1, 2, 3], 1), (0, 1, [3, 4, 5], 0)];
 		let (mut cf, mut tex_slots) = (HashMap::new(), HashMap::new());
-		cf.insert(7u32, ClassFaces { subject: Vec::new(), groups: groups.clone(), clipped: clipped.clone() });
-		cf.insert(8u32, ClassFaces { subject: Vec::new(), groups, clipped: Vec::new() });
+		cf.insert(7u32, ClassFaces::test(groups.clone(), clipped.clone()));
+		cf.insert(8u32, ClassFaces::test(groups, Vec::new()));
 		tex_slots.insert(5 & crate::mobies::SLOT_MASK, 3usize);
 		let all_classes = [9u32, 9, 7, 8, 7, 7, 8];
 		let all_ranges: Vec<std::ops::Range<usize>> = (0..7).map(|s| s * 100..s * 100 + 6).collect();

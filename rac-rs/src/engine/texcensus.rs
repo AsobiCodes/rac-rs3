@@ -421,7 +421,7 @@ pub struct Body<'a> {
 }
 
 /// The live objects are known: the list is written and the game ends.
-pub fn finish(bodies: &[Body<'_>], textures: &HashMap<u32, Texture>) {
+pub fn finish(bodies: &[Body<'_>], textures: &impl crate::viewer::gpu::plan64::TextureSet) {
 	use rayon::prelude::*;
 	if state(|s| std::mem::replace(&mut s.done, true)) {
 		return;

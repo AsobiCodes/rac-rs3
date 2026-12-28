@@ -17,8 +17,12 @@
 //!   `frame` is the whole redraw. wall minus cpu = time the thread did not run (waits, locks, preemption); a pseudo-span such as `ctf_n_verts`
 //!   holds a count, not time. our own tool lists the stalls per span.
 //! - `U` / `Q` / `V` - the present thread before a present: `U` waited for the frame's command buffers (the `enc-finish` jobs), `Q` applied
-//!   the frame's deferred queue writes (viewer/qdefer.rs, RAC_WRITE_DEFER), `V` ran `Queue::submit` (`present_step`); only steps longer than
+//!   the frame's deferred queue writes (viewer/qdefer.rs, RAC_WRITE_DEFER). With a late window copy, `V` includes both submissions
+//!   and the nested `I` surface wait, so do not sum them. Only steps longer than
 //!   50 us are written.
+//! Phase -1 overrun, 0 miss,
+//!   1 submit (elapsed = queue age), 2 completion (elapsed since submit), 3 device timestamps.
+//!   Missing GPU time is -1. Bytes are a ceiling because the presenter receives opaque chunks.
 //! Written about once a second (so a killed run keeps its data) and the rest when the event loop ends (`flush`, viewer/startup.rs). The
 //! file write happens outside the lock that the game, capture and present threads push their rows under.
 //! our own tool (lane) analyses the file.
@@ -95,6 +99,33 @@ fn write_out(b: &str) {
 	if let Some(f) = FILE.get() {
 		let _ = f.lock().unwrap_or_else(|e| e.into_inner()).write_all(b.as_bytes());
 	}
+}
+
+/// Never wait for the sink or write a file from a GPU callback.
+pub(super) fn body(
+    queued: Instant,
+    phase: i8,
+    elapsed: std::time::Duration,
+    bytes: usize,
+    submit: std::time::Duration,
+    gpu: Option<std::time::Duration>,
+) {
+    use std::fmt::Write as _;
+    if !on() {
+        return;
+    }
+    let Some(mut sink) = SINK.get().and_then(|s| s.try_lock().ok()) else {
+        return;
+    };
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    let t = ms(queued.saturating_duration_since(sink.t0));
+    let _ = writeln!(
+        sink.buf,
+        "B {t:.3} {phase} {:.3} {bytes} {:.3} {:.3}",
+        ms(elapsed),
+        ms(submit),
+        gpu.map_or(-1.0, ms)
+    );
 }
 
 /// Writes the rows not written yet (the event loop ended: viewer/startup.rs `run`). Nothing when the CSV is off.

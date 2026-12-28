@@ -40,7 +40,7 @@ pub struct WaterBatch {
 }
 
 /// The batches of the last overlay fields the pipe processed, oldest first, by EE field number (`publish`; the newest replaces
-/// the water drawn, so water the game stops sending goes away). Kept: `KEPT` fields, for the pack's frame smoothing (the swamp
+/// the water drawn, so water the game stops sending goes away). Normally `KEPT` fields, for the pack's frame smoothing (the swamp
 /// water's grid and its camera-fixed layer follow the camera of their own field: rac2/water.rs blends two fields).
 pub static WATER: Mutex<VecDeque<(u64, Arc<Vec<WaterBatch>>)>> = Mutex::new(VecDeque::new());
 
@@ -49,12 +49,15 @@ pub const KEPT: usize = 4;
 
 /// The overlay field `field` sent these batches (an older or equal field number starts the history again: a savestate load).
 pub fn publish(field: u64, batches: Vec<WaterBatch>) {
+    // A one-field-late display needs N-1 even if the worker has
+    // published N+3 before its next queue wait. Preserve complete pairs.
+    let keep = if crate::devtune::f32("shield_phase", 0.) > 0.5 { 8 } else { KEPT };
     if let Ok(mut w) = WATER.lock() {
         if w.back().is_some_and(|b| b.0 >= field) {
             w.clear();
         }
         w.push_back((field, Arc::new(batches)));
-        while w.len() > KEPT {
+        while w.len() > keep {
             w.pop_front();
         }
     }

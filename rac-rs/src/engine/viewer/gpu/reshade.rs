@@ -307,7 +307,9 @@ impl Gpu {
 		} else {
 			crate::viewer::scene_msaa::att(msaa, Some(view), wgpu::Operations { load, store: wgpu::StoreOp::Discard })
 		};
-		let depth_load = if direct { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load };
+		let native = if !rs && direct {self.upscale.native_hud(&self.depth)} else {None};
+        let depth = if native.is_some() {&self.depth} else {depth};
+        let depth_load = if direct && native.is_none() { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load };
 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
 			label: Some("hud"),
 			color_attachments: &[Some(color)],
@@ -322,6 +324,10 @@ impl Gpu {
 		});
 		if let Some((st, pipes)) = on {
 			st.targets.copy_back(pipes, &mut pass);
+        } else if let Some((pipe,group))=native {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0,group,&[]);
+            pass.draw(0..3,0..1);
 		} else if direct {
 			self.upscale.copy_at_hud(&self.device, &mut pass);
 			self.retail_glow.composite_hud(&mut pass); // [b159 V4-1] a pack's late glow, over the upscaled picture

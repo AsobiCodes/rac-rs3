@@ -17,13 +17,14 @@ fn unit(v: V) -> V {
 }
 // A deployed field supplies the horizontal outward axis scaled by the
 // horizontal radius, and the vertical radius in z. The globe uses its fit.
-fn surface(at: V, axes: Option<V>, flat: bool, diameter: f32) -> (V, f32, f32, V) {
+fn surface(at: V, axes: Option<V>, flat: bool, diameter: f32, visual:bool) -> (V, f32, f32, V) {
 	if flat {
 		if let Some([x, y, z]) = axes.filter(|a| a[2] > 0. && a[0].hypot(a[1]) > 0.01) {
 			let scale = diameter / 2.45;
 			return (at, x.hypot(y) * scale, z * scale, unit([x, y, 0.]));
 		}
-	} else if let Some((c, r)) = crate::viewer::shield_track::bubble() {
+	} else if let Some((c, r)) = if visual { crate::viewer::shield_track::displayed_bubble() }
+        else { crate::viewer::shield_track::bubble() } {
 		return (c, r.max(0.1), r.max(0.1), [0., 1., 0.]);
 	}
 	(at, diameter * 0.5, diameter * 0.5, [0., 1., 0.])
@@ -71,7 +72,7 @@ pub(super) fn emit(part: &Part, at: &At<'_>, time: f32, flat: bool, out: &mut Ve
 	if flat {
 		return super::look_holo::emit(part, at, time, out, lights);
 	}
-	let (centre, r, h, n) = surface(at.pos, at.normal, flat, part.size[0]);
+	let (centre, r, h, n) = surface(at.pos, at.normal, flat, part.size[0],true);
 	let axis = unit([n[1], -n[0], 0.]);
 	let mut skin = parts::base(part, if flat { 7 } else { 8 }, centre, time, at.rgb, tune("wfx_cell_ripple_s", 0.68));
 	skin.b[..3].copy_from_slice(&n);
@@ -108,7 +109,7 @@ pub(super) fn emit(part: &Part, at: &At<'_>, time: f32, flat: bool, out: &mut Ve
 // Release panels across the old surface. Their closed-form motion continues
 // after the emitter vanishes and does not depend on camera or display rate.
 pub(super) fn fracture(part: &Part, at: &At<'_>, time: f32, flat: bool, q: u8, seed: u32, out: &mut Vec<Card>) {
-	let (c, r, h, n) = surface(at.pos, at.normal, flat, part.size[0]);
+	let (c, r, h, n) = surface(at.pos, at.normal, flat, part.size[0],false);
 	let pitch = super::field_light::pitch(flat);
 	let count = parts::count_at(32, q) as u32;
 	for i in 0..count {
@@ -227,7 +228,7 @@ impl Impulses {
 				}
 				continue;
 			}
-			let (c, r, h, n) = surface(source.pos, source.normal, flat, grid.size[0]);
+			let (c, r, h, n) = surface(source.pos, source.normal, flat, grid.size[0],false);
 			let mut emitted = 0;
 			for path in obs {
 				// Wake spans and moving feet are decoration, never new incoming projectiles.

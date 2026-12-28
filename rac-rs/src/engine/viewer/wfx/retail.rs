@@ -16,6 +16,8 @@ type V = [f32; 3];
 type Runs = BTreeMap<PartKey, Vec<Vertex>>;
 #[path = "shock_layers.rs"]
 mod shock_layers;
+#[path = "lash_layers.rs"]
+mod lash_layers;
 const W: usize = 128;
 const H: usize = 72;
 const N: usize = W * H;
@@ -102,6 +104,7 @@ impl WeaponFx {
 	fn flash_layers_with_sources(&mut self, tris: &[WorldTri], sources: &[Option<(u8, u64)>]) {
 		let meter = &mut self.retail;
 		meter.strips.clear();
+		meter.owned_links = 0;
 		meter.strip_tris.clear();
 		meter.art_ids = [None;2];
 		meter.art_keys = [None;2];
@@ -118,7 +121,9 @@ impl WeaponFx {
 		}
 		if meter.lash.is_some() && !self.lash_mesh.is_empty() && crate::gfx::graphics().enhanced() && crate::wfx_option::enabled() {
 			if let (Some(edges), Some(lens)) = (meter.view.and_then(|v| v.lash_edges), meter.lens) {
-				meter.collect_strips(tris, sources, edges, lens);
+				if crate::devtune::f32("lash_layers", 1.) <= 0.5 || !meter.owned_lash(tris, sources, edges, lens) {
+					meter.collect_strips(tris, sources, edges, lens);
+				}
 			}
 		}
 		// Include alpha-over cloud art only for the Hydra pass. Other meters
@@ -138,6 +143,7 @@ pub(super) struct Retail {
 	lens: Option<Lens>,
 	pub(super) phase: Option<f32>,
 	strips: Vec<Strip>,
+	owned_links: usize,
 	strip_tris: Vec<(Id, [[f32;4];3])>,
 	art_ids: [Option<u64>;2],
 	art_keys: [Option<u32>;2],
@@ -381,7 +387,15 @@ impl Retail {
 		let mut last = [None;2];
 		let mut adjacent = [0;2];
 		let trace = crate::devtune::f32("wfx_dump_lamps", 0.) > 0.;
-		let field = self.view.unwrap().field;
+		let view = self.view.unwrap();
+		let field = view.field;
+		// PAL 35a77c..35a7cc. The two early connector passes have different
+		// greens. Match only a complete pair on a live, anchored lash.
+		let warm = view.selector < 2;
+		let connector = if warm { [[128,64,32], [128,32,32]] } else { [[32,64,128];2] };
+		// PAL 359fe8..35a04c and gs_layers::fix_colour. FIX 26 on
+		// (255,32,32) yields (51,6,6), after integer truncation.
+		let trail = if warm { [51,6,6] } else { [13,26,51] };
 		if trace {
 			eprintln!("[wfx lash anchors] field {field} joints {:?} trail {:?}", edges.connector, edges.trail);
 		}
@@ -409,10 +423,10 @@ impl Retail {
 			if !material(q,n,kind,src) { continue; }
 			let (a,b) = q.split_at(n);
 			if kind == 0 {
-				if !corners(a,[32,64,128],95,false,1.) || !corners(b,[32,64,128],95,false,1.) { continue; }
+				if !corners(a,connector[0],95,false,1.) || !corners(b,connector[1],95,false,1.) { continue; }
 			} else {
 				// gs_layers::fix_colour has folded FIX into RGB and set As to 128.
-				if !corners(a,[78;3],128,j==7,1.) || !corners(b,[13,26,51],128,j==7,0.33) { continue; }
+				if !corners(a,[78;3],128,j==7,1.) || !corners(b,trail,128,j==7,0.33) { continue; }
 			}
 			let Some([start,finish]) = paired_edges(a,b,kind,lens) else { continue };
 			// The displayed GS chain and sampled RAM joints can be at different
@@ -449,6 +463,7 @@ impl Retail {
 	}
 
 	fn hide_strips(&mut self, runs: &mut Runs, field: u32) {
+		if self.strips.is_empty() && !self.strip_tris.is_empty() { return self.hide_owned(runs, field); }
 		let mut count = [0;2];
 		let mut used = 0u32;
 		if !self.strips.is_empty() {
@@ -482,11 +497,19 @@ impl Retail {
 	}
 }
 
+fn clear_meter(sum: &mut Vec<V>, strongest: &mut Vec<V>) {
+	for grid in [sum, strongest] {
+		grid.resize(N, [0.; 3]);
+		grid.fill([0.; 3]);
+	}
+}
+
 impl Retail {
 	pub fn begin(&mut self) {
 		self.lash = None;
 		self.sources.clear();
 		self.strips.clear();
+		self.owned_links = 0;
 		self.strip_tris.clear();
 		self.art_ids = [None;2];
 		self.art_keys = [None;2];
@@ -526,10 +549,8 @@ impl Retail {
 		let violet = if arc.is_some() { tune("wfx_hydra_band", 1.25).clamp(0.,2.) } else { 0. };
 		let (mut rings, mut clouds) = (0,0);
 		let haze = if self.wearer.is_some() { tune("wfx_lash_haze", 0.16).min(1.) } else { 1. };
-		self.sum.resize(N, [0.; 3]);
-		self.sum.fill([0.; 3]);
-		self.strongest.resize(N, [0.; 3]);
-		self.strongest.fill([0.; 3]);
+		let lazy = crate::viewer::partfx::walk();
+		if !lazy { clear_meter(&mut self.sum, &mut self.strongest); }
 		let mut selected = Vec::new();
 		for (&key, verts) in runs.iter_mut() {
 			let regular = key.1 && !layer_fx::early(key.2);
@@ -584,6 +605,7 @@ impl Retail {
 						v.colour[3] *= local;
 					}
 				}
+				if lazy && selected.is_empty() { clear_meter(&mut self.sum, &mut self.strongest); }
 				meter(&mut self.sum, &mut self.strongest, lens, [verts[start], verts[start + 1], verts[start + 2]], tex);
 				selected.push((key, start));
 			}
@@ -592,6 +614,9 @@ impl Retail {
 			eprintln!("[wfx hydra] field {} ring tris {rings} cloud tris {clouds}", view.field);
 		}
 		self.white.clear();
+		// A frame with no metered triangles must never read a prior grid.
+		// The independent ring/cloud edits and their log have already run.
+		if lazy && selected.is_empty() { return; }
 		self.white.extend(self.sum.iter().copied().map(min_rgb).filter(|&v| v > 1.));
 		let clipped = self.white.len();
 		let keep = (budget * N as f32).round() as usize;
@@ -645,17 +670,22 @@ impl Retail {
 			}
 		}
 		if crate::devtune::f32("wfx_dump_lamps", 0.) > 0. && !selected.is_empty() {
-			eprintln!(
-				"[wfx meter] field {} quads {} clipped {:.3}% target {:.3}% edited {} scale 1",
-				view.field,
-				selected.len(),
-				100. * clipped as f32 / N as f32,
-				100. * budget,
-				changed
-			);
+			log_meter(view.field, selected.len(), clipped, budget, changed);
 		}
 	}
 }
+
+fn log_meter(field: u32, quads: usize, clipped: usize, budget: f32, changed: i32) {
+	eprintln!(
+		"[wfx meter] field {} quads {} clipped {:.3}% target {:.3}% edited {} scale 1",
+		field,
+		quads,
+		100. * clipped as f32 / N as f32,
+		100. * budget,
+		changed
+	);
+}
+
 fn white_budget(held: u8, points: &[WfxPoint]) -> (bool, f32, f32) {
 	use exposure::{Emitter, emitter};
 	let fan = points.iter().any(|p| p.tag == 32 + held && emitter(p.tag) == Emitter::Fan);

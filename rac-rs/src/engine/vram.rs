@@ -3,18 +3,30 @@
 //! pages by it BEFORE they are loaded. `report` = one log line per level by kind.
 //! Tests: `RAC_VRAM_GB=N` acts as a card of N GB, here and as a real limit in our copy of wgpu-hal (vulkan/device.rs `rac_pretended`).
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+mod budget;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Kept free when a level's pages are chosen: moving bodies, effects, the upscaler, the pictures in the size of the screen.
 ///
 /// A third of the room inside our own blocks is taken off once a level was left: after a planet change the allocator keeps blocks of 256 MB with little in them (8 GB card:
 /// 3 GB), which Windows counts as used, and what comes after the packet are small things that go in there. The large pages get blocks of their own.
 pub fn reserve(d: &wgpu::Device) -> usize {
-	let screen = PIXELS.load(Ordering::Relaxed) as usize * 72;
+	let sizes = PIXELS.load(Ordering::Relaxed);
+	let input = sizes as u32;
+	let display = (sizes >> 32) as u32;
 	// A 6 GB card (5.5 GB for us): 1.6 to 1.9 GB came after the packet on Marcadia and Veldin, the map was loaded again 10 s into the game with the smallest pages and
 	// the game stood for 11.6 s. These pages at once.
 	let small = crate::devtune::f32("vram_small", 1.) > 0.5 && now().is_some_and(|c| c.budget < 6_600_000_000);
-	let full = 1_350_000_000 + screen + if small { 600_000_000 } else { 0 };
+	// Window creation can still report the smaller startup surface. The
+    // low-water mark must stay free *after* admitting live pose/effect buffers.
+    // Budget it only on a fresh auto choice, never during an emergency reload.
+    let margin=if small && wanted().is_none() && crate::devtune::f32("room_margin",0.)>0.5 {
+        LOW as usize
+    } else {0};
+	let fit = small && wanted().is_none() && least() == 0 && budget::enabled();
+	let screen = (if fit { input.max(display) } else { input }) as usize * 72;
+	let safety = if fit { budget::battle_margin(margin, LOW as usize) } else { margin };
+	let full = 1_350_000_000 + screen + if small { 600_000_000 + safety } else { 0 };
 	// The level in play is loaded again because the card ran short: what the reserve is for lies on the card already and is counted in `used`. Taken
 	// off a second time it gave a 6 GB card the smallest pages with 1.1 GB free. Only the packet's own pictures are made anew.
 	if least() > 0 && crate::devtune::f32("vram_again", 1.) > 0.5 {
@@ -25,14 +37,17 @@ pub fn reserve(d: &wgpu::Device) -> usize {
 		return full;
 	}
 	let inside = d.generate_allocator_report().map_or(0, |r| r.total_reserved_bytes.saturating_sub(r.total_allocated_bytes)) as usize;
-	full.saturating_sub(inside / 3).max(LEAST)
+	// A partly occupied slab cannot generally accommodate one large texture.
+	let credit = if fit { (inside / 3).min(128 << 20) } else { inside / 3 };
+	full.saturating_sub(credit).max(LEAST)
 }
 static LEFT: AtomicBool = AtomicBool::new(false);
 const LEAST: usize = 400_000_000;
-static PIXELS: AtomicU32 = AtomicU32::new(2560 * 1440);
+static PIXELS: AtomicU64 = AtomicU64::new((2560 * 1440) * ((1 << 32) + 1));
 /// The window's size, before a level's pages are chosen.
-pub fn window(w: u32, h: u32) {
-	PIXELS.store(w.saturating_mul(h), Ordering::Relaxed);
+pub fn window(render: (u32, u32), output: (u32, u32)) {
+	let pixels = budget::pixels(render, output);
+	PIXELS.store(pixels, Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug)]

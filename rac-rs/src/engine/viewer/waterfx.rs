@@ -44,6 +44,7 @@
 use super::*;
 
 mod shader;
+mod empty;
 mod liquid_pass;
 mod currents;
 mod lava_far;
@@ -200,6 +201,7 @@ pub(super) struct WaterFx {
 	shore_u: wgpu::Buffer,
 	grid_ib: Option<(wgpu::Buffer, u32, u32)>,
 	geo_draw: Option<(u32, u32)>,
+	coverage: empty::Coverage,
 	/// [PC] perf (build 118 C4): this frame's scissor rectangles of the bed, mirror and shade passes (`scissor.rs`; default = full).
 	scis: scissor::Rects,
 	/// [PC] Geometric sea: per prop slot its last place and turn and the frames since it last moved (`track_props`), and the

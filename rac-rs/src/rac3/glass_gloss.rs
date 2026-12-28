@@ -19,7 +19,7 @@ pub fn off() -> bool {
 }
 
 /// A level page with some cover but no solid texel.
-pub fn see_through(tex: &HashMap<u32, Texture>, key: u32) -> bool {
+pub fn see_through(tex: &rac_engine::viewer::gpu::plan64::Images, key: u32) -> bool {
 	let key = key & KEY_MASK;
 	key >> 16 == LEVEL && tex.get(&key).is_some_and(|t| known(key, t))
 }
@@ -58,15 +58,17 @@ fn place(p: [[f32; 3]; 3]) -> [Corner; 3] {
 }
 
 /// The metal packets of `c` without the faces on its glass; None when none is left. The corners stay: a pose carries them by number.
-pub fn packets(c: &MobyClass, tex: &HashMap<u32, Texture>) -> Option<Vec<MetalPacket>> {
-	let mut out = c.metal.clone();
-	if !off() {
-		return Some(out);
-	}
+pub fn packets(c: &MobyClass, tex: &rac_engine::viewer::gpu::plan64::Images) -> Option<Vec<MetalPacket>> {
+	if !off() { return Some(c.metal.clone()); }
 	let mut keys: Vec<u32> = c.mesh.faces.iter().map(|f| f.0 & KEY_MASK).collect();
 	keys.sort_unstable();
 	keys.dedup();
 	keys.retain(|&k| see_through(tex, k));
+    by_pages(c,&keys)
+}
+
+pub(crate) fn by_pages(c:&MobyClass,keys:&[u32])->Option<Vec<MetalPacket>> {
+    let mut out=c.metal.clone();
 	if keys.is_empty() {
 		return Some(out);
 	}

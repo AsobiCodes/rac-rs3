@@ -1,6 +1,9 @@
 //! Specialize the loaded material library without changing the shipped art files.
 //! Only known source patterns are rewritten. Keep every visibility query, light,
 //! blend weight, sample position, and summation order. A different library passes through.
+#[path = "forward_budget.rs"]
+pub(super) mod forward_budget;
+
 fn section(s: &mut String, start: &str, end: &str, edits: &[(&str, &str)]) {
 	let Some(a) = s.find(start) else { return };
 	let Some(n) = s[a..].find(end) else { return };

@@ -137,6 +137,7 @@ impl Prep {
 		self.dlss_on = false;
 		let Some(s) = s else { return };
 		self.slot_build(device, formats);
+		let dlss_key = (s.kind == Kind::Dlss).then(|| self.dlss_key(sizes, s.ratio));
 		let Some(gpu) = self.slot.as_mut() else {
 			self.slot_on = false; // refused just now (pipe_guard): rscale_sync plans the window size from the next frame
 			return;
@@ -149,8 +150,7 @@ impl Prep {
 			f.drop_ctx();
 		}
 		// [PC] DLSS (dlss_frame.rs): NGX once on the window's device (else no upscaler, logged), the feature for these sizes and mode.
-		if s.kind == Kind::Dlss {
-			let key = super::dlss_frame::key_of(sizes, s.ratio, self.dlss_row); // = `dlss_key` (the borrow of `slot` is live here)
+		if let Some(key) = dlss_key {
 			self.dlss_on = super::dlss_frame::ready(&mut self.dlss, device, queue, key, self.dlss_row);
 		} else if let Some(d) = self.dlss.as_mut() {
 			d.drop_feat();
@@ -173,7 +173,7 @@ impl Prep {
 	/// The DLSS feature key of this frame at `sizes` and window / render `ratio`, with the preset latched in `upscale_begin`
 	/// (`dlss_row`), never a fresh read: the idle check and `slot_begin` must see the same key (review REVIEW3 F1).
 	pub(super) fn dlss_key(&self, sizes: ((u32, u32), (u32, u32)), ratio: f32) -> super::dlss_frame::Key {
-		super::dlss_frame::key_of(sizes, ratio, self.dlss_row)
+		super::dlss_frame::key_of((self.dlss_ceiling.unwrap_or(sizes.0), sizes.1), ratio, self.dlss_row)
 	}
 
 	/// This frame runs FSR 3.1 / 4 (FidelityFX) or DLSS in the slot, so it needs the temporal inputs (jitter, motion vectors, depth).
@@ -186,6 +186,12 @@ impl Prep {
 	pub(in crate::viewer) fn direct_hud(&self) -> bool {
 		self.direct_hud && self.slot_on()
 	}
+
+    pub(in crate::viewer) fn native_hud(&self, scene:&wgpu::TextureView)
+        ->Option<(&wgpu::RenderPipeline,&wgpu::BindGroup)> {
+        if !self.native_hud || !self.direct_hud() || self.grade.is_some() {return None;}
+        self.slot()?.native_draw(scene)
+    }
 
 	pub(in crate::viewer) fn copy_at_hud(&self, device: &wgpu::Device, pass: &mut wgpu::RenderPass<'_>) {
 		if let Some(g) = self.slot() {
@@ -235,14 +241,14 @@ impl Prep {
 	/// At the split point: the upscaler from the scene's MSAA colour `msaa` into the window-size targets. FSR 3.1 / 4: resolve,
 	/// reactive mask, the FidelityFX dispatch (ffx_frame.rs), the copy; DLSS the same without the mask. A frame in which neither
 	/// records (its runtime refused just now; the slot is off from the next plan, `active`) gets the plain bilinear scale.
-	pub(super) fn slot_encode(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, cuts: &mut crate::viewer::presenter::Cuts, msaa: &wgpu::TextureView) {
+	pub(super) fn slot_encode(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, cuts: &mut crate::viewer::presenter::Cuts, msaa: &wgpu::TextureView, resolved:bool) {
 		let grade = self.grade.is_some();
 		let Some(g) = self.slot.as_ref().filter(|_| self.slot_on) else { return };
 		if !self.ffx_on && !self.dlss_on {
 			g.encode_plain(device, enc, msaa, grade);
 			return;
 		}
-		g.resolve(enc, msaa);
+		if !resolved { g.resolve(enc, msaa); }
 		g.mid_init(enc);
 		let f = super::ffx_frame::FrameIn { jitter: self.jitter, cut: self.reset, frame: self.frame, far: self.cam.0, fov_y: self.cam.1, sharp: self.sharp };
 		// One upscaler per frame: only the chosen one records, so FSR 3 and DLSS never both take the DX12 submit hook (review R16 F6).

@@ -3,7 +3,7 @@
 //! The new vertices go into the first hole of the buffer that is large enough; every other slot keeps its number and its vertices.
 
 use super::props_append::{meshes_known, new_slots};
-use super::props_retex::retexture;
+use super::props_retex::retexture_with;
 use super::*;
 use std::ops::Range;
 
@@ -65,6 +65,7 @@ impl Gpu {
 		let sizes: Vec<(usize, usize)> = moves.iter().map(|&(s, c)| (s, built.ranges[which(c)].len())).collect();
 		let vsz = std::mem::size_of::<Vertex>();
 		let vcap = (scene.props.vbuf.size() as usize / vsz).min(scene.props_sj.as_ref().map_or(usize::MAX, |b| b.size() as usize / 8));
+		let vcap = plan64::body_install::legacy_capacity(scene, vcap);
 		let Some(ranges) = settle(&scene.props_ranges, &sizes, vcap) else { return false };
 		for (&c, m) in changed.iter().zip(&meshes) {
 			// A class without a slot may have been built anew since it had one.
@@ -79,13 +80,15 @@ impl Gpu {
 		if !classes.iter().all(|c| scene.class_faces.contains_key(c)) {
 			return false;
 		}
-		let layout = retexture(&scene.class_faces, &scene.tex_slots, &classes, &ranges, &scene.props_order, &changed);
-		if layout.indices.len() * 4 > scene.props.ibuf.size() as usize {
+		let layout = retexture_with(&scene.class_faces, &scene.tex_slots, &classes, &ranges, &scene.props_order, &changed, Some(scene));
+		if layout.index_bytes() > scene.props.ibuf.size() as usize {
 			return false;
 		}
 		let end = ranges.iter().map(|r| r.end).max().unwrap_or(0);
 		if scene.props_model.len() < end {
-			scene.props_model.resize(end, <Vertex as bytemuck::Zeroable>::zeroed());
+			let old = scene.props_model.len();
+			let tail = scene.props_model.tail();
+			tail.resize(tail.len() + end - old, <Vertex as bytemuck::Zeroable>::zeroed());
 		}
 		for &(s, c) in moves {
 			let (k, r) = (which(c), ranges[s].clone());
@@ -103,7 +106,7 @@ impl Gpu {
 		}
 		scene.props_ranges = ranges;
 		scene.props_class = classes;
-		queue.write_buffer(&scene.props.ibuf, 0, bytemuck::cast_slice(&layout.indices));
+		layout.upload(&self.device, queue, scene);
 		scene.props.draws = layout.draws;
 		scene.slot_runs = layout.slot_runs;
 		for (s, f) in layout.faces {
@@ -120,6 +123,7 @@ impl Gpu {
 		scene.clip_masked = Vec::new();
 		scene.clip_view = None;
 		scene.clip_queue = Vec::new();
+		plan64::body_install::legacy_changed();
 		true
 	}
 }

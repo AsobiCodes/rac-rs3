@@ -6,6 +6,8 @@
 // singular-normal fallback. The general evaluator remains available for A/B.
 #[cfg(target_arch="x86_64")]
 mod packed;
+#[cfg(all(target_arch="x86_64", not(target_feature="avx")))]
+pub(super) mod fast;
 use super::{MobyClass, Posed};
 use rac_formats::anim;
 use rayon::prelude::*;

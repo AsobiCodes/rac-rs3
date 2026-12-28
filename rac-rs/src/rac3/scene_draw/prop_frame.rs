@@ -22,6 +22,17 @@ pub(super) struct Frame {
     bent: crate::prop_stretch::Kept,
 }
 
+// Keep the window's Rc-backed Props and Frame out of the worker closure.
+// The slot and scale are resolved before any append, in the same order
+// that controls the live ray admission budget.
+pub(super) struct TraceRows<'a> {
+    order: Vec<(usize, &'a MobyRec, f32)>,
+    decoded: &'a HashMap<u32, Arc<MobyClass>>,
+    skins: &'a PoseSkins,
+    cast: &'a rac_engine::viewer::studio::Casting,
+    posed: &'a HashMap<usize, Arc<Posed>>,
+}
+
 // Props contain Rc and belong to the window thread. Only Send data goes in PROPS.
 thread_local! {
     static SPARE: RefCell<Frame> = RefCell::new(Frame::default());
@@ -36,6 +47,7 @@ impl Frame {
     pub fn take(pool: &mut Props, list: &[MobyRec], clock:f64) -> Self {
         let mut f = SPARE.with_borrow_mut(std::mem::take);
         let n = pool.slots.len();
+        let cap = rac_engine::devtune::f32("portrait_cap", 0.) > 0.5;
         f.props.clear();
         f.props.extend(pool.slots.iter().copied().map(hidden));
         f.centres.clear();
@@ -61,7 +73,8 @@ impl Frame {
                     let Some(&si) = slots.get(*k) else { continue };
                     *k += 1;
                     // [P88 HELMET] The slot stays hidden.
-                    if pool.wardrobe.look() == Some(4) && pool.p9_identity.get(&m.class) == Some(&crate::studio::HELMET) { continue }
+                    if cap && crate::visor::is(m.class) { continue }
+                    if (cap || pool.wardrobe.look() == Some(4)) && pool.p9_identity.get(&m.class) == Some(&crate::studio::HELMET) { continue }
                     f.placed.push((m.addr, si));
                     f.props[si] = placed(m, c);
                     tints[si] = class_tint(m.tint, c);
@@ -83,13 +96,21 @@ impl Frame {
         f
     }
 
-    pub fn send_pose(&self,g:&mut Gpu,pool:&Props,list:&[MobyRec],eye:Option<[f32;3]>){
+    pub fn send_pose(&self,g:&mut Gpu,pool:&Props,list:&[MobyRec],eye:Option<[f32;3]>,new_bodies:bool){
         // The largest solid body gives a film its light (a ship in space).
         g.film_body = self.placed.iter().filter(|_| g.fog_film).filter_map(|&(record, slot)| {
             let m = list.iter().find(|m| m.addr == record).filter(|m| m.alpha == 128 && !m.additive)?;
             Some((self.radii[slot]?, m.light))
         }).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, light)| light);
         if !g.begin_winner_cast(){return;}
+        if new_bodies {
+            g.prepare_cast_pages(self.placed.iter().filter_map(|&(_, slot)| {
+                let id = self.props[slot].class_id;
+                let class = pool.decoded.get(&id)?;
+                if pool.jobs.installed(slot, class) { return None }
+                Some((slot, class, *pool.p9_identity.get(&id)?))
+            }), &pool.tex);
+        }
         // Preserve the record order within each group. Prioritise the
         // local wardrobe and detailed equipment before scenery can fill
         // the live page bank. Blended entries stay in their original order.
@@ -166,12 +187,12 @@ impl Frame {
         cleared
     }
 
-    pub fn trace(&self, g: &mut Gpu, pool: &Props, list: &[MobyRec],
-        eye: Option<[f32; 3]>, cleared: bool) {
-        if !rac_engine::viewer::studio::active(g.level) {return}
+    pub fn trace_rows<'a>(&'a self, g: &mut Gpu, pool: &'a Props, list: &'a [MobyRec],
+        eye: Option<[f32; 3]>, cleared: bool) -> Option<TraceRows<'a>> {
+        if !rac_engine::viewer::studio::active(g.level) {return None}
         let anchor = g.studio_anchor;
         let eye = eye.filter(|_| rac_engine::view_cull::on());
-        let Some(trace)=g.studio_dynamic() else { return };
+        let trace=g.studio_dynamic()?;
         if !cleared {let _s=rac_engine::viewer::profile::span("tr_clear"); trace.clear();}
         let roles=trace.profile_roles();
         let body=roles.then(||list.iter().filter(|m|m.class==m.hdr && m.pose.as_ref().is_some_and(|p|p.len()==111))
@@ -205,26 +226,37 @@ impl Frame {
             if fits {room-=n;}
             fits
         }));
-        for (_,si,m) in order {
-            let Some(c)=pool.decoded.get(&m.class) else {continue};
-            let points=self.fx_posed.get(&si).map_or(&c.mesh.positions, |pose|&pose.0);
-            let scale=self.props[si].scale;
-            if let Some((form,corners))=pool.skins.shell(si) {
-                let _s=rac_engine::viewer::profile::span("tr_shell");
-                trace.add_shell(corners,form,m.pos,m.rows,scale);
+        if order.is_empty() { return None; }
+        let order = order.into_iter().map(|(_, si, m)| (si, m, self.props[si].scale)).collect();
+        Some(TraceRows { order, decoded: &pool.decoded, skins: &pool.skins,
+            cast: &pool.cast, posed: &self.fx_posed })
+    }
+}
+
+impl TraceRows<'_> {
+    pub(super) fn append(self, trace: &mut Trace, beside: bool) {
+        for (si, m, scale) in self.order {
+            let Some(c)=self.decoded.get(&m.class) else {continue};
+            let points=self.posed.get(&si).map_or(&c.mesh.positions, |pose|&pose.0);
+            if let Some((form,corners))=self.skins.shell_owned(si) {
+                let _s=(!beside).then(|| rac_engine::viewer::profile::span("tr_shell"));
+                trace.add_shell_owned(corners,form,m.pos,m.rows,scale);
                 continue;
             }
-            let _s=rac_engine::viewer::profile::span("tr_body");
-            if let Some(f)=rac_engine::viewer::pose_cache::rays::form(c,scale).filter(|f|f.corners<=points.len()) {
-                trace.sampled(points,&f.at,&f.faces,m.pos,m.rows,scale);
+            let _s=(!beside).then(|| rac_engine::viewer::profile::span("tr_body"));
+            // ray_shell can start a builder. Its entire path stays serial.
+            if !beside && let Some(f)=rac_engine::viewer::pose_cache::rays::form(c,scale).filter(|f|f.corners<=points.len()) {
+                trace.sampled_owned(points,&f,m.pos,m.rows,scale);
                 continue;
             }
-            if !pool.cast.trace(trace,m.class,points,m.pos,m.rows,scale){
+            if !self.cast.trace(trace,m.class,points,m.pos,m.rows,scale){
                 trace.add_class(points,c,m.pos,m.rows,scale);
             }
         }
     }
+}
 
+impl Frame {
     pub fn late(&mut self, addrs: &[u32]) -> &[usize] {
         self.late.clear();
         if !addrs.is_empty() {

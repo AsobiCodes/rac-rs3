@@ -23,6 +23,9 @@ pub fn scene(l: &modpage::List, suit: Option<u16>) -> (Page, Vec<Prim>) {
 			modpage::Who::Class(c) => Some(c),
 		};
 		p.model(class, rac_engine::vendor_page::thumbnail(class));
+		if !hero && rac_engine::devtune::f32("weapon_upright", 0.) > 0.5 {
+			p.model_basis = class.and_then(crate::orbit::show::weapon_basis);
+		}
 		p.grounded = hero;
 		p.still = hero;
 		p.heading = m.heading;
@@ -65,11 +68,14 @@ pub fn draw(g: &mut Gpu, iso: &str) -> bool {
 	};
 	crate::modern2_vendor_page::disc(iso);
 	let hero = l.model.is_some_and(|m| m.who == modpage::Who::Hero);
+	// Take one snapshot before entering the preview queue. The asset and
+	// the stage must use the same suit even across a change of appearance.
+	let suit = if hero { crate::orbit::suit() } else { None };
 	crate::modern2_vendor_page::prepare(l.pictures.iter().map(|p| p.class).chain(l.model.and_then(|m| match m.who {
 		modpage::Who::Class(c) => Some(c),
-		modpage::Who::Hero => crate::orbit::suit(),
+		modpage::Who::Hero => suit,
 	})));
-	let (page, mut prims) = scene(&l, crate::orbit::suit());
+	let (page, mut prims) = scene(&l, suit);
 	if prims.is_empty() {
 		// The stage draws only with a scene.
 		prims.push(Prim::ClipPop);

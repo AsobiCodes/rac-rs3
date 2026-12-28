@@ -31,6 +31,12 @@ pub mod underlay; pub mod lawn;
 mod meshes; pub mod plain; // [PC] plain-mesh terrain (R&C2): vegfx/plain.rs
 pub(super) mod pipes;
 mod shader;
+mod touch_grid;
+mod motion;
+mod encode;
+mod occlusion;
+mod blade;
+mod setup;
 mod spots; // [b56 Q6] pure moves out of this file
 mod leaves;
 pub mod census; // [b85 F] disc census of the leaf and ground rules (rac-rs#123)
@@ -394,6 +400,8 @@ struct Cell {
 }
 
 struct Plan {
+    occ: Option<occlusion::Models>,
+    motion_bind: Option<wgpu::BindGroup>,
     kit:Option<external::Kit>,
 	vbuf: wgpu::Buffer,
 	ibuf: wgpu::Buffer,
@@ -412,6 +420,8 @@ struct Plan {
 }
 
 pub struct VegFx {
+    occlusion: Option<occlusion::Occlusion>,
+    motion: Option<motion::Motion>,
     capture: Option<capture::Capture>,
 	/// Blade, mesh, leaf per fire-shadow set (vegfx/pipes.rs).
 	pipes: metalpipe::Pipes<pipes::Set>,
@@ -434,22 +444,6 @@ pub struct VegFx {
 }
 
 impl VegFx {
-	pub(super) fn new(device: &wgpu::Device, ulayout: &wgpu::BindGroupLayout, tex_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth_format: wgpu::TextureFormat) -> VegFx {
-		let src = super::studio::veg_source(device, super::texfilter::frag_w_fix(pipes::source_with(super::volfog::soft::early(device))));
-		let shader = super::flitquad::Modules::new(device, "veg", src); // [PC] plain + fire module (flitquad.rs)
-		let vlayout = crate::viewer::registry::group(&device, &wgpu::BindGroupLayoutDescriptor {
-			label: Some("veg"),
-			entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None }, burnmap::BurnTex::layout_entry()],
-		});
-		let empty = crate::viewer::registry::group(&device, &wgpu::BindGroupLayoutDescriptor { label: Some("veg empty"), entries: &[] });
-		let layout = crate::viewer::registry::layout(&device, &wgpu::PipelineLayoutDescriptor { label: Some("veg"), bind_group_layouts: &[Some(ulayout), Some(tex_layout), Some(&empty), Some(&vlayout)], immediate_size: 0 });
-		let pipes = pipes::pipes(device, layout, shader, format, depth_format);
-		let ubuf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("veg uniforms"), size: std::mem::size_of::<VegU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-		let burntex = burnmap::BurnTex::new(device);
-		let ubind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("veg"), layout: &vlayout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&burntex.view) }] });
-		VegFx { capture: capture::Capture::new(), pipes, ubuf, ubind, burntex, start: std::time::Instant::now(), plan: None, src: None, job: None, draws: Vec::new(), trail: Vec::new(), hero: None, objs: Vec::new() }
-	}
-
 	/// Every frame (the game's frame upload, with the particles): the hero's position (R&C1 `RetailFx::hero`) and the mobys the
 	/// game drew in the last field (class, position, scale); None / empty outside the game's levels.
 	pub fn actors(&mut self, hero: Option<[f32; 3]>, mobys: impl Iterator<Item = (u32, [f32; 3], f32)>) {
@@ -510,6 +504,7 @@ impl VegFx {
 	/// not Off). `map`: the burn map, its changes uploaded while the vegetation is shown.
 	pub(super) fn prepare(&mut self, queue: &GatedQueue, scene: &Scene, on: bool, eye: [f32; 3], vp: &[[f32; 4]; 4], burn: &burn::BurnU, map: &mut burnmap::BurnMap, ground: Option<&HashMap<u32, [f32; 3]>>) {
 		self.draws.clear();
+        if let Some(o) = self.occlusion.as_mut() {o.reset();}
 		let on = on && want() > 0;
 		if !self.plan.as_ref().is_some_and(|p| on && SHOWN.load(std::sync::atomic::Ordering::Relaxed) && p.scene_id == (scene.tfrag_set.len(), scene.radius.to_bits())) {
 			return;
@@ -520,9 +515,12 @@ impl VegFx {
 		let (a, act) = self.touch(t, eye, d.blade_end.max(d.mesh_end));
 		let leaf_d = LEAF_DIST[(self.plan.as_ref().unwrap().on >= 2) as usize];
 		let plan = self.plan.as_mut().unwrap();
-		let uni = VegU { t: [t, WIND_DIR[0] / dn, WIND_DIR[1] / dn, WIND], f: [d.blade_full, d.blade_end, d.mesh_full, d.mesh_end], k: [SATURATE, WIDEN, ROOT_DARK, TIP_LIFT], a, l: [leaf_d.0, leaf_d.1, 0.0, 0.0], act, burn: *burn, tint: plan.rows.table(|t| ground?.get(&t).copied()) };
-		queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uni));
+		let mut uni = VegU { t: [t, WIND_DIR[0] / dn, WIND_DIR[1] / dn, WIND], f: [d.blade_full, d.blade_end, d.mesh_full, d.mesh_end], k: [SATURATE, WIDEN, ROOT_DARK, TIP_LIFT], a, l: [leaf_d.0, leaf_d.1, 0.0, 0.0], act, burn: *burn, tint: plan.rows.table(|t| ground?.get(&t).copied()) };
+		let selective = (uni.burn.head[0] > 0. || uni.burn.jh[0] > 0.) && self.capture.is_none() && burnmap::selective();
+		if selective { map.bound(&mut uni.burn); }
+		touch_grid::upload(queue, &self.ubuf, &uni, eye);
 		self.burntex.upload(queue, map);
+		let trim = self.capture.is_none() && crate::devtune::f32("plant_trim", 0.) > 0.5;
 		for c in &plan.cells {
 			let (full, end) = match plan.models[c.model as usize].kind {
 				KIND_MESH => (d.mesh_full, d.mesh_end),
@@ -532,7 +530,7 @@ impl VegFx {
 			let q: [f32; 3] = std::array::from_fn(|k| eye[k].clamp(c.lo[k], c.hi[k]));
 			let dist = (0..3).map(|k| (q[k] - eye[k]) * (q[k] - eye[k])).sum::<f32>().sqrt();
 			let keep = 1.1 * ((end - dist) / (end - full)).clamp(0.0, 1.0);
-			if keep <= 0.0 || !in_view(vp, c.lo, c.hi) {
+			if keep <= 0.0 || !in_view(vp, c.lo, c.hi, trim) {
 				continue;
 			}
 			let n = c.ranks.partition_point(|&r| r < keep) as u32;
@@ -541,8 +539,13 @@ impl VegFx {
 			}
 		}
 		if let Some(kit)=plan.kit.as_mut() {
-            kit.group(queue,&plan.inst,&mut self.draws,eye,vp);
+            let no_burn = uni.burn.head[0] == 0. && uni.burn.jh[0] == 0.;
+            kit.group(queue,&plan.inst,&mut self.draws,eye,vp,&uni,no_burn,trim,selective);
+            if no_burn && let Some(o)=&mut self.occlusion {
+                o.prepare(queue,plan,&self.draws,eye,vp,&uni);
+            }
         }
+        if let Some(m) = &self.motion { m.stage(queue, plan, &self.draws, eye); }
         if let Some(capture) = self.capture.as_mut() {
             if let Err(e) = capture.frame(plan, scene, &self.draws, vp, eye, &uni) { eprintln!("lush export frame: {e}"); }
         }
@@ -554,43 +557,10 @@ impl VegFx {
 			eprintln!("veg: in view at {eye:.2?} cells {} clumps {} shrubs {} leaves {}", self.draws.len(), counts[0], counts[1], counts[2]);
 		}
 	}
-
-	/// In the level pass, after the shrubs.
-	pub(super) fn encode(&self, pass: &mut wgpu::RenderPass, scene: &Scene) {
-		let Some(plan) = self.plan.as_ref().filter(|_| !self.draws.is_empty()) else { return };
-		pass.set_bind_group(3, &self.ubind, &[]);
-		pass.set_vertex_buffer(0, plan.vbuf.slice(..));
-		pass.set_vertex_buffer(1, plan.inst.slice(..));
-		pass.set_index_buffer(plan.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-		let mut cur: Option<u8> = None;
-		let [blade, mesh, leaf] = self.pipes.fls();
-		for &(m, first, n) in &self.draws {
-			let model = &plan.models[m as usize];
-			if cur != Some(model.kind) {
-				pass.set_pipeline(match model.kind {
-					KIND_MESH => mesh,
-					KIND_LEAF => leaf,
-					_ => blade,
-				});
-				cur = Some(model.kind);
-			}
-			for &(bind, start, count) in &model.subs {
-				let group = match bind {
-					Some(i) => match scene.bind_groups.get(i) {
-						Some(g) => g,
-						None => continue,
-					},
-					None => &plan.white,
-				};
-				pass.set_bind_group(1, group, &[]);
-				pass.draw_indexed(start..start + count, 0, first..first + n);
-			}
-		}
-	}
 }
 
 /// The box is not wholly outside one side of the view frustum (m = view-projection, column-major).
-fn in_view(m: &[[f32; 4]; 4], lo: [f32; 3], hi: [f32; 3]) -> bool {
+fn in_view(m: &[[f32; 4]; 4], lo: [f32; 3], hi: [f32; 3], trim: bool) -> bool {
 	let mut out = [true; 5];
 	for k in 0..8 {
 		let p = [if k & 1 != 0 { hi[0] } else { lo[0] }, if k & 2 != 0 { hi[1] } else { lo[1] }, if k & 4 != 0 { hi[2] } else { lo[2] }];
@@ -600,6 +570,7 @@ fn in_view(m: &[[f32; 4]; 4], lo: [f32; 3], hi: [f32; 3]) -> bool {
 		out[2] &= c[1] < -c[3];
 		out[3] &= c[1] > c[3];
 		out[4] &= c[3] < 0.0;
+		if trim && out == [false; 5] { return true; } // AND can only clear flags.
 	}
 	!out.iter().any(|&o| o)
 }
@@ -1146,7 +1117,7 @@ fn plan_cpu(scene: &TfView, world: &World, src: &VegIn, on: u8) -> Option<PlanCp
 		}
 		let inst_data: Vec<VegInst> = insts.iter().map(|x| x.1).collect();
 		let kit=if on==2 || lawn::fields() {
-            external::Kit::install(&mut verts,&mut idx,&mut models,&inst_data,c.blades,on==2)
+            external::Kit::install(&mut verts,&mut idx,&mut models,&inst_data,&cells,c.blades,on==2)
         }else{None};
         Some(PlanCpu { kit, verts, idx, inst_data, models, cells, d, rows, on, scene_id: scene.id, foot, counts: (blade_n, shrub_n, leaf_n), t0 })
 	}
@@ -1451,15 +1422,20 @@ impl Gpu {
 		self.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&verts));
 		let ibuf = buffer(&self.device, "veg indices", bytemuck::cast_slice(&idx), wgpu::BufferUsages::INDEX);
 		self.queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&idx));
-		let inst = buffer(&self.device, "veg instances", bytemuck::cast_slice(&inst_data), wgpu::BufferUsages::VERTEX);
+		let mut usage = wgpu::BufferUsages::VERTEX;
+        if kit.is_some() && (self.veg.motion.is_some() || self.veg.occlusion.is_some()) { usage |= wgpu::BufferUsages::STORAGE; }
+        let inst = buffer(&self.device, "veg instances", bytemuck::cast_slice(&inst_data), usage);
+        let motion_bind = self.veg.motion.as_ref().and_then(|m| m.bind(&self.device, &self.veg.ubuf, &inst));
 		self.queue.write_buffer(&inst, 0, bytemuck::cast_slice(&inst_data));
 		let white = self.upload_texture(Some(&Texture { w: 1, h: 1, rgba: vec![[255; 4]] }));
 		let scene = self.scene.as_ref().unwrap();
-		let models: Vec<Model> = models.into_iter().map(|m| Model { kind: m.kind, subs: m.subs.into_iter().filter_map(|(k, s, n)| match k { None => Some((None, s, n)), Some(k) => scene.tex_slots.get(&k).map(|&i| (Some(i), s, n)) }).collect() }).collect();
+		let occ = self.veg.occlusion.as_ref().and_then(|_| kit.as_ref())
+            .and_then(|_| occlusion::Models::new(&verts,&idx,&models));
+        let models: Vec<Model> = models.into_iter().map(|m| Model { kind: m.kind, subs: m.subs.into_iter().filter_map(|(k, s, n)| match k { None => Some((None, s, n)), Some(k) => scene.tex_slots.get(&k).map(|&i| (Some(i), s, n)) }).collect() }).collect();
 		if c.log {
 			eprintln!("veg: {blade_n} blade clumps, {shrub_n} shrubs, {leaf_n} leaf clusters, {} models, {} cells, {} instances ({:.1} MB), {:.0} ms end to end", models.len(), cells.len(), inst_data.len(), (inst_data.len() * std::mem::size_of::<VegInst>() + verts.len() * std::mem::size_of::<VegVertex>()) as f64 / 1e6, t0.elapsed().as_secs_f64() * 1e3);
 		}
-		self.veg.plan = Some(Plan { kit, vbuf, ibuf, inst, models, cells, white, dens: d, rows, on, scene_id, foot });
+		self.veg.plan = Some(Plan { occ, motion_bind, kit, vbuf, ibuf, inst, models, cells, white, dens: d, rows, on, scene_id, foot });
 	}
 }
 

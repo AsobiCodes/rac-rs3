@@ -39,6 +39,24 @@ pub fn heading(class: Option<u16>) -> f32 {
 	class.and_then(of).map_or(if class.is_some() { 0.3 } else { 0. }, |s| s.turn.to_radians())
 }
 
+/// The shared mesh has already been posed by stand. Unlean it, change
+/// only the roll around the barrel, then put the same lean back. This
+/// also handles the whip, whose shared roll is already nonzero.
+pub fn weapon_basis(class: u16) -> Option<[[f32; 3]; 3]> {
+	let pose = of(class)?;
+	let delta = super::weapon_axes::roll(class)? - pose.roll;
+	if delta == 0. { return None; }
+	let (s, c) = pose.lean.to_radians().sin_cos();
+	let (sr, cr) = delta.to_radians().sin_cos();
+	// Rows of lean * roll(delta) * transpose(lean), for vertices and normals.
+	let yz = s * c * (cr - 1.);
+	Some([
+		[cr, sr * s, sr * c],
+		[-s * sr, c * c + s * s * cr, yz],
+		[-c * sr, yz, s * s + c * c * cr],
+	])
+}
+
 /// Leans and rolls the mesh itself, so stage and list picture agree. The front of an item looks along -Y.
 pub fn stand(class: u16, m: &mut Mesh) {
 	let Some(s) = of(class).filter(|s| s.lean != 0. || s.roll != 0.) else { return };

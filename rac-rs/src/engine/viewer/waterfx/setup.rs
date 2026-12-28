@@ -5,7 +5,7 @@ use super::*;
 
 impl WaterFx {
 	pub(in crate::viewer) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, depth_format: wgpu::TextureFormat, tex_layout: &wgpu::BindGroupLayout) -> WaterFx {
-		let (shader,layout,liquid_pass)=water_module(device,format);
+		let (shader,layout,liquid_pass,coverage)=water_module(device,format);
 		let pl = crate::viewer::registry::layout(&device, &wgpu::PipelineLayoutDescriptor { label: Some("water fx"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
 		let p_pos = crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
 			label: Some("water positions"),
@@ -152,7 +152,7 @@ impl WaterFx {
 			shore: device.create_buffer(&wgpu::BufferDescriptor { label: Some("water shore map"), size: (8 * SHORE_N * SHORE_N * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
 			shore_u: device.create_buffer(&wgpu::BufferDescriptor { label: Some("water shore map"), size: std::mem::size_of::<ShoreU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
 			grid_ib: None,
-			geo_draw: None, scis: Default::default(),
+			geo_draw: None, coverage, scis: Default::default(),
 			shore_still: Vec::new(),
 			shore_movers: Vec::new(), sky: SkyMap::new(device, format, depth_format),
 		}
@@ -211,6 +211,7 @@ impl WaterFx {
 		if self.t.as_ref().is_some_and(|t| t.key == (w, h, generation, self.sky.made())) {
 			return;
 		}
+		self.coverage.reset();
 		let make = |label, format, usage| {
 			device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
 		};
@@ -291,7 +292,7 @@ impl WaterFx {
 }
 
 fn water_module(device:&wgpu::Device,format:wgpu::TextureFormat)
-    ->(wgpu::ShaderModule,wgpu::BindGroupLayout,Option<liquid_pass::LiquidPass>) {
+    ->(wgpu::ShaderModule,wgpu::BindGroupLayout,Option<liquid_pass::LiquidPass>,empty::Coverage) {
 		// RAC_WATER_DBG=N (dev aid, off by default): fs_water returns one of its inputs as a colour (seam hunting).
 		let dbg = match std::env::var("RAC_WATER_DBG").ok().and_then(|v| v.parse::<u32>().ok()) {
 			Some(1) => "return vec4<f32>(clamp(thick / 4.0, 0.0, 1.0), select(0.0, 1.0, blended), fract((p.z - 223.0) * 50.0), 1.0);",
@@ -302,6 +303,8 @@ fn water_module(device:&wgpu::Device,format:wgpu::TextureFormat)
 			_ => "",
 		};
 		let src = SHADER.replace("//DBGHOOK", dbg) + fall_wgsl::FALL_WGSL + &skymap::wgsl(12, 13) + edge_calm::EDGE_WGSL + far_look::FAR_WGSL + steep_look::STEEP_WGSL + shore_fade::SHORE_FADE_WGSL + shore_map::SHORE_DIST_WGSL + hero_crest::HERO_CREST_WGSL + rim::RIM_WGSL + underside::UNDER_WGSL + dry_tiles::DRY_WGSL + grid_waves::GRID_WAVES_WGSL + far_lod::FAR_LOD_WGSL + nwater::NWATER_WGSL + bed_min::BED_MIN_WGSL + &skyvis_water::wgsl();
+		let mut src = src;
+		let coverage = empty::Coverage::install(&mut src);
 		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("water fx"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("water fx", currents::shade(src.clone()).into())) });
 		let tex = |binding: u32, sample_type: wgpu::TextureSampleType, multisampled: bool| wgpu::BindGroupLayoutEntry {
 			binding,
@@ -330,5 +333,5 @@ fn water_module(device:&wgpu::Device,format:wgpu::TextureFormat)
 			entries: &args,
 		});
     let extra=liquid_pass::LiquidPass::new(device,&layout,format,src);
-    (shader,layout,extra)
+    (shader,layout,extra,coverage)
 }

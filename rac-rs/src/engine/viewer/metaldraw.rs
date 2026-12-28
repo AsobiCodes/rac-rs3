@@ -7,6 +7,7 @@ use super::*;
 /// `Gpu::set_props`, capacity in vertices and indices). The shop icon / popup bolts build theirs at the panel draw.
 #[derive(Default)]
 pub(crate) struct MetalDraw {
+    pub(in super) sources: super::gpu::metal_reuse::Sources,
 	pub(in super) classes: HashMap<u32, Vec<mobies::MetalPacket>>,
 	pub(in super) tex: Option<[wgpu::BindGroup; 2]>,
 	pub(in super) props: Option<Batch>,

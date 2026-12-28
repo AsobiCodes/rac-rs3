@@ -52,6 +52,14 @@ pub struct FurParts {
 	pub skin: &'static [u32],
 }
 
+/// Complete film programs after the Studio integrations, before and after
+/// the shoreline material hooks. The camera test applies only to this pair.
+pub struct ShoreFilm {
+    pub ordinary: [u8; 32],
+    pub shoreline: [u8; 32],
+    pub absent: fn(u32, [f32; 3]) -> bool,
+}
+
 pub struct Looks {
 	/// [PC] Where the fur of the player's suit grows longer (RAC_TUNE fur_len).
 	pub fur: Option<(&'static FurParts, fn([f32; 3]) -> Fur)>,
@@ -102,6 +110,8 @@ pub struct Looks {
 	pub advanced_liquids: bool,
 	/// Studio profiles that add water outside of the scene draw list.
 	pub scenic_water: fn(u32) -> bool,
+	pub shore_film: Option<ShoreFilm>,
+	pub dome_sources: Option<[[u8;32];2]>,
 	/// Lit colour of the low mist on a toxic surface, where fitted.
 	pub sludge_air: fn(usize) -> Option<[f32; 3]>,
 	pub lava_style: fn(usize) -> Option<LavaStyle>,
@@ -232,6 +242,8 @@ pub const NONE: Looks = Looks {
 	split_water_quads: |_| false,
 	advanced_liquids: false,
 	scenic_water: |_| false,
+	shore_film: None,
+	dome_sources: None,
 	sludge_air: |_| None,
 	lava_style: |_| None,
 	quad_surface: None,

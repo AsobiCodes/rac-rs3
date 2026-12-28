@@ -57,7 +57,17 @@ pub(super) fn step(name: &str) {
     if sealed() || UNCOUNTED.get() { return; } // [P85 FIRST START] a set of the background
     let n = DONE.fetch_add(1, AcqRel) + 1;
     let m = TOTAL.load(Acquire);
-    crate::loadlog::say(|| if m == 0 { format!("shader setup {n} {name}") }
+    crate::loadlog::say(|| if m == 0 {
+        // Count only completed milestones. Name the next work explicitly
+        // so a log that stops here identifies the pending group as well.
+        let next = match name {
+            "modules" => "HUD and sky",
+            "HUD and sky" => "world",
+            "world" => "shadows and post",
+            _ => "material and scene inventory",
+        };
+        format!("shader setup {n} {name} complete, next {next}, GPU errors {}", super::gpu_errors::count())
+    }
         else { format!("shader boot {n}/{m} {name}") });
 }
 
@@ -197,6 +207,11 @@ pub(crate) fn input(p: &RenderPipeline, i: u32) -> BindGroupLayout {
 /// where it was measured there (1.5 ms a frame); every other module and the player's ReShade effects keep the counter: a driver may
 /// turn a loop it cannot prove to end into anything. RAC_TUNE=shader_loop_guard=1: the guarded modules.
 fn module(d: &Device, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
+    // devtune::wgsl does not see generated scene programs. Dump their
+    // complete, specialized text as compiled, once per registry miss.
+    if let ShaderSource::Wgsl(src) = &desc.source {
+        crate::devtune::dump("module", src);
+    }
     let start = std::time::Instant::now();
     let m = module_inner(d, desc);
     WGSL_NS.fetch_add(start.elapsed().as_nanos() as usize, Relaxed);

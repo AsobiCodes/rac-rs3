@@ -45,14 +45,16 @@ struct C {
 
 struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
-@vertex fn vs_full(@builtin(vertex_index) i: u32) -> VO {
+fn cloud_triangle(i: u32, z: f32) -> VO {
 	let x = f32((i << 1u) & 2u);
 	let y = f32(i & 2u);
 	var o: VO;
-	o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+	o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, z, 1.0);
 	o.uv = vec2<f32>(x, y);
 	return o;
 }
+@vertex fn vs_full(@builtin(vertex_index) i: u32) -> VO { return cloud_triangle(i, 0.0); }
+@vertex fn vs_cloud_sky(@builtin(vertex_index) i: u32) -> VO { return cloud_triangle(i, 1.0); }
 "#;
 
 /// WGSL of the light and the entry points (after BLOCK, `sky::LOOKUP` and `genera::GENERA`).

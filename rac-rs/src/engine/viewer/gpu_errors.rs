@@ -108,6 +108,7 @@ pub(super) fn note(what: &str, text: &str) {
 	if text.contains("Out of Memory") {
 		crate::vram::ran_out();
 	}
+	if n == 1 { context("first uncaptured failure"); }
 	if logs(n) {
 		eprintln!("gpu: {what} #{n} (not fatal: the frame's submit fails, the game goes on): {}", one_line(text));
 	}
@@ -242,16 +243,34 @@ pub(super) fn is_lost() -> bool {
 	LOST.load(Ordering::Acquire)
 }
 
+/// Only atomics and startup metadata here. A device callback can run
+/// under driver locks, so never query the device or DXGI in this path.
+pub(super) fn context(event: &str) {
+	let (done, total) = super::registry::counts();
+	eprintln!("gpu: {event} +{:.3}s, shader groups {done}/{total}, sealed={}, FG={:?}, page step={}, errors={}, worker={}",
+		crate::loadlog::secs(), super::registry::sealed(), super::fgen::follow::running(),
+		crate::vram::step(), count(), std::thread::current().name().unwrap_or("unnamed"));
+}
+
+/// The driver and wgpu spell the same device-memory failure differently.
+/// Do not classify a host-memory error as exhausted graphics memory.
+pub(super) fn memory_loss(reason: &str) -> bool {
+	let lower = reason.to_ascii_lowercase();
+	lower.contains("out of memory") || lower.contains("out of device memory") || lower.contains("error_out_of_device_memory")
+}
+
 /// The first reason stays.
 pub(super) fn mark_lost(why: String) {
 	if LOST.load(Ordering::Acquire) {
 		return;
 	}
-	eprintln!("gpu: the device is lost: {why}");
-	if let Ok(mut w) = LOST_WHY.lock() {
-		*w = why;
-	}
+	let mut w = LOST_WHY.lock().unwrap_or_else(|e| e.into_inner());
+	if LOST.load(Ordering::Acquire) { return; }
+	*w = why.clone();
 	LOST.store(true, Ordering::Release);
+	drop(w);
+	eprintln!("gpu: the device is lost: {why}");
+	context("device lost");
 }
 
 /// No picture is drawn any more.
@@ -328,7 +347,7 @@ fn check(e: &mut Escalate, now: u64, errors: bool, n: u32, reset: Option<&SizeRe
 /// The panic text of a lost device (`why`: wgpu's reason and message). Out of memory: the game's size options go back to their
 /// defaults first (saved), so the next start begins with them.
 fn lost_text(why: &str, reset: Option<&SizeReset>) -> String {
-	let oom = why.contains("Out of memory");
+	let oom = memory_loss(why);
 	let what = if oom { "the graphics card ran out of memory" } else { "a graphics driver reset or a GPU timeout" };
 	let after = match reset.filter(|_| oom) {
 		Some(r) if (r.reset)() => format!("; the game's {} went back to their defaults (saved) for the next start", r.names),
@@ -341,6 +360,9 @@ fn lost_text(why: &str, reset: Option<&SizeReset>) -> String {
 /// `Gpu::new`, right after the device is made: the error handler above and the lost-device report.
 pub fn install(device: &wgpu::Device) {
 	super::gpu_lost::install();
+	let adapter = device.adapter_info();
+	crate::loadlog::say(|| format!("window GPU: {} {:?}, driver {} {}, shader registry={}",
+		adapter.name, adapter.backend, adapter.driver, adapter.driver_info, super::registry::enabled()));
 	device.on_uncaptured_error(Arc::new(handler(strict())));
 	// Report at the next draw, outside the device callback.
 	device.set_device_lost_callback(|reason, msg| {

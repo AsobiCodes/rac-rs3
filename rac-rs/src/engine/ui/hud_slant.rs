@@ -172,7 +172,15 @@ fn health(mut p: Pen, v: &Panel) {
         p.text(max, end + 20., 51., Type::new(30., FIGURE, ink(MUTED)));
     }
     p.cells(0., 82., W, 16., v.fill[0], main, 10);
-    p.line(0., 106., W, v.fill[1], false, 0.);
+    // A reserve gauge shares the experience row, keeping the panel's
+    // footprint, opacity and clearance from the messages above it.
+    if let Some(reserve) = v.extra {
+        let split = W * 0.75;
+        p.line(0., 106., split - 9., v.fill[1], false, 0.);
+        p.cells(split, 106., W - split, 6., reserve, CYAN, 3);
+    } else {
+        p.line(0., 106., W, v.fill[1], false, 0.);
+    }
 }
 
 fn thousands(s: &str) -> String {

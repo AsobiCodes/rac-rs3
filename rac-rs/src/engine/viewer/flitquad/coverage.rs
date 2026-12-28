@@ -2,10 +2,13 @@
 //! lanes still compute position, material, gradients and quad operations.
 //! Only the scalar ray results for samples that cannot be stored are unused.
 //! Apply after specialization so fire + early Z entry rewrites keep matching.
+mod scalar;
+mod veil;
 pub(in crate::viewer) fn adapt(mut src:String)->String {
     if !cfg!(feature="scene-winner") || !src.contains("fn st_close(")
         || !src.contains("fn st_clear(") || !src.contains("var st_scene: acceleration_structure;")
         || std::env::var_os("RAC_SAMPLE_FIELD").is_some() {return src;}
+    veil::adapt(&mut src);
     let mode=crate::devtune::f32("studio_covered_rays",0.);
     if mode<0.5 {return src;}
     let mut count=0;
@@ -21,6 +24,7 @@ pub(in crate::viewer) fn adapt(mut src:String)->String {
         count+=1;
     }
     if count==0 {return src;}
+    if mode>=2.5 {scalar::adapt(&mut src,mode>=3.5);}
     for (name,result) in [("st_close","1."),("st_clear","1."),("st_ray","vec4f(0.)")] {
         if name=="st_ray" && mode<1.5 {continue;}
         let Some(at)=src.find(&format!("fn {name}(")) else {continue};

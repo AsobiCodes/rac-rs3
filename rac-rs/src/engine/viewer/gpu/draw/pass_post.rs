@@ -10,14 +10,31 @@ fn keep_u32() -> wgpu::Operations<u32> {
 }
 
 impl Gpu {
+    fn complete_sun(&mut self, cuts: &mut super::presenter::Cuts, dc: &DrawFrame, single_view: bool) {
+        let scene = self.scene.as_ref().unwrap();
+        if cuts.needs_sun() {
+            // The current water planes have now been selected, including
+            // any held over from the previous frame. No submit has occurred
+            // between the reserved cut and this point.
+            let mut shadows = self.device.create_command_encoder(&Default::default());
+            let skin = Some((&self.props_gpu.bind, scene.props_sj.as_ref()));
+            let camera = single_view.then_some(dc.u.view_proj);
+            self.sun.encode(&self.device, &self.queue, &mut shadows, scene, dc.sun.as_ref().unwrap(), skin, camera, Some(self.props_gpu.storage()));
+            if dc.u.sun_texel[3].fract()>0.125 {
+                self.sun.roof_encode(&self.queue, &mut shadows, scene, self.level, [dc.u.eye[0],dc.u.eye[1],dc.u.eye[2]]);
+            }
+            cuts.insert_sun(shadows);
+        }
+    }
+
 	/// The post passes of a Lighting Enhanced frame (no pass may be open) and the HUD pass begun after them. `water` = the
 	/// level pass's water draws, the water frame and the sun rays; `on` = (part_on, covered, smoke_on); `target` = (view,
 	/// gi_level, rs) of the frame. None only without a scene (draw_passes has one).
 	#[allow(clippy::too_many_arguments)]
-	pub(super) fn post_frame<'e>(&mut self, mut enc: &'e mut wgpu::CommandEncoder, cuts: &mut super::presenter::Cuts, cam: &Camera, dc: &DrawFrame, db: &DrawBufs, water: (&mut Vec<super::waterfx::WaterDraw>, &Option<super::waterfx::WaterFrame>, Option<([f32; 2], f32)>), on: (bool, bool, bool), (fx_lights, smoke_fx): (&super::partfx::FxLights, &super::partfx::FxLights), target: (&wgpu::TextureView, u8, bool)) -> Option<wgpu::RenderPass<'e>> {
+	pub(super) fn post_frame<'e>(&mut self, mut enc: &'e mut wgpu::CommandEncoder, cuts: &mut super::presenter::Cuts, cam: &Camera, dc: &DrawFrame, db: &DrawBufs, water: (&mut Vec<super::waterfx::WaterDraw>, &Option<super::waterfx::WaterFrame>, Option<([f32; 2], f32)>), on: (bool, bool, bool), (fx_lights, smoke_fx): (&super::partfx::FxLights, &super::partfx::FxLights), target: (&mut wgpu::TextureView, u8, bool, Option<&mut Option<crate::viewer::fgen::present::FrameImage>>)) -> Option<wgpu::RenderPass<'e>> {
 		let scene = self.scene.as_ref()?;
 		let (aspect, wfar, gfx, u, multi) = (dc.aspect, dc.wfar, dc.gfx, &dc.u, &db.multi);
-		let ((wrec, water_frame, rays), (part_on, covered, smoke_on), (view, gi_level, rs)) = (water, on, target);
+		let ((wrec, water_frame, rays), (part_on, covered, smoke_on), (view, gi_level, rs, window)) = (water, on, target);
 		cuts.cut(&self.device, &mut enc, "f_fx");
 		let mut feetmist = std::mem::take(&mut self.feetmist); // [PC] the sky the faded feet give way to (feetmist.rs)
 		feetmist.sky(self, enc, scene, u, &super::heathaze::View::of(cam, aspect, 0, 0), self.post.scene().map_or((1, 1), |v| (v.texture().width(), v.texture().height())));
@@ -30,6 +47,8 @@ impl Gpu {
 		});
 		let mirrors = self.waterfx.steady_mirrors(picked); self.firefx.set_water(&wrec); self.wfx.set_water(wrec.iter().filter_map(|d| d.bounds)); self.waterfx.over.see(cam.pos, wrec.iter().filter_map(|d| d.bounds)); self.waterfx.mirror_cull.set_water(&mirrors);
 		self.log_water(&wrec, &mirrors, water_frame.as_ref(), cam.pos);
+        self.complete_sun(cuts, dc, mirrors.is_empty());
+        let scene = self.scene.as_ref()?;
 		let water = match (&water_frame, self.post.water_inputs()) {
 			// (Also with no water in view but a waterfall, which the water pass draws.)
 			(Some(f), Some(inputs)) if !wrec.is_empty() || self.waterfx.has_falls() => {
@@ -97,7 +116,7 @@ impl Gpu {
 			let lake = self.metalenv.studio.winner.as_ref().filter(|s| s.active()).and_then(|s| s.water_box());
 			self.post.own_lake = crate::viewer::studio::own_lake::row(lake);
 		}
-		let (panes, scene_ms) = (self.record_panes(scene, dc.post_on, part_on), &self.msaa); // glass over the water (pass_panes.rs)
+		let (panes, scene_ms) = (self.record_panes(scene, dc.post_on, part_on, &dc.u.view_proj), &self.msaa); // glass over the water (pass_panes.rs)
 		let waterfx = &self.waterfx;
 		let fall_tex =super::waterfx::fall_fx_tex(self.level).first().and_then(|t| self.fx_tex.get(t));
 		// [PC] Water Low / Medium / High: the underwater look (underwater.rs), after the water pass, before bloom and the grade.
@@ -118,7 +137,7 @@ impl Gpu {
 		let cover = self.lavafx.cover.frame(&self.device, &self.queue, self.level, self.scene.as_ref().map(|s| &s.solid), &patches, cam.pos);
 		let mut haze_lava = if haze_on { self.haze_lava() } else { Vec::new() };
 		if haze_on && !toxic { haze_lava.extend_from_slice(&patches); }
-		let haze_in = super::heathaze::Sources { fire_level: haze_fire, cores: &fire_cores, lava: &haze_lava, t: super::heathaze::clock(self.firefx.shown()), level: self.level, cover: &cover };
+		let haze_in = super::heathaze::Sources { reactive: self.upscale.marks_wanted(), fire_level: haze_fire, cores: &fire_cores, lava: &haze_lava, t: super::heathaze::clock(self.firefx.shown()), level: self.level, cover: &cover };
 		let haze_lin = self.post.water_inputs().map(|i| (i.1, i.3));
 		// Prefer the actual depth-tested material over guessing from orange pixels.
 		// The position target is already available here, including when GI is off.
@@ -160,7 +179,7 @@ impl Gpu {
 			#[cfg(not(feature = "scene-winner"))]
 			let forward_lash = true;
 			let lash = self.wfx.lash_receivers(forward_lash && part_on && !scene.warp_shown);
-			self.post.encode(&self.queue, &mut enc, cam, aspect, gfx.ao_q, gfx.sun_q, gfx.particles_q, part_on, &fx_lights, lash, rays, gi_level, wfar, if !scene.warp_shown && self.metalenv.studio.level==Some(self.level) {self.metalenv.studio.grade} else {0}, self.fog_film, |enc, scene, bloom| self.retail_glow.shine_halo(&self.device, enc, scene, bloom), |enc, scene, ao| {
+			self.post.encode(&self.queue, &mut enc, cam, aspect, gfx.ao_q, gfx.sun_q, gfx.particles_q, part_on, &fx_lights, lash, rays, gi_level, wfar, if !scene.warp_shown && self.metalenv.studio.level==Some(self.level) {self.metalenv.studio.grade} else {0}, self.fog_film, water && waterfx.uses_post_ao(), |enc, scene, bloom| self.retail_glow.shine_halo(&self.device, enc, scene, bloom), |enc, scene, ao| {
 			if water {
 				waterfx.shade(enc, scene, ao, fall_tex);
 			}
@@ -227,7 +246,12 @@ impl Gpu {
 			&& !scene.warp_shown && !crate::viewer::reveal::covering()
 			&& db.hud_buffers.is_some() && self.opaque_hud_cover(db.sw, db.sh)
 			&& crate::devtune::f32("post_opaque_skip", 1.) > 0.5;
-		if covered {
+        let glow = self.retail_glow_on(true) && !scene.warp_shown;
+        let slot=if !glow && !rs && !crate::splitview::active() && !self.screen.fg_wants()
+            && !scene.warp_shown && !self.abox_on() && !self.rscale.scaled() {
+            self.upscale.post_input(&self.msaa)
+        } else {None};
+        let resolved=if covered {
 			static LOG: std::sync::Once = std::sync::Once::new();
 			LOG.call_once(|| eprintln!("post: opaque retail HUD covers native composite"));
 			drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -239,19 +263,32 @@ impl Gpu {
 				depth_stencil_attachment: None, timestamp_writes: crate::viewer::passtime::rw("post covered"),
 				occlusion_query_set: None, multiview_mask: None,
 			}));
+            false
 		} else {
-			self.post.composite(&self.device, &self.queue, &mut enc, &self.msaa, gi_level, grade, shore.then_some(&self.waterfx));
-		}
+			// Only choose the final pipeline. Earlier water draws and liquid
+            // ray bindings keep the full wet-room and shoreline decision.
+            let plain = shore && grade.is_none() && !scene.warp_shown
+                && self.post.shore_absent(self.metalenv.studio.grade, cam.pos);
+            self.post.composite(&self.device, &self.queue, &mut enc, &self.msaa, gi_level, grade, (shore && !plain).then_some(&self.waterfx), slot)
+		};
 		cuts.cut(&self.device, &mut enc, "f_post");
 		// [b18 E2] The retail glow under post (a pack that asks for it, `retail_glow_on`), as the Classic path does (passes.rs).
 		// [b19 B, review 18 A m3] Into the scene picture before the upscaler, the frame generation inputs and ReShade read it.
 		// [b20 F2, review 19 A m3] With the upscaler slot (and no ReShade) the chain is still made here but added after the slot's copy.
-		let glow = self.retail_glow_on(true) && !self.scene.as_ref().is_some_and(|s| s.warp_shown);
 		let late = glow && self.glow_late(rs);
 		if glow {
 			self.retail_glow_scene(enc, u, !late);
 		}
-		self.upscale_encode(enc, cuts, late); // [PC] RAC_UPSCALE_PREP (upscale.rs): the upscaler inputs (+ object motion), where ReShade takes its own
+        // A Vulkan evaluator only records raw offscreen commands. The
+        // external-hook path always waits for the image first.
+        if let Some(slot)=window {
+            let early=self.upscale.pre_window_upscale();
+            if early { self.upscale_encode(enc,cuts,late,resolved); }
+            self.attach_window(enc,cuts,slot,view)?;
+            if !early { self.upscale_encode(enc,cuts,late,resolved); }
+        } else {
+            self.upscale_encode(enc,cuts,late,resolved);
+        }
 		let pass = self.hud_pass(enc, cuts, view, rs);
 		Some(pass)
 	}

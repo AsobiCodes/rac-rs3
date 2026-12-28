@@ -126,17 +126,21 @@ impl Mirror {
 impl RetailGlow {
 	/// Over the opaque scene, before its lamps (`shine_core`). `msaa` / `scene` = the attachment and its single-sample picture. No pass may be open.
 	pub(super) fn mirror_layer(&mut self, device: &wgpu::Device, queue: &presenter::GatedQueue, enc: &mut wgpu::CommandEncoder, (msaa, scene): (&wgpu::TextureView, &wgpu::TextureView), depth: &wgpu::TextureView, u: &Uniforms) {
+		let _mirror = crate::viewer::profile::span("lamp_mirror");
 		let tune = crate::devtune::f32;
 		let gain = tune("mirror_layer", 1.);
-		let Some((textures, vb, runs)) = self.layers.faces().filter(|_| gain > 0.) else { return };
+		let Some((textures, vb, runs)) = self.layers.faces().filter(|_| gain > 0.) else {
+			self.bindings.mirror = None;
+			return;
+		};
 		let m = self.mirror.get_or_insert_with(|| Mirror::new(device, textures));
 		m.make(device, (scene.texture().format(), msaa.texture().sample_count()));
 		let (right, down) = layer::basis(&u.view_proj);
 		let four = |v: [f32; 3]| [v[0], v[1], v[2], 0.];
 		queue.write_buffer(&m.ubuf, 0, bytemuck::bytes_of(&Frame { vp: u.view_proj, eye: [u.eye[0], u.eye[1], u.eye[2], 0.], right: four(right), down: four(down), t: [gain, tune("mirror_near", 0.03), 0.003, 0.] }));
-		let z = depth.texture().create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-		let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("mirror layer"), layout: &m.group,
-			entries: &[wgpu::BindGroupEntry { binding: 0, resource: m.ubuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&z) }] });
+		let setup = crate::viewer::profile::span("mirror_bind");
+		let bind = bindings::group(&mut self.bindings.mirror, device, "mirror layer", &m.group, &m.ubuf, depth, None);
+		drop(setup);
 		let keep = wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store };
 		{
 			let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("mirror layer"), color_attachments: &[Some(crate::viewer::scene_msaa::level_att(msaa, scene, true, true, keep))],

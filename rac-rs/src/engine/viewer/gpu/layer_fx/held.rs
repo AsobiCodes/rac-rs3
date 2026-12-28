@@ -32,6 +32,49 @@ impl Held {
 	}
 }
 
+/// Keep only the last local bounds. The weak owner prevents address reuse,
+/// while world placement and axes always come from the current record.
+#[derive(Default)]
+pub struct HeldBounds {
+	class: std::sync::Weak<rac_formats::mobies::MobyClass>,
+	pose: Option<std::sync::Arc<Vec<[f32; 12]>>>,
+	ends: Option<[[f32; 3]; 2]>,
+}
+
+impl HeldBounds {
+	pub fn place(&mut self, at: [f32; 3], axes: [[f32; 3]; 3], class: &std::sync::Arc<rac_formats::mobies::MobyClass>,
+		pose: Option<&std::sync::Arc<Vec<[f32; 12]>>>) -> Option<Held> {
+		use std::sync::Arc;
+		let same = self.class.as_ptr() == Arc::as_ptr(class) && match (&self.pose, pose) {
+			(None, None) => true,
+			(Some(a), Some(b)) => Arc::ptr_eq(a, b) || crate::viewer::pose_cache::same_mats(a, b),
+			_ => false,
+		};
+		if !same {
+			let ends = if let Some(mats) = pose {
+				// Exactly the zip length and order of anim::skin. Only the
+				// position affects the bounds. Keep the same first-point fold.
+				let unit = class.scale / 1024.;
+				let points = class.mesh.positions.iter().zip(&class.normals).zip(&class.skin)
+					.map(|((p, _), s)| s.skin_position(p, mats, unit));
+				let mut points = points.peekable();
+				let first = *points.peek()?;
+				let (lo, hi) = points.fold((first, first), |(a, b), p|
+					(std::array::from_fn(|k| a[k].min(p[k])), std::array::from_fn(|k| b[k].max(p[k]))));
+				[lo, hi]
+			} else {
+				let h = Held::new(at, axes, &class.mesh.positions)?;
+				[h.lo, h.hi]
+			};
+			self.class = Arc::downgrade(class);
+			self.pose = pose.cloned();
+			self.ends = Some(ends);
+		}
+		let [lo, hi] = self.ends?;
+		Some(Held { at, axes, lo, hi })
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

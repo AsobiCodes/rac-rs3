@@ -1,6 +1,8 @@
 //! [PC] The Cheats tab: three separate skips (off by default), Ammo Max (ammo_max.rs) and Debug mode (p4.rs). section_skip.rs asks `on`.
 //! Before 0.6.2 one key `skipminigames` held the comics and the Hacker puzzles: a file that still has it on counts as both on until a
 //! row is changed; then the row's own key is written ("on" / "off"), so Off wins over the old key, which stays in the file.
+pub(crate) mod saber;
+
 use crate::opt_rows::{row, OFF, ON, TOG};
 use rac_engine::pcopts::PcOptions;
 use rac_engine::ui::{Cost, UiRow, T5};

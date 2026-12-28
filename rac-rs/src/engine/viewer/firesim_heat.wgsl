@@ -29,7 +29,7 @@ const SIZE_REF: f32 = 0.45;
 		discard;
 	}
 	var g = max(exp(-2.4 * d2) - 0.09, 0.0) * 1.1;
-	if (lick) {
+	if (!FIRE_LIVE && lick) {
 		g = lick_heat(i); // only a lick pays for its tongue pattern
 	}
 	let dim = vec2<i32>(textureDimensions(soft_depth)) - vec2<i32>(1);
@@ -39,6 +39,16 @@ const SIZE_REF: f32 = 0.45;
 	let ls = n * f / (f - textureLoad(soft_depth, px, 0) * (f - n));
 	let lf = n * f / (f - i.pos.z * (f - n));
 	let sf = clamp((ls - lf) / SOFT_D, 0.0, 1.0);
+	// Zero depth fade also fails the heat cutoff. Lick noise uses explicit
+	// LOD and need only run on the visible side of this test.
+	if (FIRE_LIVE) {
+		if (sf <= 0.0) {
+			discard;
+		}
+		if (lick) {
+			g = lick_heat(i);
+		}
+	}
 	let h = g * i.col.w * sf * soft.p.w;
 	if (h <= 1.0e-4) {
 		discard;
@@ -95,23 +105,32 @@ fn unpack_tint(a0: f32) -> vec3<f32> {
 }
 
 // One heat pixel's tint (`unpack_tint`; none there: the pixel below it, as a tongue licking up takes its colour from below).
-fn tint_px(q: vec2<i32>) -> vec4<f32> {
+fn heat_tag(q: vec2<i32>) -> f32 {
 	let hdim = vec2<i32>(textureDimensions(heat_tex)) - vec2<i32>(1);
 	let tp = textureLoad(heat_tex, clamp(q, vec2<i32>(0), hdim), 0).a;
 	let tb = textureLoad(heat_tex, clamp(q + vec2<i32>(0, i32(0.03 * hu.dims.w + 0.5)), vec2<i32>(0), hdim), 0).a;
-	let a = select(tb, tp, tp >= 1.0);
+	return select(tb, tp, tp >= 1.0);
+}
+
+// Lick share and tint read the very same four packed values, in this order.
+fn heat_tags(uv: vec2<f32>) -> vec4<f32> {
+	let b = vec2<i32>(floor(uv * hu.dims.zw - vec2<f32>(0.5)));
+	return vec4<f32>(heat_tag(b), heat_tag(b + vec2<i32>(1, 0)),
+		heat_tag(b + vec2<i32>(0, 1)), heat_tag(b + vec2<i32>(1, 1)));
+}
+
+fn tint_px(a: f32) -> vec4<f32> {
 	return vec4<f32>(unpack_tint(a), select(0.0, 1.0, a >= 1.0));
 }
 
 // The share of level licks (LICK_TAG) at `uv`, the four nearest heat pixels blended bilinearly.
-fn lick_at(uv: vec2<f32>) -> f32 {
+fn lick_at(uv: vec2<f32>, tags: vec4<f32>) -> f32 {
 	let f = uv * hu.dims.zw - vec2<f32>(0.5);
-	let b = vec2<i32>(floor(f));
 	let w = f - floor(f);
-	let l00 = lick_px(b);
-	let l10 = lick_px(b + vec2<i32>(1, 0));
-	let l01 = lick_px(b + vec2<i32>(0, 1));
-	let l11 = lick_px(b + vec2<i32>(1, 1));
+	let l00 = lick_px(tags.x);
+	let l10 = lick_px(tags.y);
+	let l01 = lick_px(tags.z);
+	let l11 = lick_px(tags.w);
 	let k = vec4<f32>((1.0 - w.x) * (1.0 - w.y), w.x * (1.0 - w.y), (1.0 - w.x) * w.y, w.x * w.y) * vec4<f32>(l00.y, l10.y, l01.y, l11.y);
 	let sum = k.x + k.y + k.z + k.w;
 	if (sum < 1.0e-4) {
@@ -120,24 +139,19 @@ fn lick_at(uv: vec2<f32>) -> f32 {
 	return dot(k, vec4<f32>(l00.x, l10.x, l01.x, l11.x)) / sum;
 }
 
-// One heat pixel (or, empty, the one a little below it, as `tint_px`): (a level lick 0/1, any fire 0/1).
-fn lick_px(q: vec2<i32>) -> vec2<f32> {
-	let hdim = vec2<i32>(textureDimensions(heat_tex)) - vec2<i32>(1);
-	let tp = textureLoad(heat_tex, clamp(q, vec2<i32>(0), hdim), 0).a;
-	let tb = textureLoad(heat_tex, clamp(q + vec2<i32>(0, i32(0.03 * hu.dims.w + 0.5)), vec2<i32>(0), hdim), 0).a;
-	let a = select(tb, tp, tp >= 1.0);
+// A level lick 0/1, any fire 0/1.
+fn lick_px(a: f32) -> vec2<f32> {
 	return vec2<f32>(step(LICK_TAG, a), step(1.0, a));
 }
 
 // The tint at `uv`, the four nearest heat pixels' tints blended bilinearly (pixels with no tint left out).
-fn tint_at(uv: vec2<f32>) -> vec3<f32> {
+fn tint_at(uv: vec2<f32>, tags: vec4<f32>) -> vec3<f32> {
 	let f = uv * hu.dims.zw - vec2<f32>(0.5);
-	let b = vec2<i32>(floor(f));
 	let w = f - floor(f);
-	let t00 = tint_px(b);
-	let t10 = tint_px(b + vec2<i32>(1, 0));
-	let t01 = tint_px(b + vec2<i32>(0, 1));
-	let t11 = tint_px(b + vec2<i32>(1, 1));
+	let t00 = tint_px(tags.x);
+	let t10 = tint_px(tags.y);
+	let t01 = tint_px(tags.z);
+	let t11 = tint_px(tags.w);
 	let k00 = (1.0 - w.x) * (1.0 - w.y) * t00.w;
 	let k10 = w.x * (1.0 - w.y) * t10.w;
 	let k01 = (1.0 - w.x) * w.y * t01.w;
@@ -205,6 +219,22 @@ fn lick_ramp(x: f32) -> vec3<f32> {
 	return c * (0.3 + 0.85 * t);
 }
 
+fn heat_visibility(pos: vec4<f32>, depth: f32) -> f32 {
+	// The heat target is smaller than the screen: its occlusion (tested per heat pixel in pass A) is redone here per screen pixel, so
+	// the fire's edge against a nearer wall or building is smooth, not stepped in heat pixels. A pixel whose scene lies in front of the
+	// fire's nearest flame (by more than the soft distance) fades out.
+	let dfull = vec2<i32>(textureDimensions(soft_depth)) - vec2<i32>(1);
+	let zs = textureLoad(soft_depth, clamp(vec2<i32>(pos.xy), vec2<i32>(0), dfull), 0);
+	let ls = soft.p.x * soft.p.y / (soft.p.y - zs * (soft.p.y - soft.p.x));
+	// (The stored inverse depth fades to 0.6 x over a blob's rim, so the nearest flame lies between 0.6 x and 1 x `depth`: only a scene
+	// in front of the nearer bound hides it.)
+	let vis = clamp((ls - 0.6 * depth) / SOFT_D + 1.0, 0.0, 1.0);
+	if (vis <= 0.0) {
+		discard;
+	}
+	return vis;
+}
+
 @fragment fn fs_comp(@builtin(position) pos: vec4<f32>) -> FireOut {
 	let full = hu.dims.xy;
 	let uv = pos.xy / full;
@@ -217,6 +247,12 @@ fn lick_ramp(x: f32) -> vec3<f32> {
 		discard;
 	}
 	let depth = 1.0 / max(src.g, 1.0e-3);
+	// All later texture sampling uses explicit LOD or texel loads, so
+	// rejecting fully hidden pixels here cannot affect adjacent gradients.
+	var vis = 1.0;
+	if (FIRE_LIVE) {
+		vis = heat_visibility(pos, depth);
+	}
 	// Metres per pixel at the fire's depth: the noise is world-sized (a big fire gets many tongues, a far one fewer pixels each).
 	let mpp = max(depth, 0.1) * 2.0 * hu.k.x / full.y;
 	let t = hu.k.z;
@@ -232,7 +268,8 @@ fn lick_ramp(x: f32) -> vec3<f32> {
 	var h = h0.r;
 	let oct = hu.k.y;
 	// A level lick's own shape is already a tongue (lick_heat): it takes only LICK_WARP of the warp and erosion, and its own ramp.
-	let lk = lick_at(uv);
+	var tags = heat_tags(uv);
+	let lk = lick_at(uv, tags);
 	if (oct > 0.5) {
 		// Stronger warp where the heat is thin: the edges become licking tongues, the core holds.
 		let hn = 1.0 - exp(-hu.w.x * h0.r);
@@ -264,21 +301,15 @@ fn lick_ramp(x: f32) -> vec3<f32> {
 	if (hc < HEAT_MIN) {
 		discard;
 	}
-	// The heat target is smaller than the screen: its occlusion (tested per heat pixel in pass A) is redone here per screen pixel, so
-	// the fire's edge against a nearer wall or building is smooth, not stepped in heat pixels. A pixel whose scene lies in front of the
-	// fire's nearest flame (by more than the soft distance) fades out.
-	let dfull = vec2<i32>(textureDimensions(soft_depth)) - vec2<i32>(1);
-	let zs = textureLoad(soft_depth, clamp(vec2<i32>(pos.xy), vec2<i32>(0), dfull), 0);
-	let ls = soft.p.x * soft.p.y / (soft.p.y - zs * (soft.p.y - soft.p.x));
-	// (The stored inverse depth fades to 0.6 x over a blob's rim, so the nearest flame lies between 0.6 x and 1 x `depth`: only a scene
-	// in front of the nearer bound hides it.)
-	let vis = clamp((ls - 0.6 * depth) / SOFT_D + 1.0, 0.0, 1.0);
-	if (vis <= 0.0) {
-		discard;
+	if (!FIRE_LIVE) {
+		vis = heat_visibility(pos, depth);
 	}
 	// The tint: each heat pixel's packed tint unpacked, then blended bilinearly (a packed tint cannot be filtered; read nearest it drew
 	// the colour in heat-pixel blocks).
-	let tint = tint_at(uv);
+	if (!FIRE_LIVE) {
+		tags = heat_tags(uv);
+	}
+	let tint = tint_at(uv, tags);
 	let tt = clamp((hc - HEAT_MIN) / (1.0 - HEAT_MIN), 0.0, 1.0);
 	let e = heat_tint(mix(fire_ramp(hc), lick_ramp(hc), lk), tint, tt) * hu.w.z * smoothstep(HEAT_MIN, HEAT_MIN + 0.1, hc) * vis;
 	// A thin cover only at low heat (the flame's body hides a little of what is behind; no dark rim).

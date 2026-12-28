@@ -14,8 +14,10 @@ struct U {
 };
 
 @group(0) @binding(0) var<uniform> u: U;
+// begin motion depth bindings
 @group(0) @binding(1) var depth_ms: texture_depth_multisampled_2d;
 @group(0) @binding(2) var surfaces: texture_2d<f32>;
+// end motion depth bindings
 @group(1) @binding(0) var motion: texture_2d<f32>;
 
 @vertex fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -55,6 +57,7 @@ struct Out {
 	@location(1) depth: f32,
 };
 
+// begin motion depth functions
 // The position pass has already rejected walls, gaps and covered parts
 // of the surface. Keep foreground depth on partially covered MSAA edges.
 fn surface_depth(q: vec2<i32>, scene: f32) -> f32 {
@@ -66,9 +69,14 @@ fn surface_depth(q: vec2<i32>, scene: f32) -> f32 {
 	return min(scene, c.z / c.w);
 }
 
+fn visible_depth(pixel: vec2<i32>) -> f32 {
+	return surface_depth(pixel, textureLoad(depth_ms, pixel, 0));
+}
+// end motion depth functions
+
 @fragment fn fs_motion(@builtin(position) pos: vec4<f32>) -> Out {
 	let pixel = vec2<i32>(pos.xy);
-	let d = surface_depth(pixel, textureLoad(depth_ms, pixel, 0));
+	let d = visible_depth(pixel);
 	var o: Out;
 	o.mv = motion_of(pos.xy * u.size.zw, d, d >= 1.0);
 	o.depth = d;

@@ -9,6 +9,9 @@ use super::gpu::HIDDEN_POS;
 use super::gpu::pose_reuse::{entry, pose_runs, PoseJob};
 
 pub(in crate::viewer) mod check;
+mod stage;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx")))]
+mod fill;
 
 /// Slot record kinds (`PropInst::k[0]` low byte) and the prompt flag (BRIDGE-36 c2: the slot's vertices sit at
 /// `HIDDEN_POS` after the pose, the prompt batch drawing them).
@@ -185,6 +188,9 @@ pub(super) struct PropsGpu {
 	pub(super) layout: wgpu::BindGroupLayout,
 	pub(in crate::viewer) insts: wgpu::Buffer,
 	pub(in crate::viewer) pose: wgpu::Buffer,
+    pub(in crate::viewer) pose_end:u64,
+	/// Last observed source token and unchanged age per prop slot. No mesh or pose retained.
+	pub(super) stable: Vec<(u64, u8)>,
 	/// Capacities in records and pose entries.
 	cap: (usize, usize),
 	pub bind: wgpu::BindGroup,
@@ -200,6 +206,12 @@ type Sets = (super::metalpipe::Pipes<wgpu::RenderPipeline>, super::metalpipe::Pi
 const INST_MIN: usize = 1024;
 /// [PC] perf: changed pose ranges closer than this many entries go up in one write (gpu/pose_reuse.rs `spans`).
 const POSE_GAP: usize = 64;
+
+#[cfg(any(feature = "scene-winner", test))]
+fn large_pose_run(bytes: usize) -> bool {
+	bytes >= 256 * 1024
+}
+
 /// Instance records (144 bytes each) written together when this few unchanged ones lie between two changed ones.
 const INST_GAP: usize = 8;
 
@@ -209,6 +221,11 @@ pub(super) fn full_pose_upload() -> bool {
 	*ON.get_or_init(|| std::env::var("RAC_POSE_FULL").is_ok_and(|v| v == "1"))
 }
 const POSE_MIN: usize = 16384;
+
+pub(super) fn stable_upload() -> bool {
+	cfg!(feature="scene-winner") && crate::devtune::f32("pose_upload", 0.) > 0.5
+		&& !full_pose_upload() && !check::on() && !super::gpu::pose_reuse::old_path()
+}
 
 impl PropsGpu {
 	/// [PC] The slot records and pose entries (upscale/velocity.rs reads them for the object motion: COPY_SRC always, a usage flag, so FSR 3.1 / 4 chosen in the menu mid-level gets it).
@@ -229,18 +246,21 @@ impl PropsGpu {
 	#[allow(clippy::too_many_arguments)]
 	pub(super) fn new(device: &wgpu::Device, layout: wgpu::BindGroupLayout, (pipeline, pipeline_cull, moby_pipelines, moby_cull): Sets, add: [wgpu::RenderPipeline; 2], maker: super::gpu::moby_fire::PropsMaker) -> PropsGpu {
 		let cap = (INST_MIN, POSE_MIN);
-		let (insts, pose, bind) = Self::buffers(device, &layout, cap);
+		let (insts, pose, bind) = Self::buffers(device, &layout, cap, (None, None));
 		let subject_z=super::studio::subject_z(device).then(||maker.make(device,"fs_subject_z",
             Some(wgpu::BlendState::ALPHA_BLENDING),true,wgpu::CompareFunction::LessEqual,None));
         if subject_z.is_some(){eprintln!("subject Z: pipeline enabled");}
         let front=super::flitquad::opaque::Front::new(device,&maker);
-        PropsGpu { front,subject_z, depth: Default::default(), pipeline, pipeline_cull, moby_pipelines, moby_cull, add, fire: None, maker, layout, insts, pose, cap, bind, reuse: Default::default(), lean: Default::default() }
+        PropsGpu { front,subject_z, depth: Default::default(), pipeline, pipeline_cull, moby_pipelines, moby_cull, add, fire: None, maker, layout, insts, pose, pose_end:0, stable: Vec::new(), cap, bind, reuse: Default::default(), lean: Default::default() }
 	}
 
-	fn buffers(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cap: (usize, usize)) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup) {
-		let make = |label, size: usize| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-		let insts = make("props records", cap.0 * std::mem::size_of::<PropInst>());
-		let pose = make("props poses", cap.1 * std::mem::size_of::<PoseEntry>());
+	fn buffers(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cap: (usize, usize), keep: (Option<wgpu::Buffer>, Option<wgpu::Buffer>)) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup) {
+		let vertex = if crate::devtune::f32("shadow_fetch", 0.) > 0.5 {
+            wgpu::BufferUsages::VERTEX
+        } else { wgpu::BufferUsages::empty() };
+        let make = |label, size: usize| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: vertex | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+		let insts = keep.0.unwrap_or_else(|| make("props records", cap.0 * std::mem::size_of::<PropInst>()));
+		let pose = keep.1.unwrap_or_else(|| make("props poses", cap.1 * std::mem::size_of::<PoseEntry>()));
 		let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("props skin"),
 			layout,
@@ -249,16 +269,21 @@ impl PropsGpu {
 		(insts, pose, bind)
 	}
 
-	/// Grows the buffers to hold `insts` records and `poses` pose entries when they do not (their next power of two); true then:
-	/// the new buffers are empty, so the caller writes everything.
-	fn grow(&mut self, device: &wgpu::Device, insts: usize, poses: usize) -> bool {
-		let grown = insts > self.cap.0 || poses > self.cap.1;
-		if grown {
+	/// Returns which buffers were replaced. Only those need a complete refill.
+	fn grow(&mut self, device: &wgpu::Device, insts: usize, poses: usize) -> (bool, bool) {
+		// Both upload paths and the lean compute orders address this prefix.
+        // Never shrink across an idle frame, replacement or a display reset.
+        self.pose_end=self.pose_end.max((poses*std::mem::size_of::<PoseEntry>()) as u64);
+        let (records, entries) = (insts > self.cap.0, poses > self.cap.1);
+		if records || entries {
+			let split = stable_upload();
+			let keep = ((split && !records).then(|| self.insts.clone()), (split && !entries).then(|| self.pose.clone()));
             let _grow = crate::viewer::framecsv::events::event("grow", "skin_slots", insts + poses);
 			self.cap = (insts.next_power_of_two().max(self.cap.0), poses.next_power_of_two().max(self.cap.1));
-			(self.insts, self.pose, self.bind) = Self::buffers(device, &self.layout, self.cap);
+			(self.insts, self.pose, self.bind) = Self::buffers(device, &self.layout, self.cap, keep);
+			return (records || !split, entries || !split);
 		}
-		grown
+		(false, false)
 	}
 
 	/// The record half of an upload: all of `insts` (`whole`) or the slots `reuse.inst_dirty` lists.
@@ -291,8 +316,8 @@ impl PropsGpu {
 	/// Writes this frame's records and poses (growing the buffers first when needed). [PC] perf: of the poses only the ranges
 	/// the build wrote (`reuse.dirty`, gpu/pose_reuse.rs); all of them into a new buffer.
 	pub(super) fn upload(&mut self, device: &wgpu::Device, queue: &GatedQueue, insts: &[PropInst], pose: &[PoseEntry]) {
-		let grown = self.grow(device, insts.len(), pose.len());
-		self.upload_insts(queue, insts, grown || full_pose_upload());
+		let (records, grown) = self.grow(device, insts.len(), pose.len());
+		self.upload_insts(queue, insts, records || full_pose_upload());
 		let _s = super::profile::span("pw_pose");
 		if grown || full_pose_upload() {
 			if !pose.is_empty() {
@@ -309,19 +334,16 @@ impl PropsGpu {
 		}
 	}
 
-	/// [PC] nprops: `upload` for the direct mode (gpu/pose_reuse.rs): the same buffers, writes and bytes, but the pose entries are
-	/// converted from their sources (`jobs`: every distinct pose in entry order, `total` entries) straight into the writes' staging
-	/// memory, with no CPU copy in between. The runs are `upload`'s `spans` (`pose_runs`); the unwritten poses a run spans
-	/// (< POSE_GAP entries) are converted from their sources too: their token says they are bit-equal to what the GPU holds.
+	/// Convert consecutive jobs straight into staging.
 	pub(super) fn upload_direct(&mut self, device: &wgpu::Device, queue: &GatedQueue, insts: &[PropInst], jobs: &[PoseJob], total: usize) {
-		let grown = self.grow(device, insts.len(), total);
+		let (records, grown) = self.grow(device, insts.len(), total);
 		let whole = grown || full_pose_upload();
 		self.lean.renew(whole);
-		self.upload_insts(queue, insts, whole);
+		self.upload_insts(queue, insts, records || full_pose_upload());
 		let _s = super::profile::span("pw_pose");
 		if whole {
 			if total > 0 {
-				self.write_jobs(queue, jobs);
+				self.lean.refill(jobs, |run| self.write_jobs(queue, run));
 			}
 		} else {
 			for r in pose_runs(jobs, POSE_GAP) {
@@ -338,12 +360,28 @@ impl PropsGpu {
 	fn write_jobs(&self, queue: &GatedQueue, jobs: &[PoseJob]) {
 		let (first, last) = (jobs[0].base, jobs[jobs.len() - 1].base + jobs[jobs.len() - 1].n);
 		let size = std::mem::size_of::<PoseEntry>();
-		let Some(mut view) = std::num::NonZeroU64::new(((last - first) * size) as u64).and_then(|len| queue.write_buffer_with(&self.pose, (first * size) as u64, len)) else {
+		let bytes = (last - first) * size;
+		#[cfg(feature = "scene-winner")]
+		let direct = if large_pose_run(bytes) && !full_pose_upload() && !check::on() && crate::devtune::f32("pose_direct", 1.) > 0.5 {
+			queue.try_direct_batch()
+		} else {
+			None
+		};
+		#[cfg(feature = "scene-winner")]
+		let queue = direct.as_ref().unwrap_or(queue);
+		let Some(mut view) = std::num::NonZeroU64::new(bytes as u64).and_then(|len| queue.write_buffer_with(&self.pose, (first * size) as u64, len)) else {
 			// No staging view (the write is refused or the allocation failed): the plain write reports it as before.
 			let all: Vec<PoseEntry> = jobs.iter().flat_map(|j| j.ps[..j.n].iter().zip(&j.ns[..j.n]).map(|(p, q)| entry(p, q))).collect();
 			queue.write_buffer(&self.pose, (first * size) as u64, bytemuck::cast_slice(&all));
 			return;
 		};
+		if stage::enabled(bytes) {
+			return stage::fill(view.slice(..), jobs);
+		}
+		#[cfg(all(target_arch = "x86_64", not(target_feature = "avx")))]
+		if bytes >= 1024 * size && crate::devtune::f32("pose_fill", 0.) > 0.5 {
+			return fill::jobs(view.slice(..), jobs);
+		}
 		fill_jobs(view.slice(..), jobs);
 	}
 }
@@ -409,6 +447,14 @@ mod tests {
 		assert_eq!((d.pos, d.normal, d.uv), (HIDDEN_POS, [0.0, 1.0, 0.0], [0.25, 0.5]));
 		let a = emulate(&PropInst { m: { let mut m = [0.0; 16]; m[12] = 1.0; m }, a: [0.0, 4.0, 0.0, 0.0], tint: [0.5, 0.5, 0.5, -2.0], k: [KIND_ACTOR | FLAG_PROMPT, 0, 0, 1], ..PropInst::hidden() }, &pose, &model(), 0);
 		assert_eq!((a.pos, a.normal, a.colour), (HIDDEN_POS, [0.0, 1.0, 0.0], [0.5, 0.5, 0.5, -2.0]));
+	}
+
+	#[test]
+	fn direct_threshold_counts_pose_bytes() {
+		let size = std::mem::size_of::<PoseEntry>();
+		let entries = (256usize * 1024).div_ceil(size);
+		assert!(!large_pose_run((entries - 1) * size));
+		assert!(large_pose_run(entries * size));
 	}
 
 	#[test]

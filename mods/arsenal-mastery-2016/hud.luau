@@ -12,8 +12,15 @@ local function page_part(h, st, g, lv, set, epoch, r): string
 	local k, o, w = Shop.kit(st, g, lv, set), st.own[g.id], set[g.id]
 	local from, to = w.need[o.level], w.need[o.level + 1]
 	local hit = math.max(k.hit * k.direct, 1)
+	local span = if to then math.max(math.ceil(to - from), 1) else 0
+	local have = if to then math.max(o.xp - from, 0) else 0
+	-- The weapon page accepts only whole numbers. Round the same fraction
+	-- as the bar against the displayed target, never show full before a rise.
+	if span > 0 and lv.xp_limit ~= false then
+		have = math.min(span - 1, math.floor(Levels.way(w, o) * span + 0.5))
+	end
 	return string.format(" %d %.4f %d %d %d", k.version, hit / math.max(g.stats.damage[1][k.version] or 1, 0.001),
-		if to then math.max(o.xp - from, 0) else 0, if to then math.max(math.ceil(to - from), 1) else 0, Shop.limit(k))
+		have, span, Shop.limit(k))
 		.. (if h.all then string.format(" %d %.4f %d %d %d", o.more, hit, epoch or 0, if r then r.n else 0, if r then r.from else k.version) else "")
 end
 -- `rev` rises with every purchase, every node given back, every version and every load (G.changes).

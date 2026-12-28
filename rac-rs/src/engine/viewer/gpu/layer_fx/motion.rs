@@ -49,14 +49,61 @@ pub fn pairs(a: &[WorldTri], b: &[WorldTri], selection: Selection) -> Vec<Option
 		.enumerate()
 		.filter(|(_, t)| selection.accepts(t))
 		.for_each(|(i, t)| newer.entry(group(t)).or_default().push(i));
-	let centre = |t: &WorldTri| -> [f32; 3] { std::array::from_fn(|k| (t.pos[0][k] + t.pos[1][k] + t.pos[2][k]) / 3.0) };
-	let dist = |p: [f32; 3], q: [f32; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt();
 	let mut out = vec![None; b.len()];
 	for (g, idx) in &newer {
 		let Some(o) = older.get(g) else { continue };
-		let olds: Vec<[f32; 3]> = o.iter().map(|&i| centre(&a[i])).collect();
+		Work::default().choose::<false>(a, b, selection, o, idx, &mut out);
+	}
+	out
+}
+
+#[path = "matcher.rs"]
+mod matcher;
+pub use matcher::Matcher;
+
+#[derive(Default)]
+struct Work {
+	olds: Vec<[f32; 3]>,
+	chosen: Vec<Option<usize>>,
+	other: Vec<Option<usize>>,
+}
+
+impl Work {
+	fn choose<const FAST: bool>(&mut self, a: &[WorldTri], b: &[WorldTri], selection: Selection, o: &[usize], idx: &[usize], out: &mut [Option<usize>]) {
+		self.decide::<FAST, false>(a, b, selection, o, idx);
+		self.publish(idx, out);
+	}
+
+	fn publish(&self, idx: &[usize], out: &mut [Option<usize>]) {
+		for (&i, &partner) in idx.iter().zip(&self.chosen) { out[i] = partner; }
+	}
+
+	// All rank and strip decisions stay within this texture/blend group.
+	fn decide<const FAST: bool, const SPLIT: bool>(&mut self, a: &[WorldTri], b: &[WorldTri], selection: Selection, o: &[usize], idx: &[usize]) {
+		let Self { olds, chosen, other } = self;
+		// In an unchanged group all zero-shift distances are exactly zero
+		// and every shared edge has the same two old endpoints. Bound the
+		// coordinates so even the three-term centre sum cannot overflow.
+		if SPLIT && o.len() == idx.len() && o.iter().zip(idx).all(|(&i, &j)| {
+			let (p, q) = (&a[i], &b[j]);
+			p.pos == q.pos && (selection == Selection::AllLayers || p.uv == q.uv)
+				&& p.pos.as_flattened().iter().all(|v| v.abs() <= f32::MAX / 4.)
+		}) {
+			chosen.clear();
+			chosen.extend(o.iter().copied().map(Some));
+			return;
+		}
+		let centre = |t: &WorldTri| -> [f32; 3] { std::array::from_fn(|k| (t.pos[0][k] + t.pos[1][k] + t.pos[2][k]) / 3.0) };
+		let dist = |p: [f32; 3], q: [f32; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt();
+		olds.clear();
+		olds.extend(o.iter().map(|&i| centre(&a[i])));
+		let olds = olds.as_slice();
 		// Avoid scanning all of a dense particle burst for each new triangle.
-		let by_x = ByX::new(&olds);
+		// Dense groups can split ranks. The only shared initialization
+		// is a serial, immutable sort with no worker-pool dependencies.
+		let sorted = std::sync::OnceLock::new();
+		let by_x = || sorted.get_or_init(|| ByX::new(olds));
+		if !FAST { by_x(); }
 		// Ignore adjacent halves of a quad. A falling streak's other half
 		// can lie closer to this triangle than its actual partner does.
 		let ok = |r: usize, j: usize| {
@@ -66,33 +113,40 @@ pub fn pairs(a: &[WorldTri], b: &[WorldTri], selection: Selection) -> Vec<Option
 			}
 			let ct = centre(t);
 			let dj = dist(ct, olds[j]);
+			// A centre within the slack has pass_floor == 0. No distance
+			// can be strictly smaller. Static groups never need a sort.
+			if FAST && dj <= SLACK { return true; }
 			// [b50 V1] Only whether `dj` passes is asked, so the search stops at the first nearest that already passes.
 			let elig = |s: usize| o[s] == o[j] || !shares(&a[o[s]], p); // [b49 U3]
 			if !dj.is_finite() {
-				return dj <= by_x.nearest(ct, f32::MAX, elig) * NEAREST + SLACK;
+				return dj <= by_x().nearest(ct, f32::MAX, elig) * NEAREST + SLACK;
 			}
 			// [b51 G4] It passes unless an eligible point is nearer than the floor (`any_closer`: stops at the first one).
-			!by_x.any_closer(ct, pass_floor(dj), elig)
+			!by_x().any_closer(ct, pass_floor(dj), elig)
 		};
 		// [b50 V1] The partners of each rank are made once per shift (they were made 2 - 3 times: count(front), count(0), the pairing).
 		let partner = |k: isize, r: usize| usize::try_from(r as isize - k).ok().filter(|&j| j < o.len() && ok(r, j));
-		let part = |k: isize| -> Vec<Option<usize>> { (0..idx.len()).map(|r| partner(k, r)).collect() };
-		let count = |v: &[Option<usize>]| v.iter().flatten().count();
-		let front = idx.len() as isize - o.len() as isize;
-		let mut chosen = part(0);
-		// [b51 G4] A shift cannot pair more than every rank: when the plain one did, the other is not made.
-		if front != 0 && count(&chosen) < idx.len() {
-			let f = part(front);
-			if count(&f) > count(&chosen) {
-				chosen = f;
+		let part = |k: isize, dst: &mut Vec<Option<usize>>| {
+			if SPLIT && idx.len() >= 512 {
+				use rayon::prelude::*;
+				(0..idx.len()).into_par_iter().with_min_len(128)
+					.map(|r| partner(k, r)).collect_into_vec(dst);
+			} else {
+				dst.clear();
+				dst.extend((0..idx.len()).map(|r| partner(k, r)));
 			}
+			dst.iter().flatten().count()
+		};
+		let front = idx.len() as isize - o.len() as isize;
+		let n = part(0, chosen);
+		// Either shift can match at most the shorter list. Ties keep zero.
+		let limit = if FAST { idx.len().min(o.len()) } else { idx.len() };
+		if front != 0 && n < limit && part(front, other) > n {
+			std::mem::swap(chosen, other);
 		}
-		for (r, &i) in idx.iter().enumerate() {
-			out[i] = chosen[r].map(|j| o[j]);
-		}
-		check_strips(a, b, idx, &mut out);
+		for partner in chosen.iter_mut().flatten() { *partner = o[*partner]; }
+		check_strips(a, b, idx, chosen);
 	}
-	out
 }
 
 /// A missing partner or a change in connectivity breaks the entire strip.
@@ -103,7 +157,7 @@ fn check_strips(a: &[WorldTri], b: &[WorldTri], idx: &[usize], out: &mut [Option
 		let mut end = start + 1;
 		let mut coherent = true;
 		while end < idx.len() && shares(&b[idx[end - 1]], &b[idx[end]]) {
-			coherent &= match (out[idx[end - 1]], out[idx[end]]) {
+			coherent &= match (out[end - 1], out[end]) {
 				(Some(i), Some(j)) => keeps_corners(&b[idx[end - 1]], &b[idx[end]], &a[i], &a[j]),
 				(None, None) => true,
 				_ => false,
@@ -111,9 +165,7 @@ fn check_strips(a: &[WorldTri], b: &[WorldTri], idx: &[usize], out: &mut [Option
 			end += 1;
 		}
 		if !coherent {
-			for &i in &idx[start..end] {
-				out[i] = None;
-			}
+			out[start..end].fill(None);
 		}
 		start = end;
 	}

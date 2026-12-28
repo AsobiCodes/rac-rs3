@@ -8,19 +8,34 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+pub(super) type Row = ([f32; 3], [f32; 3], Skin);
+
 /// Vertices of a class with what bends them side by side: read out of the big arrays one by one they cost a wait for the memory each.
 #[derive(Clone, Default)]
 pub struct Part {
 	pub at: Vec<usize>,
-	rows: Vec<([f32; 3], [f32; 3], Skin)>,
+	pub(super) rows: Vec<Row>,
+	#[cfg(all(target_arch="x86_64", not(target_feature="avx")))]
+	pub(super) quads: Option<Arc<super::large::fast::quads::Plan>>,
 }
 impl Part {
 	pub(super) fn new(c: &MobyClass, at: Vec<usize>) -> Self {
-		Part { rows: at.iter().map(|&i| (c.mesh.positions[i], c.normals[i], c.skin[i])).collect(), at }
+		Part { rows: at.iter().map(|&i| (c.mesh.positions[i], c.normals[i], c.skin[i])).collect(), at, ..Default::default() }
+	}
+	fn corners(c: &MobyClass, at: Vec<usize>) -> Self {
+		let part = Self::new(c, at);
+		#[cfg(all(target_arch="x86_64", not(target_feature="avx")))]
+		if part.rows.len() >= 256 && crate::devtune::f32("pose_quads", 0.) > 0.5 {
+			let plan = super::large::fast::quads::Plan::new(&part.rows);
+			return Self { quads: Some(Arc::new(plan)), ..part };
+		}
+		part
 	}
 	pub(super) fn bend(&self, mats: &[[f32; 12]], unit: f32, serial: bool) -> Vec<([f32; 3], [f32; 3])> {
+		self.map(serial, |(p, n, s)| rac_formats::anim::skin_vertex(p, n, s, mats, unit))
+	}
+	pub(super) fn map<T: Send>(&self, serial: bool, vertex: impl Fn(&Row) -> T + Sync + Send) -> Vec<T> {
 		use rayon::prelude::*;
-		let vertex = |(p, n, s): &([f32; 3], [f32; 3], Skin)| rac_formats::anim::skin_vertex(p, n, s, mats, unit);
 		if serial {
 			self.rows.iter().map(vertex).collect()
 		} else {
@@ -44,7 +59,21 @@ pub struct Shell {
 }
 impl Form {
 	pub(super) fn bend(&self, c: &MobyClass, mats: &[[f32; 12]], serial: bool) -> Shell {
-		let pts: Vec<[f32; 3]> = self.corners.bend(mats, c.scale / 1024., serial).into_iter().map(|v| v.0).collect();
+		let positions_only = crate::devtune::f32("shell_positions", 1.) > 0.5;
+		self.bend_shell(mats, c.scale / 1024., serial, positions_only)
+	}
+	fn bend_shell(&self, mats: &[[f32; 12]], unit: f32, serial: bool, positions_only: bool) -> Shell {
+		let pts = if positions_only {
+			self.corners.map(serial, |(p, _, s)| s.skin_position(p, mats, unit))
+		} else {
+			self.corners.bend(mats, unit, serial).into_iter().map(|v| v.0).collect()
+		};
+		Shell::from_points(pts)
+	}
+}
+
+impl Shell {
+	pub(super) fn from_points(pts: Vec<[f32; 3]>) -> Self {
 		let reach = pts.iter().map(|p| p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).fold(0f32, f32::max).sqrt();
 		Shell { pts, reach }
 	}
@@ -86,7 +115,7 @@ pub fn form(class: &Arc<MobyClass>) -> Option<Arc<Form>> {
 	let made = std::thread::Builder::new().name("lean-form".into()).spawn(move || {
 		let t = std::time::Instant::now();
 		let (at, faces) = shell(&class, f32::INFINITY);
-		let f = Form { corners: Part::new(&class, at), faces, extra: Part::default() };
+		let f = Form { corners: Part::corners(&class, at), faces, extra: Part::default() };
 		eprintln!("lean_pose: {} vertices, {} faces: {} corners, {} faces for the rays, {} ms", class.skin.len(), class.mesh.faces.len(), f.corners.at.len(), f.faces.len(), t.elapsed().as_millis());
 		if let Some(k) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get_mut(&key)) {
 			k.form = Some(Arc::new(f));
@@ -154,4 +183,29 @@ pub(super) fn shell(c: &MobyClass, most: f32) -> (Vec<usize>, Vec<(u32, [u32; 3]
 		seen.insert(s).then_some((0, t))
 	}).collect();
 	(best.into_iter().map(|b| b.1).collect(), faces)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::tests::{class, mats};
+	use super::*;
+
+	#[test]
+	fn shell_order_and_reach_match_full_skinning() {
+		let c = class(8193);
+		let mats = mats(-0.3125);
+		let unit = c.scale / 1024.;
+		for at in [vec![], vec![8192, 1, 0], (0..8193).rev().collect()] {
+			let form = Form { corners: Part::new(&c, at), faces: vec![], extra: Part::default() };
+			let want = form.bend_shell(&mats, unit, true, false);
+			for serial in [true, false] {
+				let got = form.bend_shell(&mats, unit, serial, true);
+				assert_eq!(got.reach.to_bits(), want.reach.to_bits());
+				assert_eq!(got.pts.len(), want.pts.len());
+				for (a, b) in got.pts.iter().zip(&want.pts) {
+					assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+				}
+			}
+		}
+	}
 }

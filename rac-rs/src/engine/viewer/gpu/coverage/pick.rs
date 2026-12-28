@@ -2,6 +2,7 @@
 //! field, from the eye outwards, with class, piece, the triangles of its forms and their switch depths; and how many placements of each
 //! class stand on which form.
 use super::sources::Packet;
+mod layers;
 struct Ask {field:u64,at:Vec<[f32;2]>}
 fn asks()->&'static [Ask] {
     static ASK:crate::serve::PerOrder<Vec<Ask>>=crate::serve::PerOrder::new();
@@ -12,14 +13,15 @@ fn asks()->&'static [Ask] {
 }
 /// The packet's own geometry, kept only while the switch is set.
 #[derive(Default)]
-pub(super) struct Kept {v:Vec<[f32;8]>,ix:Vec<u32>,batches:Vec<[u32;4]>,pages:Vec<[f32;8]>,done:usize}
+pub(super) struct Kept {v:Vec<[f32;8]>,ix:Vec<u32>,batches:Vec<[u32;4]>,pages:Vec<[f32;8]>,done:usize,layers:Option<layers::Writes>}
 impl Kept {
     pub(super) fn keep(data:&scene_winner::Data)->Self {
         if asks().is_empty() {return Self::default();}
         let get=|k:&str|data.get(k).map_or(&[][..],|v|&v[..]);
         Self{v:get("vertices").chunks_exact(32).map(bytemuck::pod_read_unaligned).collect(),ix:get("indices").chunks_exact(4).map(bytemuck::pod_read_unaligned).collect(),
             batches:get("batches").chunks_exact(16).map(bytemuck::pod_read_unaligned).collect(),
-            pages:get("pages").chunks_exact(32).map(bytemuck::pod_read_unaligned).collect(),done:0}
+            pages:get("pages").chunks_exact(32).map(bytemuck::pod_read_unaligned).collect(),done:0,
+            layers:(crate::devtune::f32("pick_layers",0.)>0.5).then(Default::default)}
     }
 }
 type V=[f32;3];
@@ -49,8 +51,11 @@ impl Packet {
         eprintln!("PICK field {field} eye {eye:?} forward {forward:?}");
         for at in &a.at {
             let (x,y)=((2.*at[0]-1.)*tan[0],(1.-2.*at[1])*tan[1]);
-            self.pick_one(eye,std::array::from_fn(|i|forward[i]+right[i]*x+up[i]*y),*at,&class);
+            let ray=std::array::from_fn(|i|forward[i]+right[i]*x+up[i]*y);
+            if let Some(writes)=&self.kept.layers {layers::report(self,writes,eye,ray,*at,&class);}
+            else {self.pick_one(eye,ray,*at,&class);}
         }
+        if self.kept.layers.is_some(){return;}
         let mut n:std::collections::BTreeMap<&str,[usize;4]>=Default::default();
         for (id,m) in self.rows.iter().enumerate().filter(|(id,_)|self.picked(*id)) {
             let c=sub([m[12],m[13],m[14]],eye);
@@ -115,7 +120,7 @@ impl Packet {
     /// The picture coordinates of the game's own pieces in the packet against those of the game's mesh, corner by corner.
     pub(super) fn corners(&self,layers:&crate::viewer::gpu::p5::LayerSet,s:&crate::viewer::Scene) {
         let g=&self.kept;
-        if g.v.is_empty() {return;}
+        if g.v.is_empty() || g.layers.is_some() {return;}
         let mut sum=[0usize;3];
         for &(tie,piece) in layers.tie_pieces() {
             let (Some(&id),Some(r))=(self.pal.get(&piece),s.tie_vranges.get(tie)) else{continue};

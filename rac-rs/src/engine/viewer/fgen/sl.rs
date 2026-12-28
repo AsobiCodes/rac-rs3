@@ -52,8 +52,10 @@ pub(crate) struct SlFrame {
 struct Stats {
 	since: Option<(Instant, u64, u64)>,
 	frames: u64,
-	generated: u64,
+	prepared: u64,
 	presented: u64,
+	zero_reports: u64,
+	state_errors: u64,
 }
 
 /// The run's Streamline (one per process: slInit once).
@@ -576,11 +578,23 @@ impl Sl {
 		}
 		self.marker(abi::PCL_PRESENT_END, fr);
 		let mut st = abi::DlssgState::new();
-		let presented = if unsafe { (self.ff.get_state)(&abi::Viewport::new(0), &mut st, std::ptr::null()) } == abi::RESULT_OK { st.num_frames_actually_presented.max(1) } else { 1 };
+		let result = unsafe { (self.ff.get_state)(&abi::Viewport::new(0), &mut st, std::ptr::null()) };
+		// Keep the diagnostic FPS convention. Report raw zero returns and
+		// failed queries separately so they cannot masquerade as real output.
+		let presented = if result == abi::RESULT_OK { st.num_frames_actually_presented.max(1) } else { 1 };
 		let now = Instant::now();
 		let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
 		s.frames += 1;
-		s.generated += fr.prepared as u64;
+		s.prepared += fr.prepared as u64;
+		if result != abi::RESULT_OK {
+			s.state_errors += 1;
+		} else if st.num_frames_actually_presented == 0 {
+			s.zero_reports += 1;
+		}
+		if s.frames == 1 || (fr.prepared && s.prepared == 1) {
+			eprintln!("fgen: DLSS-G frame {} prepared={} state={} reported={} status={:#x}",
+				fr.index, fr.prepared, abi::result_name(result), st.num_frames_actually_presented, st.status);
+		}
 		s.presented += presented as u64;
 		let (frames, pres) = (s.frames, s.presented);
 		crate::diag::presents(pres); // [PC] RAC_DIAG perf.csv fg_presented_fps
@@ -588,7 +602,7 @@ impl Sl {
 		let dt = now - t0;
 		if dt >= Duration::from_secs(2) {
 			let (df, dp, secs) = (frames - f0, pres - p0, dt.as_secs_f32());
-			eprintln!("fgen: DLSS FG {}x: {df} rendered, {dp} presented in {secs:.1} s ({:.1} -> {:.1} fps), {} of {} frames with generation, status {:#x}", self.frames.load(Ordering::Relaxed) + 1, df as f32 / secs, dp as f32 / secs, s.generated, s.frames, st.status);
+			eprintln!("fgen: DLSS FG {}x: {df} rendered, {dp} presented in {secs:.1} s ({:.1} -> {:.1} fps), {} of {} frames prepared, status {:#x}, zero reports {}, state errors {}", self.frames.load(Ordering::Relaxed) + 1, df as f32 / secs, dp as f32 / secs, s.prepared, s.frames, st.status, s.zero_reports, s.state_errors);
 			s.since = Some((now, frames, pres));
 		}
 	}

@@ -6,6 +6,8 @@
 use super::*;
 
 mod prepare;
+mod scene_ahead;
+mod late_window;
 mod warm_level;
 mod passes;
 mod pass_post;
@@ -68,6 +70,7 @@ struct DrawFx {
 
 /// The acquired surface image, its view, the command encoder with its cut points, and the GI level of the frame.
 struct DrawTarget {
+    late_window: bool,
 	/// None in the Classic pass of a split frame (split.rs): it draws into the offscreen target and presents nothing.
 	frame: Option<crate::viewer::fgen::present::FrameImage>,
 	view: wgpu::TextureView,
@@ -124,7 +127,12 @@ impl Gpu {
 		let db = db?;
 		#[cfg(feature="scene-winner")]
         let _audit=submission::start(self.level,self.metalenv.studio.winner.as_ref().is_some_and(|s|s.active()));
-        self.draw_passes(cam, &dc, &mut dfx, &mut dt, &db)?;
+        if self.draw_passes(cam, &dc, &mut dfx, &mut dt, &db).is_none() {
+            if dt.late_window && dt.frame.is_none() && crate::viewer::pace::presentation_fixes() {
+                self.upscale.missed_target();
+            }
+            return None;
+        }
 		crate::viewer::scene_msaa::flush(&mut dt.enc); // the HUD / level pass's resolve copy at 1 sample
 		let out = self.frame_finish(dt, db.sw, db.sh, capture);
 		debug_assert!(crate::viewer::scene_msaa::none_pending(), "scene MSAA: a resolve copy queued after the frame's last flush");
@@ -138,7 +146,7 @@ impl Gpu {
 /// BRIDGE-23: FIX-blend strips, triangles (i, i+1, i+2), one draw per strip; the blend constant is FIX / 128.
 /// [PC] Dynamic shadows (sunshadow.rs): the texture slots whose texels mostly blend (PS2 alpha below 0x60; the texture holds
 /// alpha x 2): a mesh drawn with them is a see-through shell and casts no sun shadow.
-pub(super) fn clear_slots(slots: &HashMap<u32, usize>, n: usize, textures: &HashMap<u32, Texture>) -> Vec<bool> {
+pub(super) fn clear_slots(slots: &HashMap<u32, usize>, n: usize, textures: &impl crate::viewer::gpu::plan64::TextureSet) -> Vec<bool> {
 	let mut clear = vec![false; n];
 	for (&key, &slot) in slots {
 		if let Some(t) = textures.get(&(key & crate::mobies::KEY_MASK)).filter(|t| !t.rgba.is_empty()) {

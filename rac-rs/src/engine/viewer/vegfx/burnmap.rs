@@ -12,6 +12,13 @@
 //! plant lighting up to `LAG_MAX` s late (its own hash), then follow vegfx/burn.rs `timeline`. Nothing live (`is_empty`): count 0.
 
 use super::burn::{BurnU, Times};
+mod area;
+
+pub(super) fn selective() -> bool {
+	crate::devtune::f32("plant_burn", 0.) > 0.5
+		&& crate::devtune::f32("studio_lush", 0.) == 0.
+		&& ["RAC_WGSL_DIR", "RAC_E28_TAP"].iter().all(|k| std::env::var_os(k).is_none())
+}
 
 /// Texels per side.
 pub(in crate::viewer) const N: usize = 512;
@@ -55,6 +62,7 @@ pub(in crate::viewer) struct BurnMap {
 	touched: bool,
 	/// Dirty texel rectangle (x0, y0, x1, y1), ends exclusive.
 	dirty: Option<[usize; 4]>,
+	area: area::Area,
 }
 
 impl BurnMap {
@@ -71,6 +79,7 @@ impl BurnMap {
 			self.touched = false;
 			self.dirty = Some([0, 0, N, N]);
 		}
+		self.area = area::Area::default();
 		(self.org, self.epoch, self.last, self.live) = (None, None, 0.0, false);
 	}
 
@@ -115,6 +124,7 @@ impl BurnMap {
 				}
 			}
 		}
+		self.area.shift(dx, dy);
 		(self.born, self.heat) = (nb, nh);
 		self.dirty = Some([0, 0, N, N]);
 	}
@@ -156,6 +166,7 @@ impl BurnMap {
 		self.born[i] = [born, z];
 		self.heat[i] = [0.0; 2];
 		(self.touched, self.live, self.last) = (true, true, self.last.max(born));
+		self.area.include(i);
 		self.mark_dirty(i);
 	}
 
@@ -209,6 +220,7 @@ impl BurnMap {
 	pub(in crate::viewer) fn expire(&mut self, now: f64, times: &Times) {
 		if self.live && self.epoch.is_some_and(|e| (now - e) as f32 - self.last > times.total()) {
 			self.live = false;
+			self.area = area::Area::default();
 			if self.touched {
 				self.born.iter_mut().for_each(|t| *t = [0.0; 2]);
 				self.heat.iter_mut().for_each(|t| *t = [0.0; 2]);
@@ -231,6 +243,14 @@ impl BurnMap {
 		u.map[0] = [org[0] as f32 * TEXEL, org[1] as f32 * TEXEL, 1.0 / TEXEL, N as f32];
 		u.map[1] = [(now - e) as f32, 0.0, 0.0, 0.0];
 		u
+	}
+
+	/// After follow(), map[1].yz is the centre and .w the padded half-width
+	/// of a conservative square. Zero width means no exclusion is safe.
+	pub(super) fn bound(&self, u: &mut BurnU) {
+		if let Some(org) = self.org && self.live && u.head[0] > 0. {
+			self.area.apply(u, org);
+		}
 	}
 
 	/// The dirty rectangle (x, y, w, h) and its texels packed tight, forgetting it.

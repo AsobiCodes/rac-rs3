@@ -1,5 +1,5 @@
 //! [PC] build 118 C3 (our notes 3.2): the sun cascades' dilated min / max depth tiles. After the cascades are drawn
-//! (sunshadow.rs `encode_lists`) two compute passes turn each drawn layer of the map into a `TILE` x `TILE` grid of (min, max)
+//! (sunshadow.rs `encode_lists`) two reductions turn each drawn layer of the map into a grid of `TILE` x `TILE` blocks of (min, max)
 //! depth: `cs_raw` per tile over its own texels, `cs_grow` over the 3 x 3 neighbouring tiles. A receiver (sunrecv.wgsl `sun_occ`)
 //! loads the tile of its map point and answers without the PCF taps where the answer is already known:
 //! - every texel any tap can touch passes the compare (receiver depth <= min): the PCF is exactly 0 (lit), and
@@ -19,8 +19,10 @@
 //!
 //! Switch: RAC_C3=0 = today's path (no tile passes, a 1 x 1 tile texture bound, the receivers never load it: the flag in
 //! `u.sun_q.z`'s fraction, `write_flag`). Pass timing label: "sun tiles".
+//! RAC_TUNE sun_tile_join=1 fuses both reductions with a shared halo (join.rs).
 
 use std::sync::atomic::{AtomicU8, Ordering};
+mod join;
 
 /// Map texels a tile side.
 pub(in crate::viewer) const TILE: u32 = 4;
@@ -108,14 +110,17 @@ pub(in crate::viewer) fn write_flag(cascades: usize, tiles: bool) -> f32 {
 	cascades as f32 + if tiles { 0.5 } else { 0.0 }
 }
 
-struct Passes {
-	raw: wgpu::ComputePipeline,
-	grow: wgpu::ComputePipeline,
-	binds: [wgpu::BindGroup; 2],
+enum Passes {
+	Joined(join::Joined),
+	Split {
+		_raw: wgpu::Texture,
+		raw: wgpu::ComputePipeline,
+		grow: wgpu::ComputePipeline,
+		binds: [wgpu::BindGroup; 2],
+	},
 }
 
 pub(in crate::viewer) struct SunTiles {
-	_raw: wgpu::Texture,
 	_tex: wgpu::Texture,
 	/// The dilated tiles, every layer (group 0 binding `BINDING`).
 	pub(in crate::viewer) view: wgpu::TextureView,
@@ -125,8 +130,8 @@ pub(in crate::viewer) struct SunTiles {
 }
 
 impl SunTiles {
-	/// The tile textures of the map `map` (`res` texels a side, `layers` cascades) and their passes. Off (RAC_C3=0, a map that is
-	/// not the full `RES` one, a pipeline error): a 1 x 1 stand-in, no passes, `ready` false.
+	/// Allocate the intermediate texture only for the split implementation.
+	/// A disabled feature or a reduced allocation gets a 1 x 1 stand-in.
 	pub(in crate::viewer) fn new(device: &wgpu::Device, map: &wgpu::TextureView, res: u32, layers: u32) -> SunTiles {
 		let on = enabled() && res == super::RES;
 		let side = if on { res / TILE } else { 1 };
@@ -142,19 +147,29 @@ impl SunTiles {
 				view_formats: &[],
 			})
 		};
-		let (raw, tex) = (make("sun tiles raw"), make("sun tiles"));
-		let arr = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-		let (raw_v, view) = (arr(&raw), arr(&tex));
-		let passes = on.then(|| Self::passes(device, map, &raw_v, &view)).flatten();
+		let tex = make("sun tiles");
+		let view = Self::array(&tex);
+		let passes = if !on {
+			None
+		} else if let Some(joined) = join::Joined::new(device, map, &view) {
+			Some(Passes::Joined(joined))
+		} else {
+			Self::split(device, map, make("sun tiles raw"), &view)
+		};
 		if passes.is_some() {
 			let _ = STATE.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
 		} else if res == super::RES {
 			STATE.store(2, Ordering::Relaxed);
 		}
-		SunTiles { _raw: raw, _tex: tex, view, side, passes }
+		SunTiles { _tex: tex, view, side, passes }
 	}
 
-	fn passes(device: &wgpu::Device, map: &wgpu::TextureView, raw: &wgpu::TextureView, out: &wgpu::TextureView) -> Option<Passes> {
+	fn array(tex: &wgpu::Texture) -> wgpu::TextureView {
+		tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+	}
+
+	fn split(device: &wgpu::Device, map: &wgpu::TextureView, texture: wgpu::Texture, out: &wgpu::TextureView) -> Option<Passes> {
+		let raw = &Self::array(&texture);
 		let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 		let module = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("sun tiles"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("sun tiles", wgsl().into())) });
 		let pipe = |entry: &str| crate::viewer::registry::compute(&device, &wgpu::ComputePipelineDescriptor { label: Some("sun tiles"), layout: None, module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
@@ -163,7 +178,7 @@ impl SunTiles {
 		let b0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("sun tiles raw"), layout: &rawp.get_bind_group_layout(0), entries: &[wgpu::BindGroupEntry { binding: 0, resource: tv(map) }, wgpu::BindGroupEntry { binding: 1, resource: tv(raw) }] });
 		let b1 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("sun tiles grow"), layout: &grow.get_bind_group_layout(0), entries: &[wgpu::BindGroupEntry { binding: 2, resource: tv(raw) }, wgpu::BindGroupEntry { binding: 3, resource: tv(out) }] });
 		match pollster::block_on(scope.pop()) {
-			None => Some(Passes { raw: rawp, grow, binds: [b0, b1] }),
+			None => Some(Passes::Split { _raw: texture, raw: rawp, grow, binds: [b0, b1] }),
 			Some(e) => {
 				eprintln!("sun tiles: off ({e})");
 				None
@@ -177,12 +192,17 @@ impl SunTiles {
 		let Some(p) = &self.passes else { return };
 		let (raw_n, grow_n) = extents(res, self.side);
 		let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sun tiles"), timestamp_writes: crate::viewer::passtime::cw("sun tiles") });
-		pass.set_pipeline(&p.raw);
-		pass.set_bind_group(0, &p.binds[0], &[]);
-		pass.dispatch_workgroups(raw_n.div_ceil(WG), raw_n.div_ceil(WG), cascades);
-		pass.set_pipeline(&p.grow);
-		pass.set_bind_group(0, &p.binds[1], &[]);
-		pass.dispatch_workgroups(grow_n.div_ceil(WG), grow_n.div_ceil(WG), cascades);
+		match p {
+			Passes::Joined(joined) => joined.encode(&mut pass, grow_n, cascades),
+			Passes::Split { raw, grow, binds, .. } => {
+				pass.set_pipeline(raw);
+				pass.set_bind_group(0, &binds[0], &[]);
+				pass.dispatch_workgroups(raw_n.div_ceil(WG), raw_n.div_ceil(WG), cascades);
+				pass.set_pipeline(grow);
+				pass.set_bind_group(0, &binds[1], &[]);
+				pass.dispatch_workgroups(grow_n.div_ceil(WG), grow_n.div_ceil(WG), cascades);
+			}
+		}
 	}
 }
 

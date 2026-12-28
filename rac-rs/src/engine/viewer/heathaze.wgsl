@@ -116,6 +116,16 @@ fn lava_heat(k: i32, eye: vec3<f32>, d: vec3<f32>, z: f32, dl: f32) -> f32 {
 	return clamp((tb - ta) * dl / b.z, 0.0, 1.0) * (1.0 - hl) * b.w * fade(ta * dl) * open_at(foot);
 }
 
+fn wobble(pixel: vec2<f32>, heat: f32) -> vec2<f32> {
+	// Rising wobble in pixels at 1080 lines (the pattern keeps its look at any window size).
+	let t = u.prm.x;
+	let pp = pixel * (1080.0 / u.size.y);
+	let n = vec2<f32>(
+		sin(pp.y * 0.13 + t * W_RISE + sin(pp.x * 0.05 + t * W_SWAY) * 2.2) + 0.5 * sin(pp.y * 0.29 + pp.x * 0.07 + t * W_FAST),
+		0.6 * cos(pp.x * 0.09 + pp.y * 0.06 + t * W_SIDE + sin(pp.y * 0.041 - t * W_SLOW) * 1.8));
+	return n * (heat * u.prm.y / 1.5);
+}
+
 @fragment fn fs_haze(v: VO) -> FO {
 	let c0 = vec2<i32>(v.pos.xy);
 	let here = textureLoad(src, c0, 0);
@@ -137,13 +147,7 @@ fn lava_heat(k: i32, eye: vec3<f32>, d: vec3<f32>, z: f32, dl: f32) -> f32 {
 	}
 	heat = min(heat, 1.0);
 	if (heat < 0.002) { return FO(here, vec4<f32>(0.0)); }
-	// Rising wobble in pixels at 1080 lines (the pattern keeps its look at any window size).
-	let t = u.prm.x;
-	let pp = v.pos.xy * (1080.0 / u.size.y);
-	let n = vec2<f32>(
-		sin(pp.y * 0.13 + t * W_RISE + sin(pp.x * 0.05 + t * W_SWAY) * 2.2) + 0.5 * sin(pp.y * 0.29 + pp.x * 0.07 + t * W_FAST),
-		0.6 * cos(pp.x * 0.09 + pp.y * 0.06 + t * W_SIDE + sin(pp.y * 0.041 - t * W_SLOW) * 1.8));
-	let off = n * (heat * u.prm.y / 1.5);
+	let off = wobble(v.pos.xy, heat);
 	// Never pull a pixel of something in front (closer) into the hazed one.
 	let zs = depth_at(vec2<i32>(v.pos.xy + off), hs);
 	let hv = vec4<f32>(heat, 0.0, 0.0, 1.0);

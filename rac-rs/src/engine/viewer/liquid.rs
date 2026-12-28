@@ -123,14 +123,46 @@ fn lit(page: &Texture, uv: [[f32; 2]; 3], paint: Option<[u8; 3]>) -> bool {
 /// How far from the border the page still tells (`Fill::rim`), in lengths of the window.
 const RIM: f32 = 0.2;
 
-/// Square of the distance from a place to an edge.
-fn away(q: [f32; 3], [a, b]: [[f32; 3]; 2]) -> f32 {
-	let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-	let less = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| a[k] - b[k]) };
-	let (d, e) = (less(b, a), less(q, a));
-	let t = (dot(d, e) / dot(d, d).max(1e-12)).clamp(0., 1.);
-	let r: [f32; 3] = std::array::from_fn(|k| e[k] - t * d[k]);
-	dot(r, r)
+#[cfg(feature = "scene-winner")]
+mod patch;
+mod prime;
+#[cfg(feature = "scene-winner")]
+pub(in crate::viewer) use prime::selection::marked;
+
+fn rim_value(q: [f32; 3], border: &[[[f32; 3]; 2]]) -> u8 {
+	rim_byte(border.iter().map(|&e| Edge::new(e).distance(q)))
+}
+
+fn rim_byte(distances: impl Iterator<Item = f32>) -> u8 {
+	let far = distances.fold(f32::MAX, f32::min).sqrt();
+	(255. * (1. - far / RIM).clamp(0., 1.)) as u8
+}
+
+// Keep the original denominator and division. Multiplying by the reciprocal
+// can change the final byte near the border.
+struct Edge {
+	a: [f32; 3],
+	d: [f32; 3],
+	denominator: f32,
+}
+
+impl Edge {
+	#[inline]
+	fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+	#[inline]
+	fn new([a, b]: [[f32; 3]; 2]) -> Self {
+		let d = std::array::from_fn(|k| b[k] - a[k]);
+		Self { a, d, denominator: Self::dot(d, d).max(1e-12) }
+	}
+
+	#[inline]
+	fn distance(&self, q: [f32; 3]) -> f32 {
+		let e = std::array::from_fn(|k| q[k] - self.a[k]);
+		let t = (Self::dot(self.d, e) / self.denominator).clamp(0., 1.);
+		let r = std::array::from_fn(|k| e[k] - t * self.d[k]);
+		Self::dot(r, r)
+	}
 }
 
 /// The two weapons of the big change: their pages get the border (`Fill::rim`) before they are loaded.
@@ -189,19 +221,49 @@ fn middle(p: [[f32; 3]; 3]) -> [f32; 3] {
 
 impl Fill {
 	/// The window of this body, if its class wears one and its page is there. `points`: the mesh's own.
-	pub fn find((class, body): (u32, u64), points: &[[f32; 3]], uvs: &[[f32; 2]], faces: &[(u32, [u32; 3])], textures: &HashMap<u32, Texture>) -> Option<Self> {
+	pub fn find(name: (u32, u64), points: &[[f32; 3]], uvs: &[[f32; 2]], faces: &[(u32, [u32; 3])], textures: &impl crate::viewer::gpu::plan64::TextureSet) -> Option<Self> {
+		Self::find_marked(name, points, uvs, faces, textures, None)
+	}
+
+	/// Optional face indices belong to this immutable mesh and texture set.
+	pub(in crate::viewer) fn find_marked((class, body): (u32, u64), points: &[[f32; 3]], uvs: &[[f32; 2]], faces: &[(u32, [u32; 3])], textures: &impl crate::viewer::gpu::plan64::TextureSet, selected: Option<&mut Vec<u32>>) -> Option<Self> {
 		let d = *WORN.read().ok()?.iter().find(|d| d.fits(class, body))?;
+		Self::find_dressed(d, (class, body), points, uvs, faces, textures, selected)
+	}
+
+	fn find_dressed(d: Dress, (class, body): (u32, u64), points: &[[f32; 3]], uvs: &[[f32; 2]], faces: &[(u32, [u32; 3])], textures: &impl crate::viewer::gpu::plan64::TextureSet, selected: Option<&mut Vec<u32>>) -> Option<Self> {
 		let look = looks().iter().position(|l| std::ptr::eq(*l, d.look))? as u32 + 1;
 		let ends = |p: &mut dyn Iterator<Item = [f32; 3]>| p.fold(([f32::MAX; 3], [f32::MIN; 3]), |(a, b), p| (std::array::from_fn(|k| a[k].min(p[k])), std::array::from_fn(|k| b[k].max(p[k]))));
-		let (lo, hi) = ends(&mut faces.iter().flat_map(|f| f.1).filter_map(|i| points.get(i as usize)).map(|&p| frame(p)));
+		let prime = selected.is_some() && crate::devtune::f32("rim_prime", 0.) > 0.5;
+		let (lo, hi) = if prime { prime::limits(points, faces) } else {
+			ends(&mut faces.iter().flat_map(|f| f.1).filter_map(|i| points.get(i as usize)).map(|&p| frame(p)))
+		};
 		let part = std::array::from_fn(|k| d.part[k].map(|s| lo[k] + s * (hi[k] - lo[k])));
 		let mut f = Self { look, at: [0.; 3], size: 1., part, paint: d.paint };
 		let mut n = 0;
-		let (a, b) = ends(&mut faces.iter().filter_map(|&(key, t)| {
+		let accepted = |&(key, t): &(u32, [u32; 3])| {
 			let p = [frame(*points.get(t[0] as usize)?), frame(*points.get(t[1] as usize)?), frame(*points.get(t[2] as usize)?)];
+			if prime {
+				let m = middle(p);
+				if !(0..3).all(|k| (part[k][0]..=part[k][1]).contains(&m[k])) { return None; }
+				let uv = corners(uvs, t)?;
+				return lit(textures.get(&(key & KEY_MASK))?, uv, f.paint).then_some(p);
+			}
 			let uv = [*uvs.get(t[0] as usize)?, *uvs.get(t[1] as usize)?, *uvs.get(t[2] as usize)?];
 			f.takes(textures.get(&(key & KEY_MASK))?, uv, p).then_some(p)
-		}).inspect(|_| n += 1).flatten());
+		};
+		let (a, b) = if let Some(selected) = selected {
+			use rayon::prelude::*;
+			// Only the independent tests run in parallel. Merge accepted
+			// indices and fold the bounds in the same order as the mesh.
+			let rows: Vec<_> = faces.par_iter().enumerate().with_min_len(1024)
+				.filter_map(|(i, face)| accepted(face).map(|p| (i, p))).collect();
+			n = rows.len();
+			selected.extend(rows.iter().map(|&(i, _)| i as u32));
+			ends(&mut rows.into_iter().flat_map(|(_, p)| p))
+		} else {
+			ends(&mut faces.iter().filter_map(accepted).inspect(|_| n += 1).flatten())
+		};
 		if n == 0 {
 			return None;
 		}
@@ -221,11 +283,40 @@ impl Fill {
 	/// Writes into the page how near the window's border is (its metal, which a lit place does not use; 255 = at the border, 0 = `RIM` or
 	/// more away), so that frost can grow from all sides of the frame. `data`: the companion, `w` wide and high; every `step`th place is asked.
 	pub fn rim(&self, points: &[[f32; 3]], uvs: &[[f32; 2]], faces: &[(u32, [u32; 3])], page: &Texture, key: u32, data: &mut [[u8; 4]], w: usize, step: usize) {
-		let mine: Vec<([[f32; 3]; 3], [[f32; 2]; 3])> = faces.iter().filter(|f| f.0 & KEY_MASK == key).filter_map(|&(_, t)| {
+		let step = step.max(1);
+		if w == 0 || data.len() < w * w {
+			return;
+		}
+		let _ = self.rim_cells(points, uvs, faces, page, key, w, step, None, |x, y, q, border| {
+			let v = rim_value(q, border);
+			for ty in y * step..((y + 1) * step).min(w) {
+				for tx in x * step..((x + 1) * step).min(w) {
+					let t = &mut data[ty * w + tx];
+					if page.rgba.get(ty * w + tx).is_some_and(|&c| painted(c, self.paint)) {
+						t[2] = 255;
+					}
+					if t[2] > LIT / 2 {
+						t[1] = v;
+					}
+				}
+			}
+		});
+	}
+
+	/// Visit in mesh order. The companion bank can delay the distance computation
+	/// until the final face covering a cell is known.
+	fn rim_cells(&self, points: &[[f32; 3]], uvs: &[[f32; 2]], faces: &[(u32, [u32; 3])], page: &Texture,
+		key: u32, w: usize, step: usize, selected: Option<&[u32]>, mut visit: impl FnMut(usize, usize, [f32; 3], &[[[f32; 3]; 2]])) -> Vec<[[f32; 3]; 2]> {
+		let sample = |&(k, t): &(u32, [u32; 3])| {
+			if k & KEY_MASK != key { return None; }
 			let p = [frame(*points.get(t[0] as usize)?), frame(*points.get(t[1] as usize)?), frame(*points.get(t[2] as usize)?)];
 			let uv = [*uvs.get(t[0] as usize)?, *uvs.get(t[1] as usize)?, *uvs.get(t[2] as usize)?];
-			self.takes(page, uv, p).then(|| (p.map(|p| self.place(p)), uv))
-		}).collect();
+			(selected.is_some() || self.takes(page, uv, p)).then(|| (p.map(|p| self.place(p)), uv))
+		};
+		let mine: Vec<_> = match selected {
+			Some(ids) => ids.iter().filter_map(|&i| sample(&faces[i as usize])).collect(),
+			None => faces.iter().filter_map(sample).collect(),
+		};
 		// An edge that only one of these faces has is the border.
 		let weld = |p: [f32; 3]| p.map(|v| (v * 4096.).round() as i32);
 		let mut edges: HashMap<[[i32; 3]; 2], (u32, [[f32; 3]; 2])> = HashMap::new();
@@ -238,10 +329,9 @@ impl Fill {
 			}
 		}
 		let border: Vec<[[f32; 3]; 2]> = edges.into_values().filter(|e| e.0 == 1).map(|e| e.1).collect();
-		if border.is_empty() || w == 0 || data.len() < w * w {
-			return;
+		if border.is_empty() {
+			return border;
 		}
-		let step = step.max(1);
 		for (p, uv) in &mine {
 			let x0 = (uv[0][0].min(uv[1][0]).min(uv[2][0]) - 0.0005).floor();
 			let at = uv.map(|c| [(c[0] - x0) * w as f32, c[1] * w as f32 * 2.]);
@@ -264,22 +354,11 @@ impl Fill {
 						continue;
 					}
 					let q: [f32; 3] = std::array::from_fn(|k| p[0][k] + b1 * (p[1][k] - p[0][k]) + b2 * (p[2][k] - p[0][k]));
-					let far = border.iter().map(|e| away(q, *e)).fold(f32::MAX, f32::min).sqrt();
-					let v = (255. * (1. - far / RIM).clamp(0., 1.)) as u8;
-					for ty in y * step..((y + 1) * step).min(w) {
-						for tx in x * step..((x + 1) * step).min(w) {
-							let t = &mut data[ty * w + tx];
-							if page.rgba.get(ty * w + tx).is_some_and(|&c| painted(c, self.paint)) {
-								t[2] = 255;
-							}
-							if t[2] > LIT / 2 {
-								t[1] = v;
-							}
-						}
-					}
+					visit(x, y, q, &border);
 				}
 			}
 		}
+		border
 	}
 
 	/// The place in the liquid, about 0 to 1.

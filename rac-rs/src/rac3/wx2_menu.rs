@@ -78,7 +78,7 @@ fn runs(field: u64) -> Option<std::sync::Arc<Vec<mm::Run>>> {
 
 /// Window, each frame (scene_draw.rs after the classes are built): the model's mesh (`built`: stamp of the build, mesh, textures) to
 /// the engine and its draw from this field's runs.
-pub fn frame(g: &mut rac_engine::viewer::Gpu, field: u64, menu: bool, built: Option<(u64, &rac_formats::mesh::Mesh, &std::collections::HashMap<u32, rac_formats::level::Texture>)>) {
+pub fn frame(g: &mut rac_engine::viewer::Gpu, field: u64, menu: bool, built: Option<(u64, &rac_formats::mesh::Mesh, &rac_engine::viewer::gpu::plan64::Images)>) {
 	let runs_now = runs(field);
 	let draw = match (on(), menu, built, &runs_now) {
 		(true, true, Some((stamp, mesh, tex)), Some(runs)) if READY.load(Ordering::Relaxed) => {

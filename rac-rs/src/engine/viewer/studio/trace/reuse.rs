@@ -1,4 +1,4 @@
-//! Cache only the previous submitted geometry, never a mesh identity or a hash.
+//! Keep the body ranges with the submitted geometry they describe.
 //! A pose may change without changing topology. A skipped frame may clear and
 //! collect several times without ever recording a build.
 #[derive(Default)]
@@ -7,11 +7,32 @@ pub(super) struct Previous {
 	tri: Vec<[u32; 3]>,
 	/// What stands at the front of these buffers (kept.rs).
 	slots: Vec<super::kept::Slot>,
+	bodies: super::kept::bodies::Bodies,
 	submitted: bool,
 	errors: u32,
 }
 
 impl Previous {
+	pub(super) fn begin_bodies(&mut self, current: &mut super::kept::bodies::Bodies) {
+		if self.submitted {
+			std::mem::swap(current, &mut self.bodies);
+		}
+	}
+
+	pub(super) fn bodies(&self) -> (&super::kept::bodies::Bodies, &[[f32; 3]], &[[u32; 3]]) {
+		(&self.bodies, &self.pos, &self.tri)
+	}
+
+	pub(super) fn known(&self, slots: &[super::kept::Slot], bodies: &super::kept::bodies::Bodies) -> Option<super::kept::Known> {
+		if self.submitted { return None; }
+		let known = if crate::devtune::f32("moved_keep", 1.) > 0.5 {
+			super::kept::known(&self.slots, slots)
+		} else { None };
+		if bodies.enabled() && crate::devtune::f32("ray_known", 1.) > 0.5 {
+			bodies.extend_known(&self.bodies, known)
+		} else { known }
+	}
+
 	#[cfg(feature = "scene-winner")]
 	pub(super) fn scenery(&self) -> super::kept::Snapshot<'_> {
 		super::kept::Snapshot { pos: &self.pos, slots: &self.slots }
@@ -36,6 +57,7 @@ impl Previous {
 			self.pos.clear();
 			self.tri.clear();
 			self.slots.clear();
+			self.bodies = Default::default();
 		}
 	}
 

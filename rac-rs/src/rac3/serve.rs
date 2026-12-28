@@ -2,6 +2,7 @@
 //! normal start: for each save a new machine and a new GS pipe, handed to the open window (host/serving.rs) with a `Shared` of their own; the
 //! renderer, its shaders and the libraries stay. `more` keeps a finished game standing for an order that goes on from there (`keep=1`).
 use crate::shared::Shared;
+use crate::scene_draw::body64::field_owner;
 use rac_engine::gsfull::{capture_fields::CaptureFields, ovl_pipe::GsPipe};
 use rac_engine::serve::{self as srv, Order};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,7 +33,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 pub(crate) fn take() -> Option<Next> {
-	lock(&NEXT).take()
+	let next = lock(&NEXT).take();
+	if next.is_some() { field_owner::pin(None); }
+	next
 }
 
 fn begin(o: &Order) {
@@ -90,6 +93,7 @@ pub(crate) fn more(field: u64, last: &mut u64, c: &mut crate::game::Controls, r:
 	if !srv::on() || sh.quit.load(Ordering::Relaxed) {
 		return false;
 	}
+	field_owner::stop(sh, false);
 	srv::set_idle(true);
 	rac_engine::vram_stores::heap_note();
 	report();
@@ -205,9 +209,13 @@ fn one(o: &Order, iso: &str, card: &std::path::Path, outer: &Shared) -> Result<(
 	let game = std::thread::Builder::new().name("ee".into()).stack_size(256 << 20).spawn(move || crate::game::game(r, tx, sh)).map_err(|e| e.to_string())?;
 	while !game.is_finished() {
 		std::thread::sleep(Duration::from_millis(20));
-		if outer.quit.load(Ordering::Relaxed) { shared.quit.store(true, Ordering::Relaxed); }
+		if outer.quit.load(Ordering::Relaxed) {
+			field_owner::stop(&shared, true);
+			shared.quit.store(true, Ordering::Relaxed);
+		}
 		let over = lock(&NOW).as_ref().filter(|n| n.1.elapsed() > n.2).map(|n| n.1.elapsed() - n.2);
 		if let Some(late) = over {
+			field_owner::stop(&shared, true);
 			if !shared.quit.swap(true, Ordering::Relaxed) {
 				eprintln!("serve: over the time, the game of this order is stopped");
 				crate::movie::abort();

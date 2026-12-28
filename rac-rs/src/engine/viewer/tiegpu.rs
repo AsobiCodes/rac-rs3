@@ -16,8 +16,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// (tie instance, LOD, Q, positions moved, whole range, routed to the GPU)
 pub(super) type Job = (usize, usize, f32, bool, bool, bool);
 
-const Q_MIN: f32 = 9.5367431640625e-7; // 2^-20
+pub(super) const Q_MIN: f32 = 9.5367431640625e-7; // 2^-20
 const BLOCK: usize = 64;
+const INITIAL_TASKS: usize = 4096;
+const MOVE_BYTES: usize = 2 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Placement {
+	Shift([f32; 3], f32),
+	Positions,
+	PositionsAndNormals,
+}
+
+pub(super) type Move = (std::ops::Range<usize>, Placement);
 
 static COMPUTE_OK: AtomicBool = AtomicBool::new(false);
 
@@ -64,12 +75,24 @@ struct Stats {
 	tasks: AtomicU64,
 	checked_v: AtomicU64,
 	bad_v: AtomicU64,
+	mirror_bad: AtomicU64,
 	bad_passes: AtomicU64,
 	full_checks: AtomicU64,
+	placements: AtomicU64,
+	shifts: AtomicU64,
+	placement_bytes: AtomicU64,
 }
 static STATS: std::sync::OnceLock<Stats> = std::sync::OnceLock::new();
 fn stats() -> &'static Stats {
 	STATS.get_or_init(Stats::default)
+}
+
+/// A packed upload would otherwise hide an error in the reused directions.
+pub(super) fn mirror_mismatch(i: usize, lod: usize, j: usize) {
+	let st = stats();
+	if st.mirror_bad.fetch_add(1, Ordering::Relaxed) + st.bad_v.load(Ordering::Relaxed) < 12 {
+		eprintln!("tiegpu_check: translated mirror differs at tie {i}, LOD {lod}, vertex {j}");
+	}
 }
 
 const WGSL: &str = r#"
@@ -180,6 +203,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 	let cb = tasks[o + 2u];
 	let q = tasks[o + 3u]; let w = tasks[o + 4u]; let zz = tasks[o + 5u];
 	let flags = tasks[o + 6u];
+"#;
+
+const REWRITE: &str = r#"
 	let sw = stat[v * 8u + 6u];
 	let sz = stat[v * 8u + 7u];
 	if ((flags & 2u) == 0u && ((sz >> 31u) & 1u) == 0u) { return; }
@@ -217,7 +243,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 
 /// A base position component: zero or 2^-60 .. 2^60. A morph delta: zero or 2^-100 .. 2^100 (with Q >= 2^-20 the product stays
 /// normal, and a sum that cancels cannot reach the denormal range because the base is far above the product then).
-fn dom(x: f32) -> bool {
+pub(super) fn dom(x: f32) -> bool {
 	x == 0.0 || (x.abs() >= 8.673617e-19 && x.abs() <= 1.1529215e18)
 }
 fn dom_morph(x: f32) -> bool {
@@ -283,6 +309,9 @@ pub(super) struct TieHome {
 }
 
 pub(super) struct TieGpu {
+	pub move_card: bool,
+	pub moves: Vec<Move>,
+	check_return: bool,
 	pipeline: wgpu::ComputePipeline,
 	bgl: wgpu::BindGroupLayout,
 	bind: wgpu::BindGroup,
@@ -313,6 +342,55 @@ pub(super) struct TieGpu {
 	rng: u64,
 	/// Task count uploaded but not yet recorded (`encode` puts the compute pass at the start of the frame encoder).
 	pending: std::sync::atomic::AtomicU32,
+}
+
+/// Task headers precede all packed data. Offsets are absolute word indices.
+fn pack_moves(words: &mut Vec<u32>, moves: &[Move], mirror: &[Vertex], budget: usize) -> Option<u32> {
+	let mut count = 0;
+	let mut payload = 0;
+	for (r, mode) in moves {
+		if r.is_empty() || r.end > mirror.len() {
+			return None;
+		}
+		count += r.len().div_ceil(BLOCK);
+		payload += r.len() * match mode {
+			Placement::Shift(..) => 0,
+			Placement::Positions => 3,
+			Placement::PositionsAndNormals => 6,
+		};
+		if count * 8 + payload > budget {
+			return None;
+		}
+	}
+	words.try_reserve_exact(count * 8 + payload).ok()?;
+	let mut at = words.len();
+	words.resize(at + count * 8, 0);
+	for (r, mode) in moves {
+		for start in r.clone().step_by(BLOCK) {
+			let end = r.end.min(start + BLOCK);
+			let mut task = [start as u32, (end - start) as u32, 0, 0, 0, 0, 0, 0];
+			match *mode {
+				Placement::Shift([x, y, z], q) => {
+					task[2..6].copy_from_slice(&[x, q, y, z].map(f32::to_bits));
+					task[6] = 4;
+				}
+				mode => {
+					let normals = mode == Placement::PositionsAndNormals;
+					task[6] = if normals { 16 } else { 8 };
+					task[7] = words.len() as u32;
+					for v in &mirror[start..end] {
+						words.extend(v.pos.map(f32::to_bits));
+						if normals {
+							words.extend(v.normal.map(f32::to_bits));
+						}
+					}
+				}
+			}
+			words[at..at + 8].copy_from_slice(&task);
+			at += 8;
+		}
+	}
+	Some(count as u32)
 }
 
 impl TieGpu {
@@ -362,14 +440,15 @@ impl TieGpu {
 			caps_ok[i] = pack_caps(c, &mut caps_cpu[start..start + caps_len[i]]);
 		}
 		if !caps_cpu.is_empty() { queue.write_buffer(&caps_buf, 0, bytemuck::cast_slice(&caps_cpu)); }
-		let task_cap = 4096;
+		let move_card = moves_enabled(device);
+		let task_cap = INITIAL_TASKS + if move_card { MOVE_BYTES / 32 } else { 0 };
 		let tasks = mk("tie rewrite tasks", (task_cap * 8 + 8) * 4);
-		let (bgl,pipeline)=build_kernel(device);
+		let (bgl,pipeline)=build_kernel(device, move_card);
 		let bind = Self::make_bind(device, &bgl, vbuf, &stat_buf, &caps_buf, &tasks);
 		let bad_ranges = range_ok.iter().flatten().filter(|&&o| !o).count();
 		let bad_caps = caps_ok.iter().filter(|&&o| !o).count();
 		eprintln!("tiegpu: on ({n} vertices, {} instances, {bad_ranges} ranges and {bad_caps} instances stay on the CPU path{})", vranges.len(), if check_on() { ", CHECK" } else { "" });
-		Some(TieGpu { pipeline, bgl, bind, vbuf: vbuf.clone(), stat: stat_buf, caps: caps_buf, tasks, task_cap, stage: None, range_ok, caps_ok, caps_off, caps_len, caps_scratch: Vec::new(), caps_dirty: Vec::new(), dirty: vec![[false; 3]; vranges.len()], any_dirty: false, qd_block, qn, tasks_cpu: Vec::new(), passes: 0, rng: 0x9e3779b97f4a7c15, pending: std::sync::atomic::AtomicU32::new(0) })
+		Some(TieGpu { move_card, moves: Vec::new(), check_return: false, pipeline, bgl, bind, vbuf: vbuf.clone(), stat: stat_buf, caps: caps_buf, tasks, task_cap, stage: None, range_ok, caps_ok, caps_off, caps_len, caps_scratch: Vec::new(), caps_dirty: Vec::new(), dirty: vec![[false; 3]; vranges.len()], any_dirty: false, qd_block, qn, tasks_cpu: Vec::new(), passes: 0, rng: 0x9e3779b97f4a7c15, pending: std::sync::atomic::AtomicU32::new(0) })
 	}
 
 	fn make_bind(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, vbuf: &wgpu::Buffer, stat: &wgpu::Buffer, caps: &wgpu::Buffer, tasks: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -405,15 +484,15 @@ impl TieGpu {
 		}
 	}
 
-	/// [PC] b60 T: instance `i` was moved at run time (`Gpu::move_tie`, gpu/pack_feed.rs): its ranges stay on the CPU rewrite while
-	/// it is away from its file place (the static words keep the file vertices, so they are never rewritten). Returns the domain
-	/// flags to give back on `release`.
+	/// Hold the static rewrite while a tie is away. Placement can still
+	/// read the immutable file vertices using the saved domain flags.
 	pub fn hold(&mut self, i: usize) -> [bool; 3] {
 		self.range_ok.get_mut(i).map_or([false; 3], |r| std::mem::replace(r, [false; 3]))
 	}
 
 	/// [PC] b60 T: instance `i` is back at its file place, its static words are right again: `ok` from `hold`.
 	pub fn release(&mut self, i: usize, ok: [bool; 3]) {
+		self.check_return |= self.move_card && check_on();
 		if let Some(r) = self.range_ok.get_mut(i) {
 			*r = ok;
 		}
@@ -444,9 +523,47 @@ impl TieGpu {
 		}
 	}
 
+	/// Keep the old upload available until the entire batch fits.
+	fn append_moves(&mut self, queue: &GatedQueue, mirror: &[Vertex]) -> u32 {
+		let start = self.tasks_cpu.len();
+		let budget = (self.task_cap * 8 + 8).saturating_sub(start).min(MOVE_BYTES / 4);
+		let packed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			pack_moves(&mut self.tasks_cpu, &self.moves, mirror, budget)
+		})).ok().flatten();
+		let Some(count) = packed else {
+			self.tasks_cpu.truncate(start);
+			let mut bytes = 0;
+			for (r, _) in self.moves.drain(..) {
+				let offset = (r.start * size_of::<Vertex>()) as u64;
+				bytes += r.len() * size_of::<Vertex>();
+				queue.write_buffer(&self.vbuf, offset, bytemuck::cast_slice(&mirror[r]));
+			}
+			profile::span_add("ct_card_fallback_bytes", bytes as f32 * 1e-3);
+			return 0;
+		};
+		let bytes = (self.tasks_cpu.len() - start) * 4;
+		profile::span_add("ct_card_bytes", bytes as f32 * 1e-3);
+		if stats_on() {
+			let st = stats();
+			let n: usize = self.moves.iter().map(|(r, _)| r.len()).sum();
+			let shifts: usize = self.moves.iter().filter(|(_, p)| matches!(p, Placement::Shift(..))).map(|(r, _)| r.len()).sum();
+			st.placements.fetch_add(n as u64, Ordering::Relaxed);
+			st.shifts.fetch_add(shifts as u64, Ordering::Relaxed);
+			st.placement_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+		}
+		self.moves.clear();
+		count
+	}
+
+	pub fn needs_dispatch(&self, jobs: &[Job], homes: &HashMap<usize, TieHome>, check: bool) -> bool {
+		!self.moves.is_empty() || jobs.iter().any(|j| j.5)
+			|| (check && self.move_card && (self.check_return || !homes.is_empty()))
+	}
+
 	/// Builds the task list of the GPU jobs, uploads it and runs the dispatch; in check mode also compares the written ranges with
 	/// the CPU mirror (which the caller has rewritten for every job).
-	pub fn dispatch(&mut self, device: &wgpu::Device, queue: &GatedQueue, jobs: &[Job], vranges: &[[std::ops::Range<usize>; 3]], mirror: &[Vertex], check: bool) -> u64 {
+	#[allow(clippy::too_many_arguments)]
+	pub fn dispatch(&mut self, device: &wgpu::Device, queue: &GatedQueue, jobs: &[Job], vranges: &[[std::ops::Range<usize>; 3]], mirror: &[Vertex], homes: &HashMap<usize, TieHome>, check: bool) -> u64 {
 		self.flush_pending(device, queue);
 		self.tasks_cpu.clear();
 		self.tasks_cpu.extend([0u32; 8]);
@@ -473,7 +590,17 @@ impl TieGpu {
 			}
 			if check { ranges.push(r); }
 		}
-		if nt == 0 {
+		if !self.moves.is_empty() {
+			nt += self.append_moves(queue, mirror);
+		}
+		// Held ranges cannot appear in the static or stress jobs. Check all
+		// their LODs, even when hidden or written by a CPU colour job.
+		if check && self.move_card {
+			for &i in homes.keys() {
+				ranges.extend(vranges[i].iter().filter(|r| !r.is_empty()).cloned());
+			}
+		}
+		if nt == 0 && !self.check_return && (ranges.is_empty() || !self.move_card) {
 			return 0;
 		}
 		self.tasks_cpu[0] = nt;
@@ -491,7 +618,7 @@ impl TieGpu {
 		}
 		let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tie rewrite") });
 		self.encode(&mut enc);
-		let full = check && self.passes % 240 == 1;
+		let full = std::mem::take(&mut self.check_return) || self.passes % 240 == 1;
 		let mut copies: Vec<(std::ops::Range<usize>, u64)> = Vec::new();
 		if check {
 			let vsz = std::mem::size_of::<Vertex>();
@@ -523,7 +650,7 @@ impl TieGpu {
                 return nt as u64;
             };
 			let vsz = std::mem::size_of::<Vertex>();
-			let mut bad_v = 0u64;
+			let mut bad_v = st.mirror_bad.swap(0, Ordering::Relaxed);
 			let mut checked = 0u64;
 			for (r, at) in &copies {
 				let got: &[Vertex] = bytemuck::cast_slice(&data[*at as usize..*at as usize + r.len() * vsz]);
@@ -532,7 +659,7 @@ impl TieGpu {
 					if bytemuck::bytes_of(g) != bytemuck::bytes_of(m) {
 						bad_v += 1;
 						if st.bad_v.load(Ordering::Relaxed) + bad_v <= 12 {
-							eprintln!("tiegpu_check: vertex {} differs: gpu pos {:?} col {:?} / cpu pos {:?} col {:?}", r.start + k, g.pos.map(f32::to_bits), g.colour.map(f32::to_bits), m.pos.map(f32::to_bits), m.colour.map(f32::to_bits));
+							eprintln!("tiegpu_check: vertex {} differs: gpu {:?} / cpu {:?}", r.start + k, bytemuck::cast_slice::<u8, u32>(bytemuck::bytes_of(g)), bytemuck::cast_slice::<u8, u32>(bytemuck::bytes_of(m)));
 						}
 					}
 				}
@@ -627,6 +754,10 @@ impl TieGpu {
 				g(&st.gpu_work_v) as f64 / n as f64,
 				g(&st.tasks) as f64 / n as f64
 			);
+			if self.move_card {
+				eprintln!("move_card: per pass {:.0} vertices ({:.0} from translations), {:.0} bytes",
+					g(&st.placements) as f64 / n as f64, g(&st.shifts) as f64 / n as f64, g(&st.placement_bytes) as f64 / n as f64);
+			}
 			if check_on() {
 				eprintln!("tiegpu_check: {} vertices compared, {} MISMATCHES in {} passes, {} full-buffer compares", g(&st.checked_v), g(&st.bad_v), g(&st.bad_passes), g(&st.full_checks));
 			}
@@ -680,6 +811,41 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn both_tie_kernels_validate() {
+		for moves in [false, true] {
+			let source = kernel_source(moves);
+			let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+			naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+				.validate(&module).expect("tie rewrite validates");
+		}
+	}
+
+	#[test]
+	fn move_headers_share_the_static_dispatch_and_index_only_their_payload() {
+		let mut mirror = vec![Vertex::zeroed(); 70];
+		mirror[65].pos = [1., -0., 3.];
+		mirror[67].normal = [4., 5., 6.];
+		let moves = [
+			(1..66, Placement::Positions),
+			(66..67, Placement::Shift([10., 20., 30.], 0.25)),
+			(67..68, Placement::PositionsAndNormals),
+		];
+		let mut words = vec![43u32; 16]; // header and one static job
+		let budget = 4 * 8 + 65 * 3 + 6;
+		assert_eq!(pack_moves(&mut words, &moves, &mirror, budget - 1), None);
+		assert_eq!(words, [43; 16]);
+		assert_eq!(pack_moves(&mut words, &moves, &mirror, budget), Some(4));
+		assert_eq!(words.len(), 16 + budget);
+		assert_eq!(&words[16..24], &[1, 64, 0, 0, 0, 0, 8, 48]);
+		assert_eq!(&words[24..32], &[65, 1, 0, 0, 0, 0, 8, 240]);
+		assert_eq!(&words[34..38], &[10., 0.25, 20., 30.].map(f32::to_bits));
+		assert_eq!(&words[38..40], &[4, 0]);
+		assert_eq!(&words[46..48], &[16, 243]);
+		assert_eq!(&words[240..243], &mirror[65].pos.map(f32::to_bits));
+		assert_eq!(&words[246..249], &mirror[67].normal.map(f32::to_bits));
+	}
+
+	#[test]
 	fn stream_domains_and_slot_layouts() {
 		let (w, ok) = stat_words([1.0, -2.5, 300.0], [0.0, 0.5, -1.0], ([3, 63, 7], true), true, 64);
 		assert!(ok);
@@ -707,8 +873,21 @@ mod tests {
 	}
 }
 
-fn build_kernel(device:&wgpu::Device)->(wgpu::BindGroupLayout,wgpu::ComputePipeline) {
-		let module = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("tie rewrite"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("tie rewrite", WGSL.into())) });
+fn moves_enabled(device: &wgpu::Device) -> bool {
+	let lim = device.limits();
+	let size = (MOVE_BYTES + (INITIAL_TASKS + 1) * 32) as u64;
+	crate::devtune::f32("move_card", 1.) > 0.5 && size <= lim.max_storage_buffer_binding_size as u64 && size <= lim.max_buffer_size
+}
+
+fn kernel_source(moves: bool) -> String {
+	let place = if moves { include_str!("gpu/culling/move_card.wgsl") } else { "" };
+	[WGSL, place, REWRITE.trim_start_matches('\n')].concat()
+}
+
+fn build_kernel(device:&wgpu::Device, moves: bool)->(wgpu::BindGroupLayout,wgpu::ComputePipeline) {
+		let label = if moves { "tie rewrite moves" } else { "tie rewrite" };
+		let source = crate::devtune::wgsl(label, kernel_source(moves).into());
+		let module = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source) });
 		let entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }, count: None };
 		let bgl = crate::viewer::registry::group(&device, &wgpu::BindGroupLayoutDescriptor { label: Some("tie rewrite"), entries: &[entry(0, false), entry(1, true), entry(2, true), entry(3, true)] });
 		let pl = crate::viewer::registry::layout(&device, &wgpu::PipelineLayoutDescriptor { label: Some("tie rewrite"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
@@ -717,5 +896,5 @@ fn build_kernel(device:&wgpu::Device)->(wgpu::BindGroupLayout,wgpu::ComputePipel
 }
 
 pub(in crate::viewer) fn boot(device:&wgpu::Device) {
-    if wanted() && device.limits().max_storage_buffers_per_shader_stage>=4 { let _=build_kernel(device); }
+    if wanted() && device.limits().max_storage_buffers_per_shader_stage>=4 { let _=build_kernel(device, moves_enabled(device)); }
 }

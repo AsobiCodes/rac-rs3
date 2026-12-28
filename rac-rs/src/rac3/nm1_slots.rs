@@ -31,7 +31,12 @@ const TEXTS: (u32, u32) = (0x20_0000, 0x100_0000);
 const WAIT_CAP: u32 = 900;
 const BUSY_CAP: u32 = 1800;
 const STOOD: u32 = 10;
-const READ: u32 = 8;
+// Give a deliberate second press the same reading time as a retail
+// overwrite question. Cancel remains immediate for every input device.
+const READ: u32 = 25;
+pub(crate) fn safe_new_game() -> bool {
+	rac_engine::devtune::f32("safe_new_game", 0.) > 0.5
+}
 const SEEN: u32 = 25;
 /// [P91] Fields without a readable list before the page goes back to the main menu by itself, and before a No nobody took is asked again.
 const READ_CAP: u32 = 250;
@@ -246,7 +251,7 @@ impl Slots {
 
 	/// A Yes counts: this question has been on the screen, and the buttons were up since.
 	fn ripe(&self) -> bool {
-		self.free && self.shown >= if self.theirs { SEEN } else { READ }
+		self.free && self.shown >= if self.theirs { SEEN } else if safe_new_game() { READ } else { 8 }
 	}
 
 	pub fn view(&self) -> View {
@@ -396,7 +401,9 @@ impl Slots {
 				self.phase = Phase::Back;
 				self.age = 0;
 			}
-			(Phase::Ask, Ask::Answer(true)) if !self.ripe() => {}
+			(Phase::Ask, Ask::Answer(true)) if !self.ripe() => {
+				if safe_new_game() { self.free = false; }
+			}
 			(Phase::Ask, Ask::Answer(yes)) => {
 				hush::tick(if yes { UiSound::Select } else { UiSound::Back });
 				if std::mem::take(&mut self.theirs) {

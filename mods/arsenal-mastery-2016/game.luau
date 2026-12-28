@@ -3,6 +3,7 @@ local R, Fx, Levels, Grids, Store, Shop = require("ram"), require("fx"), require
 local Hero, Built = require("hero"), require("built")
 local Progress, Perks, Fight, Suck, Sites = require("progress"), require("perks"), require("fight"), require("suck"), require("sites")
 local Rate = require("rate")
+local Budget = require("xp_budget")
 local Rules, RULES = require("rules"), require("data/rules")
 local G = {}
 local HEALTH = 0x1a7430
@@ -57,10 +58,10 @@ local function credit(g, k, tick)
 	local gain = math.min(2 + math.floor(math.sqrt(math.min(worth, 0x7fff)) / 3), 10) * more * run.shards * 0.5
 	local id
 	for _, w in g.d.grids do if w.base == base then id = w.id end end
-	local sum = if id then (g.worth[id] or 0) + own else 0
 	-- Both or none: a kill whose reward failed is asked again as a whole.
-	g.st.earned += gain
-	if id then g.worth[id] = sum end
+	local earned = g.st.earned + gain
+	if id then g.worth[id] = Budget.add(g.worth[id], k[1], own, k[5]) end
+	g.st.earned = earned
 end
 local function ask_tree(g, name, ...): (any, any)
 	if g.hero_does then return g.hero_does(name, ...) end

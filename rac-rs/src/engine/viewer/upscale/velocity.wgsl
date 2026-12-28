@@ -14,7 +14,13 @@ struct U {
 };
 
 @group(0) @binding(0) var<uniform> u: U;
+// begin object depth
 @group(0) @binding(1) var depth_copy: texture_2d<f32>;
+
+fn visible_depth(pixel: vec2<i32>) -> f32 {
+	return textureLoad(depth_copy, pixel, 0).r;
+}
+// end object depth
 
 // The props slot record (viewer.rs / gpuskin.rs `PropInst`), this frame's and last frame's.
 struct PropInst { m0: vec4<f32>, m1: vec4<f32>, m2: vec4<f32>, m3: vec4<f32>, light: vec4<f32>, tint: vec4<f32>, ptint: vec4<f32>, a: vec4<f32>, k: vec4<u32> };
@@ -109,6 +115,21 @@ fn place(s: PropInst, q: vec3<f32>) -> vec3<f32> {
 	return out(cur, prev);
 }
 
+// CPU proves both records are live with the same kind and complete pose.
+// The two streams have independent offsets and share a local vertex index.
+@vertex fn vs_pose_streams(@location(0) q:vec3f, @location(1) r:vec3f,
+    @location(2) x:vec3f, @location(3) y:vec3f, @location(4) z:vec3f,
+    @location(5) origin:vec3f, @location(6) scale:f32, @location(7) kind:u32,
+    @location(8) px:vec3f, @location(9) py:vec3f, @location(10) pz:vec3f,
+    @location(11) prior:vec3f, @location(12) previousScale:f32) -> VOut {
+    if ((kind & 0xffu) == 1u) {
+        let a=q*scale;
+        let b=r*previousScale;
+        return out(x*a.x+y*a.y+z*a.z+origin, px*b.x+py*b.y+pz*b.z+prior);
+    }
+    return out(q+origin, r+prior);
+}
+
 // The hero marker: world-space vertices of this frame (`p`) and of last frame (`q`, same vertex order).
 @vertex fn vs_hero(@location(0) p: vec3<f32>, @location(1) q: vec3<f32>) -> VOut {
 	return out(p, q);
@@ -123,7 +144,7 @@ fn uv_of(c: vec4<f32>) -> vec2<f32> {
 // MSAA depth sits up to ~0.4 px from the pixel centre), else the camera vector stays.
 @fragment fn fs_object(v: VOut) -> @location(0) vec2<f32> {
 	let tol = fwidth(v.pos.z) + 1.0e-6;
-	let ds = textureLoad(depth_copy, vec2<i32>(v.pos.xy), 0).r;
+	let ds = visible_depth(vec2<i32>(v.pos.xy));
 	if (abs(v.pos.z - ds) > tol || v.cur.w <= 1.0e-6 || v.prev.w <= 1.0e-6) {
 		discard;
 	}

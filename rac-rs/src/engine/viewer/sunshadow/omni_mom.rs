@@ -10,6 +10,15 @@
 
 use super::omni::{FACES, MAX_LIGHTS};
 
+mod pair;
+
+/// Only specialize bundled shaders. External replacements can change
+/// either the sample order or the meaning of the filter.
+pub(in crate::viewer) fn fire_mips() -> bool {
+	crate::devtune::f32("fire_mips", 0.) > 0.5
+		&& std::env::var_os("RAC_WGSL_DIR").is_none()
+}
+
 /// Moment texels a cube face side (mip 0).
 pub(in crate::viewer) const MOM: u32 = 128;
 /// Mip levels: 128, 64, 32, 16, 8 (the coarsest texel ~11 degrees; with trilinear between them, cones of tens of degrees).
@@ -97,6 +106,7 @@ struct MomU {
 
 struct Passes {
 	conv: wgpu::ComputePipeline,
+	pair: Option<pair::Pair>,
 	down: wgpu::ComputePipeline,
 	/// `conv`'s group (uniform, the atlas, mip 0), then `down`'s per mip 1.. (mip m - 1 in, mip m out).
 	binds: Vec<wgpu::BindGroup>,
@@ -112,21 +122,29 @@ pub(in crate::viewer) struct OmniMom {
 	passes: Option<Passes>,
 }
 
+fn conversion_bind(device: &wgpu::Device, pipe: &wgpu::ComputePipeline, ubuf: &wgpu::Buffer,
+	atlas: &wgpu::TextureView, mip: &wgpu::TextureView) -> wgpu::BindGroup {
+	let tv = wgpu::BindingResource::TextureView;
+	device.create_bind_group(&wgpu::BindGroupDescriptor {
+		label: Some("flit moments"), layout: &pipe.get_bind_group_layout(0),
+		entries: &[
+			wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+			wgpu::BindGroupEntry { binding: 1, resource: tv(atlas) },
+			wgpu::BindGroupEntry { binding: 2, resource: tv(mip) },
+		],
+	})
+}
+
 impl OmniMom {
 	pub(super) fn retarget(&mut self, device: &wgpu::Device, atlas: &wgpu::TextureView) {
 		let Some(p) = &mut self.passes else { return };
 		let mip = self._tex.create_view(&wgpu::TextureViewDescriptor {
 			dimension: Some(wgpu::TextureViewDimension::D2Array), mip_level_count: Some(1), ..Default::default()
 		});
-		let tv = wgpu::BindingResource::TextureView;
-		p.binds[0] = device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("flit moments"), layout: &p.conv.get_bind_group_layout(0),
-			entries: &[
-				wgpu::BindGroupEntry { binding: 0, resource: self.ubuf.as_entire_binding() },
-				wgpu::BindGroupEntry { binding: 1, resource: tv(atlas) },
-				wgpu::BindGroupEntry { binding: 2, resource: tv(&mip) },
-			],
-		});
+		p.binds[0] = conversion_bind(device, &p.conv, &self.ubuf, atlas, &mip);
+		if let Some(pair) = &mut p.pair {
+			pair.bind = conversion_bind(device, &pair.pipe, &self.ubuf, atlas, &mip);
+		}
 	}
 
 	/// The cube array and its passes; `atlas` = the fire maps' depth atlas layer (omni.rs, the sun map's layer CASCADES).
@@ -150,15 +168,14 @@ impl OmniMom {
 		let (conv, down) = (pipe("cs_mom"), pipe("cs_down"));
 		let views: Vec<wgpu::TextureView> = (0..MIPS).map(mip).collect();
 		let tv = wgpu::BindingResource::TextureView;
-		let mut binds = vec![device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("flit moments"),
-			layout: &conv.get_bind_group_layout(0),
-			entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: tv(atlas) }, wgpu::BindGroupEntry { binding: 2, resource: tv(&views[0]) }],
-		})];
+		let mut binds = vec![conversion_bind(device, &conv, &ubuf, atlas, &views[0])];
 		let dl = down.get_bind_group_layout(0);
 		binds.extend((1..MIPS as usize).map(|m| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("flit moments mip"), layout: &dl, entries: &[wgpu::BindGroupEntry { binding: 2, resource: tv(&views[m]) }, wgpu::BindGroupEntry { binding: 3, resource: tv(&views[m - 1]) }] })));
 		let passes = match pollster::block_on(scope.pop()) {
-			None => Some(Passes { conv, down, binds }),
+			None => {
+				let pair = pair::Pair::new(device, &ubuf, atlas, &views[0]);
+				Some(Passes { conv, pair, down, binds })
+			}
 			Some(e) => {
 				eprintln!("flit moments: off ({e})");
 				None
@@ -186,8 +203,10 @@ impl OmniMom {
 		queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
 		let layers = (maps.len().min(MAX_LIGHTS) * FACES) as u32;
 		let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("flit moments"), timestamp_writes: crate::viewer::passtime::cw("flit moments") });
-		pass.set_pipeline(&p.conv);
-		pass.set_bind_group(0, &p.binds[0], &[]);
+		let (pipe, bind) = p.pair.as_ref().filter(|_| sub(tile) == 2)
+			.map_or((&p.conv, &p.binds[0]), |pair| (&pair.pipe, &pair.bind));
+		pass.set_pipeline(pipe);
+		pass.set_bind_group(0, bind, &[]);
 		pass.dispatch_workgroups(MOM.div_ceil(WG), MOM.div_ceil(WG), layers);
 		pass.set_pipeline(&p.down);
 		for m in 1..MIPS {

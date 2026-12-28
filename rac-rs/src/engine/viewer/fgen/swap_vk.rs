@@ -52,12 +52,37 @@ struct Core {
 	fg: Option<Arc<Fg>>,
 	/// A present asked for a new swapchain.
 	stale: AtomicBool,
+	// Survives recreating a vendor swapchain. Only a successful present
+	// proves a new chain actually made it through the failing operation.
+	vendor: Option<&'static str>,
+	failures: std::sync::atomic::AtomicU32,
 	/// A frame dropped unpresented (a skipped frame): its image is still acquired and its acquire semaphore still pending, so the
 	/// next `acquire` hands out the same image again (swapchain, index) instead of acquiring another.
 	held: std::sync::Mutex<Option<(vk::SwapchainKHR, u32)>>,
 }
 
 impl Core {
+	fn failed(&self, operation: &str, result: vk::Result) {
+		let Some(vendor) = self.vendor else { return };
+		if result == vk::Result::ERROR_DEVICE_LOST {
+			crate::viewer::gpu_errors::mark_lost(format!("{vendor} Vulkan {operation}: {result:?}"));
+			return;
+		}
+		let n = self.failures.fetch_add(1, Ordering::AcqRel) + 1;
+		eprintln!("fgen: {vendor} Vulkan {operation} failed {n} times without a successful present ({result:?})");
+	}
+
+	// Outdated is handled after flushing the presenter. A lost device
+	// instead follows the normal host shutdown path without recreating it.
+	fn acquire_error(&self, operation: &str, result: vk::Result) -> Got {
+		if self.vendor.is_none() {
+			eprintln!("fgen: {operation} {result:?}");
+			return Got::Lost;
+		}
+		self.failed(operation, result);
+		if result == vk::Result::ERROR_DEVICE_LOST { Got::Skip } else { Got::Outdated }
+	}
+
 	fn fns(&self) -> SwapFns {
 		*self.fns.lock().unwrap_or_else(|e| e.into_inner())
 	}
@@ -86,6 +111,19 @@ struct Chain {
 	extent: (u32, u32),
 }
 
+// Test-only, even for an order server that creates more than one screen.
+// Reserve one pair of failed acquire attempts for the whole process.
+static INJECTED: AtomicBool = AtomicBool::new(false);
+
+fn mock_acquires(vendor: Option<&str>) -> u8 {
+	if vendor.is_some()
+		&& std::env::var("RAC_TEST_WINDOW").as_deref() == Ok("hidden")
+		&& std::env::var("RAC_FG_FAILTEST").as_deref() == Ok("acquire")
+		&& matches!(std::env::var("RAC_FG").as_deref(), Ok("fsr" | "dlss2" | "dlss3" | "dlss4"))
+		&& !INJECTED.swap(true, Ordering::AcqRel)
+	{ 2 } else { 0 }
+}
+
 pub(super) struct VkSwap {
 	core: Arc<Core>,
 	surface_fn: ash::khr::surface::Instance,
@@ -94,6 +132,8 @@ pub(super) struct VkSwap {
 	vk_format: vk::Format,
 	chain: Option<Chain>,
 	spare: Vec<vk::Semaphore>,
+	waits: u32,
+	mock_left: u8,
 	/// The game queue's family.
 	qfam: u32,
 	/// [S2] FidelityFX's replacement create (in place) and destroy, once its swapchain was made.
@@ -183,8 +223,11 @@ impl VkSwap {
 			Some(_) => super::sl_vk::swap_fns(hal.raw_device().handle()).inspect_err(|_| unsafe { surface_fn.destroy_surface(surface, None) })?,
 			None => SwapFns::plain(instance, hal.raw_device()),
 		};
-		let core = Core { device: hal.raw_device().clone(), queue: queue_raw.unwrap_or_else(|| hal.raw_queue()), fns: std::sync::Mutex::new(fns), fg, stale: AtomicBool::new(false), held: Default::default() };
-		Ok(VkSwap { core: Arc::new(core), surface_fn, surface, pd, vk_format, chain: None, spare: Vec::new(), qfam: hal.queue_family_index(), ffx: None, sl })
+		let vendor = if crate::devtune::f32("fg_recover", 0.) < 0.5 {
+			None
+		} else if sl.is_some() { Some("DLSS") } else if fg.is_some() { Some("FSR") } else { None };
+		let core = Core { vendor, failures: Default::default(), device: hal.raw_device().clone(), queue: queue_raw.unwrap_or_else(|| hal.raw_queue()), fns: std::sync::Mutex::new(fns), fg, stale: AtomicBool::new(false), held: Default::default() };
+		Ok(VkSwap { core: Arc::new(core), surface_fn, surface, pd, vk_format, chain: None, spare: Vec::new(), waits: 0, mock_left: mock_acquires(vendor), qfam: hal.queue_family_index(), ffx: None, sl })
 	}
 
 	/// Waits until the device is idle (every queue: under the capture's submit lock).
@@ -238,15 +281,21 @@ impl VkSwap {
 	/// (Re)makes the swapchain for the window size `want`, `latency` frames in flight and `mode`. Ok(false): the window has no area
 	/// (minimized): no swapchain until the next configure.
 	pub(super) fn configure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, want: (u32, u32), latency: u32, mode: wgpu::PresentMode) -> Result<bool, String> {
+		// The presenter is flushed before reconfiguration. Use its normal
+		// error path to drop the vendor chain and restore the wgpu surface.
+		if self.core.failures.load(Ordering::Acquire) >= 2 {
+			return Err("repeated Vulkan frame-generation failures after recreation".into());
+		}
 		if self.core.fg.is_some() {
 			return self.configure_ffx(device, format, want, latency, mode);
 		}
 		if let Some(s) = self.sl {
 			s.off_now(); // [S3] SL guide 12.0: DLSS-G off before the swapchain changes
 		}
+		// Keep ownership of the old chain on a failed surface query.
+		let caps = unsafe { self.surface_fn.get_physical_device_surface_capabilities(self.pd, self.surface) }.map_err(|e| format!("surface caps {e:?}"))?;
 		let old = self.drop_chain(true);
 		self.core.stale.store(false, Ordering::Relaxed);
-		let caps = unsafe { self.surface_fn.get_physical_device_surface_capabilities(self.pd, self.surface) }.map_err(|e| format!("surface caps {e:?}"))?;
 		let ce = caps.current_extent;
 		let extent = extent_of((ce.width, ce.height), want, (caps.min_image_extent.width, caps.min_image_extent.height), (caps.max_image_extent.width, caps.max_image_extent.height));
 		let destroy = |sc: vk::SwapchainKHR| {
@@ -282,22 +331,35 @@ impl VkSwap {
 		let raw_images = {
 			let (mut n, d, images) = (0u32, self.core.device.handle(), self.core.fns().images);
 			let r0 = unsafe { images(d, sc, &mut n, std::ptr::null_mut()) };
+			if r0 != vk::Result::SUCCESS || n == 0 {
+				return Err(format!("vkGetSwapchainImagesKHR count failed: {r0:?}, count {n}"));
+			}
 			let mut v = vec![vk::Image::null(); n as usize];
 			let r1 = unsafe { images(d, sc, &mut n, v.as_mut_ptr()) };
-			v.truncate(if r0 == vk::Result::SUCCESS && r1 == vk::Result::SUCCESS { n as usize } else { 0 });
+			if r1 != vk::Result::SUCCESS || n == 0 || n as usize > v.len() {
+				return Err(format!("vkGetSwapchainImagesKHR list failed: {r1:?}, count {n}"));
+			}
+			v.truncate(n as usize);
+			if v.contains(&vk::Image::null()) {
+				return Err("vkGetSwapchainImagesKHR returned a null image".into());
+			}
 			v
 		};
 		let images = raw_images.iter().map(|&img| wrap(device, img, format, extent)).collect::<Option<Vec<_>>>();
 		let Some(images) = images.filter(|i| !i.is_empty()) else {
 			return Err("wrapping the swapchain images failed".into());
 		};
-		let sem = || unsafe { self.core.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.unwrap_or_default();
-		let done: Vec<_> = (0..images.len()).map(|_| sem()).collect();
-		if crate::viewer::pace::presentation_fixes() && done.contains(&vk::Semaphore::null()) {
-			for s in done.into_iter().filter(|&s| s != vk::Semaphore::null()) {
-				unsafe { self.core.device.destroy_semaphore(s, None) };
+		// Every present waits on a real semaphore. On partial failure
+		// release just the handles we own before the caller drops the chain.
+		let mut done = Vec::with_capacity(images.len());
+		for _ in 0..images.len() {
+			match unsafe { self.core.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
+				Ok(s) => done.push(s),
+				Err(e) => {
+					for s in done { unsafe { self.core.device.destroy_semaphore(s, None) }; }
+					return Err(format!("creating Vulkan present semaphore failed: {e:?}"));
+				}
 			}
-			return Err("creating Vulkan present semaphores failed".into());
 		}
 		let acq = vec![vk::Semaphore::null(); images.len()];
 		eprintln!("fgen: {what} {}x{}, {} images, {:?}", extent.0, extent.1, images.len(), mode);
@@ -311,9 +373,10 @@ impl VkSwap {
 		let fg = self.core.fg.clone().expect("FidelityFX path");
 		fg.wait_presents();
 		fg.drop_ctx();
+		// Keep ownership of the old chain on a failed surface query.
+		let caps = unsafe { self.surface_fn.get_physical_device_surface_capabilities(self.pd, self.surface) }.map_err(|e| format!("surface caps {e:?}"))?;
 		let old = self.drop_chain(true);
 		self.core.stale.store(false, Ordering::Relaxed);
-		let caps = unsafe { self.surface_fn.get_physical_device_surface_capabilities(self.pd, self.surface) }.map_err(|e| format!("surface caps {e:?}"))?;
 		let ce = caps.current_extent;
 		let extent = extent_of((ce.width, ce.height), want, (caps.min_image_extent.width, caps.min_image_extent.height), (caps.max_image_extent.width, caps.max_image_extent.height));
 		if extent.0 == 0 || extent.1 == 0 {
@@ -416,23 +479,35 @@ impl VkSwap {
 			let f = VkFrame { core: self.core.clone(), swapchain: sc, index, acquire: c.acq[i], done: c.done[i], presented: false };
 			return Got::Frame(c.images[i].clone(), f);
 		}
-		let s = self.spare.pop().unwrap_or_else(|| unsafe { self.core.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.unwrap_or_default());
-		if crate::viewer::pace::presentation_fixes() && s == vk::Semaphore::null() {
-			return Got::Lost;
+		// Failed before touching a semaphore or asking the driver for an
+		// image. Reconfiguration retains mock_left, just like the error count.
+		if self.mock_left > 0 {
+			self.mock_left -= 1;
+			return self.core.acquire_error("TEST acquire", vk::Result::ERROR_INITIALIZATION_FAILED);
 		}
+		let s = match self.spare.pop() {
+			Some(s) => s,
+			None => match unsafe { self.core.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
+				Ok(s) => s,
+				Err(e) => return self.core.acquire_error("vkCreateSemaphore", e),
+			},
+		};
 		let mut index = 0u32;
 		let r = unsafe { (self.core.fns().acquire)(self.core.device.handle(), c.raw, 1_000_000_000, s, vk::Fence::null(), &mut index) };
 		match r {
-			vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => {}
+			vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => self.waits = 0,
 			other => {
 				self.spare.push(s);
 				return match other {
 					vk::Result::ERROR_OUT_OF_DATE_KHR => Got::Outdated,
-					vk::Result::TIMEOUT | vk::Result::NOT_READY => Got::Skip,
-					_ => {
-						eprintln!("fgen: vkAcquireNextImageKHR {other:?}");
-						Got::Lost
+					vk::Result::TIMEOUT | vk::Result::NOT_READY => {
+						self.waits = self.waits.saturating_add(1);
+						if let Some(vendor) = self.core.vendor && self.waits.is_power_of_two() {
+							eprintln!("fgen: {vendor} Vulkan acquire {other:?}, {} consecutive waits", self.waits);
+						}
+						Got::Skip
 					}
+					_ => self.core.acquire_error("vkAcquireNextImageKHR", other),
 				};
 			}
 		}
@@ -519,10 +594,16 @@ impl VkFrame {
 		};
 		match r {
 			// Suboptimal: presented; kept like wgpu's surface does (a resize reconfigures anyway).
-			vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => {}
+			vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => {
+				if self.core.failures.load(Ordering::Acquire) != 0 {
+					self.core.failures.store(0, Ordering::Release);
+				}
+			}
 			vk::Result::ERROR_OUT_OF_DATE_KHR => self.core.stale.store(true, Ordering::Relaxed),
+			vk::Result::ERROR_DEVICE_LOST if self.core.vendor.is_some() => self.core.failed("present", r),
 			other => {
 				self.core.stale.store(true, Ordering::Relaxed);
+				self.core.failed("present", other);
 				eprintln!("fgen: vkQueuePresentKHR {other:?}");
 			}
 		}

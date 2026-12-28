@@ -1,6 +1,7 @@
 //! Files of the installed game in a smaller form, without loss: NAME.rz stands for NAME. The reader takes NAME when it is there (an older
 //! installation, a file somebody put there), else NAME.rz. Pictures are kept as pyramids (pyramid.rs), everything else in pieces (planes, lz.rs).
 //! Head: magic, u64 size, u32 CRC of the whole, u32 number of pieces; then per piece kind and shape, u32 packed size; then the pieces.
+pub(crate) mod bounded;
 mod lz;
 mod pool;
 mod pyramid;
@@ -8,7 +9,7 @@ mod rans;
 #[cfg(target_arch = "x86_64")]
 mod rows;
 pub mod run;
-mod sha256;
+pub(crate) mod sha256;
 #[cfg(target_arch = "x86_64")]
 mod sse;
 mod test;

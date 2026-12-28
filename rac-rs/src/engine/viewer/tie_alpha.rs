@@ -12,6 +12,9 @@ pub(super) struct Slots {
     // Dynamic prop slots have no replacement indirection. Keep their bounds
     // separate from the scenery lists and invalidate both on a rebind.
     props: Vec<(u8,u8)> ,
+    // Additional build-time proofs only suppress ordered prop rounds.
+    // Keep them out of material classification, shadows and depth decisions.
+    ordered: std::collections::HashMap<usize, (wgpu::BindGroup, (u8, u8))>,
 }
 
 /// Smallest and largest alpha of a picture and its levels. None: nothing known, or the whole range.
@@ -53,12 +56,27 @@ impl Slots {
     }
     /// `prop` with the bounds (`bounds`) already found.
     pub(super) fn prop_bounds(&mut self,slot:usize,b:Option<(u8,u8)>){
+        self.ordered.remove(&slot);
         let Some(b)=b.filter(|_|slot<4096) else{return};
         if slot>=self.props.len(){self.props.resize(slot+1,(0,255));}
         self.props[slot]=b;
     }
     pub(super) fn bound(&self,slot:usize)->(u8,u8){self.props.get(slot).copied().unwrap_or((0,255))}
+    pub(super) fn note_ordered(&mut self, slot: usize, bind: &wgpu::BindGroup, bounds: (u8,u8)) {
+        if slot < 4096 && (bounds.0 == 255 || bounds.1 <= 186) {
+            self.ordered.insert(slot, (bind.clone(), bounds));
+        }
+    }
+
+    pub(super) fn has_ordered(&self) -> bool { !self.ordered.is_empty() }
+
+    pub(super) fn ordered(&self, slot: usize, binds: &[wgpu::BindGroup]) -> Option<(u8,u8)> {
+        let (bind, bounds) = self.ordered.get(&slot)?;
+        (binds.get(slot)? == bind).then_some(*bounds)
+    }
+
 	pub(super) fn forget(&mut self, slot: usize) {
+        self.ordered.remove(&slot);
         if let Some(a)=self.props.get_mut(slot){*a=(0,255);}
 		if let Some(a) = self.min.get_mut(slot) { *a = 0; }
 	}

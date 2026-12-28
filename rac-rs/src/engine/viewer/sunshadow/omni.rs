@@ -10,6 +10,7 @@
 
 use super::*;
 use super::super::flitlist::Group;
+mod clip;
 
 /// Texels per cube face side; the atlas holds `PER_SIDE` x `PER_SIDE` faces. Fire light v2 stage 5
 /// 256 for every map count (the moment cubes are 128 a face: 2 x 2 depth texels a moment texel; was 512 for 1-2 maps, 408
@@ -302,6 +303,7 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 pub(in crate::viewer) struct Omni {
+	clip: Option<clip::Clip>,
 	pub(super) atlas: wgpu::TextureView,
 	ubuf: Vec<wgpu::Buffer>,
 	ubind: Vec<wgpu::BindGroup>,
@@ -323,7 +325,7 @@ impl Omni {
 		let ubuf: Vec<wgpu::Buffer> = (0..MAX_LIGHTS * FACES).map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("flit shadow face"), size: grow::SU_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })).collect();
 		let ubind = ubuf.iter().map(|b| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("flit shadow face"), layout: ulayout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() }] })).collect();
 		let mom = super::omni_mom::OmniMom::new(device, &atlas);
-		Omni { atlas, ubuf, ubind, scratch: Scratch::default(), indirect: None, cap: 0, track: [Track::default(); MAX_LIGHTS], last: None, reach: Vec::new(), spheres: Vec::new(), mom }
+		Omni { clip: clip::Clip::new(device), atlas, ubuf, ubind, scratch: Scratch::default(), indirect: None, cap: 0, track: [Track::default(); MAX_LIGHTS], last: None, reach: Vec::new(), spheres: Vec::new(), mom }
 	}
 }
 
@@ -333,7 +335,7 @@ impl SunShadow {
 	/// `on` is false (post off, warp, Dynamic shadows Off: gpu/draw/passes.rs), at Low / Off, or with the shadow map refused
 	/// (pipe_guard.rs).
 	#[allow(clippy::too_many_arguments)]
-	pub(in crate::viewer) fn light_shadows(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, groups: &[Group], eye: [f32; 3], gi: u8, on: bool, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>) -> super::super::flit::Shadows {
+	pub(in crate::viewer) fn light_shadows(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, groups: &[Group], eye: [f32; 3], gi: u8, on: bool, skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>, storage: fetch::Streams<'_>) -> super::super::flit::Shadows {
 		let now = std::time::Instant::now();
 		let dt = self.omni.last.map_or(0.0, |t| crate::viewer::test_clock::dt(crate::viewer::test_clock::Site::Flit, || now.duration_since(t).as_secs_f32())).min(0.1);
 		self.omni.last = Some(now);
@@ -378,7 +380,7 @@ impl SunShadow {
 		out.mean = t("flsh_mean", MEAN) > 0.5;
 		out.q = [t("flsh_lod", LOD_BIAS).clamp(-4.0, 4.0), t("flsh_rsc", RSCALE).clamp(0.0, 4.0), t("flsh_pmax", PHI_MAX).clamp(1e-3, 1.5), t("flsh_lbr", LBR).clamp(0.0, 0.9)];
 		out.bias = [t("flsh_nofs", NOFS).max(0.0), t("flsh_bias", BIAS).max(0.0), t("flsh_slope", SLOPE).max(0.0), t("flsh_mb", MBIAS).clamp(0.0, 0.1)];
-		self.encode_faces(device, queue, enc, scene, &cs, (tile, side), skin);
+		self.encode_faces(device, queue, enc, scene, &cs, (tile, side), skin, storage);
 		let mut maps = [(0.0f32, 0.0f32); MAX_LIGHTS];
 		cs.chunks(FACES).zip(maps.iter_mut()).for_each(|(c, m)| *m = (c[0].z[0], c[0].z[1]));
 		self.omni.mom.encode(queue, enc, &maps[..cs.len() / FACES], (tile, side));
@@ -401,7 +403,7 @@ impl SunShadow {
 	/// The cube faces `cs` (tile k = face k of the atlas, `layout` (texels, per side)) from the scene's casters, in one pass over the
 	/// atlas layer.
 	#[allow(clippy::too_many_arguments)]
-	fn encode_faces(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, cs: &[Cascade], (tile, side): (u32, u32), skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>) {
+	fn encode_faces(&mut self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, scene: &Scene, cs: &[Cascade], (tile, side): (u32, u32), skin: Option<(&wgpu::BindGroup, Option<&wgpu::Buffer>)>, storage: fetch::Streams<'_>) {
 		let _s = super::super::profile::span("flit_shadow");
 		let mut sc = std::mem::take(&mut self.omni.scratch);
 		let mut pre = std::mem::take(&mut self.omni.reach);
@@ -409,17 +411,34 @@ impl SunShadow {
 		for (r, c) in pre.iter_mut().zip(cs.chunks(FACES)) {
 			r.fill(scene, c[0].eye.unwrap_or_default(), c[0].z[1], super::super::gfxq::sun_nocull());
 		}
+		// Read the live pose only. All face offsets are relative to omni.indirect,
+		// leaving any already recorded sun commands and cascade uniforms intact.
+		let mode = crate::devtune::f32("omni_fetch", 0.);
+		let storage = (mode > 0.5 || self.omni.clip.is_some()).then_some(storage);
+		sc.posed.grid = None;
+		self.select_posed(scene, skin, storage, &mut sc.posed, false);
 		self.lists(scene, cs, None, None, Some(&pre), &mut sc);
+		if mode > 1.5 {
+			omni_fetch::report(cs.len(), &sc);
+		}
 		self.omni.reach = pre;
 		for (k, c) in cs.iter().enumerate() {
 			queue.write_buffer(&self.omni.ubuf[k], 0, bytemuck::cast_slice(&grow::uniform(c, k, 0.0)));
 		}
-		if sc.args.len() > self.omni.cap {
+		let clipped = self.omni.clip.as_mut().zip(storage).is_some_and(|(clip, streams)| {
+			clip.encode(device, queue, enc, cs, streams, &scene.props.ibuf, &sc)
+		});
+		if !clipped && (self.omni.indirect.is_none() || sc.args.len() > self.omni.cap) {
 			self.omni.cap = sc.args.len().next_power_of_two().max(4096);
 			self.omni.indirect = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some("flit shadow draws"), size: (self.omni.cap * 20) as u64, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
 		}
-		if let Some(ind) = &self.omni.indirect {
-			if !sc.args.is_empty() {
+		let draw = if clipped {
+			self.omni.clip.as_ref().map(clip::Clip::draw)
+		} else {
+			self.omni.indirect.as_ref().map(|ind| (ind, sc.runs.as_slice()))
+		};
+		if let Some((ind, runs)) = draw {
+			if !clipped && !sc.args.is_empty() {
 				queue.write_buffer(ind, 0, bytemuck::cast_slice(&sc.args));
 			}
 			let cuts = (self.cuts(scene), self.moby_cut(scene));
@@ -439,7 +458,7 @@ impl SunShadow {
 				pass.set_viewport(x as f32, y as f32, tile as f32, tile as f32, 0.0, 1.0);
 				pass.set_scissor_rect(x, y, tile, tile);
 				pass.set_bind_group(super::G_SU, &self.omni.ubind[k], &[]);
-				self.draw_runs(&mut pass, &mut bound, scene, skin, ind, &sc.runs, k, cuts);
+				self.draw_runs(&mut pass, &mut bound, scene, skin, ind, runs, k, cuts, storage);
 			}
 		}
 		self.omni.scratch = sc;

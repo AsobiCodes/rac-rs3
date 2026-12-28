@@ -1,29 +1,17 @@
-# Known issues in 0.6.3
+# RAC-RS 3 v0.6.4 support
 
-## Startup and performance
+## Installation
 
-- The first launch after an update or driver change can take several minutes. On PCs with 16 GB of RAM or less, some AMD drivers can run out of memory and cause the game to close. The Radeon RX 9000 shader change is unverified on hardware. If startup fails, please share `player\log.txt`.
-- Restart the game after enabling DLSS frame generation.
-- Frame rates vary by level. Try a lower preset or turn off individual effects. You may still notice pauses at the start of cutscenes or when many characters appear.
+Use the European PS2 disc with serial **SCES-52456**. Keep the ISO available for updates. If installation stops, use **Try again** in the launcher. Check the selected folder and the available disk space.
 
-## During play
+## Starting the game
 
-- Save before opening a vendor. A player reported two freezes on an earlier build. We couldn't reproduce them.
-- Some pillars on Marcadia disappear as you turn. Some Florana leaves look pale. On one desert planet, sand can look like straw and some coral floats.
-- In free camera mode, press P to pause. The PS2 view then hides health and weapons. With Arsenal Mastery on, that view doesn't follow the paused camera.
-- Older quick saves can show outdated key names. Even with swapped buttons, the shop shows Cross for Buy and Yes.
-- Infinite health doesn't protect against falls or lava.
-- One story screen uses Sasha's PS2 model. Modern 1.0 and 2.0 use the PS2 health and weapon display.
-- A log message saying a hook is missing from the game library is harmless if followed by "interpreted".
+Allow time for shader preparation after an update or graphics driver change. Restart the game after enabling DLSS frame generation. The game uses Vulkan. For a lower graphics workload, try a lower preset under **PC Options**.
 
-## Untested
+## Saves
 
-- Intel graphics, FSR, multiple monitors and physical controllers and their button icons.
-- New controls for vehicles, turrets, the ship, vendors and weapon switching in combat.
-- French, German, Spanish and Italian.
-- A full Arsenal Mastery playthrough. Back up `player` before enabling it and keep an older quick save.
-- Hard drive installation and power loss during compression.
+Keep more than one save. Back up the entire `player` folder before changing mods or reinstalling. The memory card, quick saves and options are in that folder.
 
-## Unsupported
+## Reporting an issue
 
-US and Japanese discs, Linux, HDR and cards without Vulkan ray tracing. The game uses Vulkan even if you select DirectX 12 in launcher 0.2.2.
+Use **Copy report** in the launcher and [open an issue](https://github.com/AsobiCodes/rac-rs3/issues). Include your game version, graphics card, Windows version, selected packs and the steps that led to the problem. If the game closes during startup, include the relevant lines from `player\log.txt`. Review the report for personal information first. Never send a disc image.

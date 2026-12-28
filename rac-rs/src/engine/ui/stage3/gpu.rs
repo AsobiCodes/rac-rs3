@@ -3,6 +3,9 @@ use crate::{fmv::present::QueueWrites, level::Texture};
 use wgpu::util::DeviceExt;
 use wgpu::*;
 
+#[path = "portrait.rs"]
+mod portrait;
+
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 type Params = [[f32; 4]; 15];
 
@@ -34,6 +37,7 @@ pub struct Stage {
 	sheet_pipe: RenderPipeline,
 	pub sheet: Option<PanelContent>,
 	sparks: RenderPipeline,
+	portrait: Option<portrait::Portrait>,
 	mesh: RenderPipeline,
 	panel: RenderPipeline,
 	depth: Option<((u32, u32), TextureView)>,
@@ -141,9 +145,11 @@ impl Stage {
 			bind_group_layouts: &[Some(&globals), Some(&images)],
 			immediate_size: 0,
 		});
+		let groom = crate::portrait::enabled();
+		let extra = if groom { include_str!("portrait.wgsl") } else { "" };
 		let shader = crate::viewer::registry::shader(&d, ShaderModuleDescriptor {
 			label: Some("stage"),
-			source: ShaderSource::Wgsl([include_str!("stage.wgsl"), &crate::viewer::liquid::source()].concat().into()),
+			source: ShaderSource::Wgsl([include_str!("stage.wgsl"), &crate::viewer::liquid::source(), extra].concat().into()),
 		});
 		let pipe = |vs, fs, buffers: &[Option<VertexBufferLayout>], depth| {
 			crate::viewer::registry::render(&d, &RenderPipelineDescriptor {
@@ -165,7 +171,10 @@ impl Stage {
 						write_mask: ColorWrites::ALL,
 					})],
 				}),
-				primitive: Default::default(),
+				primitive: PrimitiveState {
+					topology: if vs == "portrait_vs" { PrimitiveTopology::TriangleStrip } else { PrimitiveTopology::TriangleList },
+					..Default::default()
+				},
 				depth_stencil: Some(DepthStencilState {
 					format: DEPTH,
 					depth_write_enabled: Some(depth),
@@ -204,6 +213,7 @@ impl Stage {
 			sheet_pipe: pipe("background", "sheet", &[], false),
 			sheet: None,
 			sparks: pipe("particle", "dust", &[], false),
+			portrait: groom.then(|| portrait::Portrait::new(pipe("portrait_vs", "portrait_fs", &portrait::LAYOUTS, true))),
 			mesh: pipe("model", "lit", &[Some(geom)], true),
 			panel: pipe("plane", "hologram", &[Some(plane)], false),
 			depth: None,
@@ -231,6 +241,7 @@ impl Stage {
 
 	fn prepare(
 		&mut self,
+		q: &dyn QueueWrites,
 		d: &Device,
 		enc: &mut CommandEncoder,
 		t: &wgpu::Texture,
@@ -262,6 +273,9 @@ impl Stage {
 			pass.set_pipeline(&self.mesh);
 			pass.set_bind_group(0, &self.params, &[]);
 			model.draw(&mut pass, &self.white);
+			if let Some(groom) = &self.portrait {
+				groom.draw(d, q, &mut pass, model);
+			}
 		}
 		photo
 	}
@@ -356,7 +370,7 @@ impl Stage {
 			}
 			q.write_buffer(&self.planes, 0, bytes);
 		}
-		let photo = self.prepare(d, enc, target, values[2][2], subject, style.mode);
+		let photo = self.prepare(q, d, enc, target, values[2][2], subject, style.mode);
 		let view = target.create_view(&Default::default());
 		let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
 			label: Some("page stage"),

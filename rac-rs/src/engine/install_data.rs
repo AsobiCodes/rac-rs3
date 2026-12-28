@@ -3,6 +3,7 @@
 //! `our notes`, "The installed game". The pack says which switches belong to which folder (`rac3/install_start.rs`);
 //! here is only what any game needs. Runs first in `main`, before any thread starts: `set_var` is only sound then.
 use std::path::{Path, PathBuf};
+pub mod medium;
 
 /// What `play.cfg` says.
 #[derive(Debug, Default, PartialEq)]

@@ -1,7 +1,7 @@
 //! [PC] [b27 P2g] [b33 NM1 native] R&C3's Modern 2.0 title screen (front end main menu), GAME-THREAD side.
 //! b33 NM1: the page is NATIVE. It keeps its own cursor and plays its own ticks (nm1_hush.rs `tick`: one per
 //! move); retail gets no input at all while the page is up, and its sounds are hushed. A pick is the game's own action: the row's
-//! callback is called from inside the game's main menu handler (nm1_native.rs hand), no pad press. Load game / Play continue
+//! callback is called from inside the game's main menu handler (nm1_native.rs hand), no pad press. Load game / New game continue
 //! on our own slot pages (nm1_slots.rs); Options uses nm1_options. PC Options and Quit are separate.
 //! Facts [C] (find-out runs p2g_b2 / p2g_b3 / p2g_b4, dumps ./p1dump\d300..d1330.ram, boot from the ISO, PAL):
 //! - The retail menu has 5 rows: Load Game, New Game, Multiplayer, Multiplayer Tutorial, Options (no Quit row).
@@ -9,7 +9,7 @@
 //!   list, written by 0x389764; not a page record], and the word after it (0x1d9bfc) is the front end's state: 2 main menu, 3 Options,
 //!   7 a slot page (nm1_slots.rs); 0x5b4a70 during the logo screens; the menu shows from field ~330.
 //! - Its cursor is the word 0x1d8948 (0..4; checked with Down, Down, Up, Up: 0 1 2 1 0). 0x1d6e14 only counts presses, it is NOT the cursor. Cross picks the row.
-//! The modern page has 5 rows: Play = New Game (retail row 1), Load = row 0, Options = row 4, PC Options, Quit (this file's Yes / No
+//! The modern page has 5 rows: New Game (retail row 1), Load = row 0, Options = row 4, PC Options, Quit (this file's Yes / No
 //! box, then the window's own quit path). Multiplayer rows are not offered.
 use crate::nm1_hush::{self as hush};
 use crate::nm1_native::{self as nat, Act};
@@ -203,7 +203,7 @@ pub fn field(ram: &[u8], field: u64, modern: bool, buttons: &mut u16) -> bool {
 	if !st.up {
 		st.up = true;
 		if log_on() { eprintln!("rac3: title: modern menu up at field {field} (native)"); }
-		st.sel = 0; // Play is the first modern row; retail's cursor is left where it is
+		st.sel = 0; // New Game is the first modern row; retail's cursor is left where it is
 		st.prev = *buttons;
 	}
 	let edge = *buttons & !st.prev;

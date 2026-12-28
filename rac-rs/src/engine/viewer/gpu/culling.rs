@@ -1,6 +1,7 @@
 //! Per-frame culling of ties, shrubs and tfrags, the far draw level, and the ice tag.
 
 use super::*;
+pub(super) mod move_card;
 mod upload;
 
 thread_local! {
@@ -42,7 +43,8 @@ impl Gpu {
 		if scene.tie_cull.is_empty() {
 			return;
 		}
-		if let Some(g) = &scene.tie_gpu {
+		if let Some(g) = &mut scene.tie_gpu {
+			g.moves.clear();
 			g.flush_pending(&self.device, &self.queue);
 		}
 		// [PC] perf: with the same clip view, occlusion mask and draw-distance mode as the last pass and no stale tie
@@ -131,8 +133,8 @@ impl Gpu {
 			let sp_gp = super::profile::span("ct_gpu");
 			let mut tasks = 0;
 			if let Some(g) = scene.tie_gpu.as_mut() {
-				if jobs.iter().any(|j| j.5) {
-					tasks = g.dispatch(&self.device, &self.queue, &jobs, &scene.tie_vranges, &scene.tie_verts, gcheck);
+				if g.needs_dispatch(&jobs, &scene.tie_home, gcheck) {
+					tasks = g.dispatch(&self.device, &self.queue, &jobs, &scene.tie_vranges, &scene.tie_verts, &scene.tie_home, gcheck);
 				}
 			}
 			drop(sp_gp);

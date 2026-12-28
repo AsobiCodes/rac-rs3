@@ -31,6 +31,8 @@ pub mod front;
 pub mod hero;
 #[path = "orbit/locker.rs"]
 pub mod locker;
+#[path = "orbit/weapon_axes.rs"]
+mod weapon_axes;
 #[path = "orbit/show.rs"]
 pub mod show;
 #[path = "orbit/inventory.rs"]
@@ -161,6 +163,14 @@ pub(crate) fn warm_wheel(ram:&[u8],root:u32) {
 
 pub fn suit() -> Option<u16> {
 	state().as_ref()?.suit
+}
+
+/// A mod can open its hero page directly from a shop before the first
+/// pause. Publish only the appearance, without opening the pause root.
+pub(crate) fn vendor_suit(ram: &[u8]) {
+	let id = hero::suit(armor_shop::equipped_tier(ram));
+	if id.is_some() { vp::armor_pose(ram); }
+	state().get_or_insert_with(Default::default).suit = id;
 }
 
 /// Sample only the already latched wheel. The input filter still owns stick thresholds, pad priority and equip on release.

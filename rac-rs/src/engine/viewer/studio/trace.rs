@@ -119,14 +119,20 @@ fn size(n: usize, m: Option<usize>) -> Geometry {
 	}
 }
 fn geometry(d: &wgpu::Device, dynamic: bool, capacity: Geometry) -> wgpu::Blas {
+	let faces = capacity.index_count.unwrap_or(0) / 3;
+	let policy = if dynamic { crate::devtune::f32("ray_policy", 0.) as u32 } else { 0 };
+	let quick = match policy {
+		1 => faces >= 32768,
+		2 => faces >= 4096,
+		_ => crate::devtune::f32("studio_trace_fast", if faces >= 32768 { 0. } else { 1. }) < 0.5,
+	};
 	d.create_blas(
 		&wgpu::CreateBlasDescriptor {
 			label: Some(if dynamic { "skinned geometry" } else { "scene geometry" }),
 			update_mode: Update::Build,
 			// Only substantial per-frame actor BLASes prefer build throughput.
             // Static rooms and small persistent objects retain trace priority.
-            flags: if dynamic && crate::devtune::f32("studio_trace_fast",
-                if capacity.index_count.unwrap_or(0) >= 3 * 32768 { 0. } else { 1. }) < 0.5 { A::PREFER_FAST_BUILD } else { A::PREFER_FAST_TRACE },
+            flags: if dynamic && quick { A::PREFER_FAST_BUILD } else { A::PREFER_FAST_TRACE },
 		},
 		wgpu::BlasGeometrySizeDescriptors::Triangles {
 			descriptors: vec![capacity],
@@ -183,7 +189,10 @@ pub(super) fn read_room(device: &wgpu::Device, path: &Path) -> Option<(Vec<u8>, 
 }
 mod reuse;
 mod kept;
+pub use kept::admission::{admit_rays, shell_reach};
+use kept::{admission::{self, Refusal}, bodies::{Bodies, Body, Owner, Points}};
 mod topology;
+mod overlap;
 mod coincident;
 mod chunks;
 mod far_rocks;
@@ -202,6 +211,9 @@ pub struct Trace {
     subcells:Option<wgpu::Buffer>,
 	pub(in crate::viewer) receivers: Option<wgpu::Buffer>,
 	previous: reuse::Previous,
+	bodies: Bodies,
+	counts: admission::Counts,
+	admit: bool,
 	/// What stands at the front of `pos` and `tri` (kept.rs).
 	slots: Vec<kept::Slot>,
     topology: topology::Cache,
@@ -211,6 +223,8 @@ pub struct Trace {
     room_crc:u32,
     #[cfg(feature="scene-winner")]
     pub(super) scenery:Option<super::winner::Scenery>,
+    #[cfg(feature="scene-winner")]
+    pub(super) facade_only:bool,
     replay_room: Option<Vec<u8>>,
     #[cfg(feature="scene-winner")]
     moved: moved::Moved,
@@ -256,7 +270,7 @@ impl Trace {
 		let chunks = chunks::Chunks::new(device);
 		let mut top = device.create_tlas(&wgpu::CreateTlasDescriptor {
 			label: Some("studio scene"),
-			max_instances: if chunks.is_some() { kept::MAX as u32 + 1 } else { 2 },
+			max_instances: chunks.as_ref().map_or(2, |c| c.capacity() as u32 + 1),
 			flags: A::PREFER_FAST_TRACE,
 			update_mode: Update::Build,
 		});
@@ -284,6 +298,12 @@ impl Trace {
             moved: moved::Moved::of(art.map(|s|(s.level,s.dir.join("room.rt")))),
             #[cfg(feature="scene-winner")]
             scenery: super::winner::scenery(device,art,contents,p,hit),
+            // These are the exact immutable attribute words uploaded above.
+            // A moved room collapses triangles without changing primitive
+            // indices. Other instances fail the static hit test.
+            #[cfg(feature="scene-winner")]
+            facade_only: crate::devtune::f32("facade_only",0.)>0.5 && hit.len()==16*n
+                && hit.chunks_exact(16).all(|a| a[13] & 12 != 8),
             #[cfg(feature="scene-winner")]
             room_crc,
 			receivers: super::receiver::buffer(device),
@@ -291,6 +311,7 @@ impl Trace {
             subcells:super::subcells::buffer(device,contents,art.map(|a|a.family)),
 			meter: meter::enabled().then(|| meter::Meter::new(device)),
 			previous: Default::default(), slots: Vec::new(),
+			bodies: Default::default(), counts: Default::default(), admit: false,
             topology: Default::default(),
             skip_collapsed:crate::devtune::f32("studio_pose_compact",0.)>0.5,
             omitted:0,compact_logged:false,
@@ -326,9 +347,33 @@ impl Trace {
     }
     pub fn profile_roles(&self)->bool {crate::devtune::f32("studio_roles",0.)>0.5}
 	fn begin_clear(&mut self) {
+        #[cfg(feature="scene-winner")]
+        if let Some(c) = &mut self.chunks { c.begin_subsets(); }
+		self.finish_bodies();
         self.omitted=0;
         self.roles.clear();
+		self.previous.begin_bodies(&mut self.bodies);
 		self.previous.begin(&mut self.pos, &mut self.tri, &mut self.slots);
+		let on = crate::devtune::f32("ray_work", 1.) > 0.5;
+		self.admit = on && crate::devtune::f32("ray_admit", 1.) > 0.5;
+		self.bodies.begin(on && crate::devtune::f32("ray_keep", 1.) > 0.5);
+		let stream = on && crate::devtune::f32("ray_stream", 0.) > 0.5;
+		self.bodies.arrive = self.bodies.enabled() && crate::devtune::f32("ray_arrive", 0.) > 0.5;
+		self.bodies.set_streaming(stream, stream && crate::devtune::f32("ray_pack", 0.) > 0.5);
+		self.bodies.prep = stream && self.admit && crate::devtune::f32("ray_prep", 0.) > 0.5;
+		self.counts.begin(on && crate::devtune::f32("ray_count", 1.) > 0.5);
+	}
+	fn after_scenery(&mut self) {
+        if let Some(c)=&mut self.chunks {c.scenery_done();}
+		let prefix = kept::prefix(&self.slots);
+		self.bodies.advance(prefix);
+		self.counts.scenery(prefix);
+	}
+	fn live(&self) -> (usize, usize) {
+		self.bodies.lengths(&self.pos, &self.tri)
+	}
+	fn finish_bodies(&mut self) {
+		self.bodies.finish(&mut self.pos, &mut self.tri);
 	}
 	#[cfg(not(feature="scene-winner"))]
 	pub(in crate::viewer) fn clear_beside<R>(&mut self, work: impl FnOnce() -> R) -> (R, bool) {
@@ -341,55 +386,111 @@ impl Trace {
 		#[cfg(not(feature="scene-winner"))]
 		{
 			if let Some(c) = &mut self.chunks { c.begin(); }
-			self.pos.clear();
-			self.tri.clear();
+			if !self.bodies.enabled() {
+				self.pos.clear();
+				self.tri.clear();
+			}
 		}
+		self.after_scenery();
 	}
 	/// All skinned and rigid actors use the exact same transforms as the draw. Skip malformed or distant batches.
 	pub fn add(&mut self, pts: &[[f32; 3]], faces: &[(u32, [u32; 3])], origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32) {
-		self.append(pts.iter(), faces, origin, axes, scale, None);
+		self.append(Points { all: pts, samples: None }, faces, origin, axes, scale, None, false, Owner::Borrowed);
     }
     pub fn add_class(&mut self, pts:&[[f32;3]], class:&std::sync::Arc<rac_formats::mobies::MobyClass>, origin:[f32;3], axes:[[f32;3];3], scale:f32) {
-        self.append(pts.iter(), &class.mesh.faces, origin, axes, scale, Some(class));
+        self.append(Points { all: pts, samples: None }, &class.mesh.faces, origin, axes, scale, Some(class), false, Owner::Class(std::sync::Arc::downgrade(class)));
 	}
 
 	/// A lean body's shell (pose_cache/lean.rs) instead of its every vertex.
 	pub fn add_shell(&mut self, pts: &[[f32; 3]], form: &crate::viewer::pose_cache::lean::Form, origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32) {
-		self.append(pts.iter(), &form.faces, origin, axes, scale, None);
+		if !admit_rays(self, pts.len(), &form.faces, origin, axes, scale) {
+			self.reject_shell(pts.len(), form, origin, scale);
+			return;
+		}
+		self.append(Points { all: pts, samples: None }, &form.faces, origin, axes, scale, None, true, Owner::Borrowed);
+	}
+
+	/// The shell and its faces come from the same immutable owner. The
+	/// positions are always supplied independently by this frame.
+	pub fn add_shell_owned(&mut self, pts: &[[f32; 3]], form: &std::sync::Arc<crate::viewer::pose_cache::lean::Form>, origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32) {
+		if !self.bodies.arrive { return self.add_shell(pts, form, origin, axes, scale); }
+		self.append(Points { all: pts, samples: None }, &form.faces, origin, axes, scale, None, true,
+			Owner::Shell(std::sync::Arc::downgrade(form)));
+	}
+
+	pub fn sampled_owned(&mut self, pts: &[[f32; 3]], form: &std::sync::Arc<crate::viewer::pose_cache::rays::Rays>, origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32) {
+		if !self.bodies.arrive { return self.sampled(pts, &form.at, &form.faces, origin, axes, scale); }
+		self.append(Points { all: pts, samples: Some(&form.at) }, &form.faces, origin, axes, scale, None, false,
+			Owner::Sampled(std::sync::Arc::downgrade(form), pts.len()));
+	}
+
+	pub(super) fn sampled_hull(&mut self, pts: &[[f32; 3]], hull: &std::sync::Arc<super::casting::Hull>, origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32) {
+		if !self.bodies.arrive { return self.sampled(pts, &hull.samples, &hull.faces, origin, axes, scale); }
+		self.append(Points { all: pts, samples: Some(&hull.samples) }, &hull.faces, origin, axes, scale, None, false,
+			Owner::Hull(std::sync::Arc::downgrade(hull), pts.len()));
 	}
 
 	/// Only `samples` of the corners `pts`, and faces over them.
 	pub fn sampled(&mut self, pts: &[[f32; 3]], samples: &[usize], faces: &[(u32, [u32; 3])], origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32) {
-		self.append(samples.iter().map(|&i| &pts[i]), faces, origin, axes, scale, None);
+		self.append(Points { all: pts, samples: Some(samples) }, faces, origin, axes, scale, None, false, Owner::Borrowed);
 	}
 
 	#[allow(clippy::too_many_arguments)]
-    fn append<'a>(&mut self, points: impl ExactSizeIterator<Item = &'a [f32; 3]>, faces: &[(u32, [u32; 3])], origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32, class:Option<&std::sync::Arc<rac_formats::mobies::MobyClass>>) {
+    fn append(&mut self, points: Points<'_>, faces: &[(u32, [u32; 3])], origin: [f32; 3], axes: [[f32; 3]; 3], scale: f32, class:Option<&std::sync::Arc<rac_formats::mobies::MobyClass>>, shell: bool, owner: Owner) {
 		let count = points.len();
 		self.previous.appending();
-		if self.pos.len() + count > POS_LIMIT || self.tri.len() + self.omitted + faces.len() > TRI_LIMIT || count < 3 || faces.is_empty() {
+		self.counts.offer(shell.then_some(count));
+		if let Err(why) = admission::check(self.live(), self.omitted, count, faces.len(), origin, scale) {
+			self.counts.reject(why);
 			return;
 		}
-		if !kept::allowed(origin, scale) {
+		// The owned shell bypasses the separate prediction above. Check
+		// axes and the existence of a usable triangle after the same budget.
+		if self.admit && matches!(&owner, Owner::Shell(_)) && !admission::possible(count, faces, axes) {
+			self.counts.reject(Refusal::Invalid);
+			return;
+		}
+		let (samples_valid, faces_valid) = self.bodies.validated(self.previous.bodies().0, &owner, count);
+		if self.admit && !samples_valid && points.samples.is_some_and(|s| s.iter().any(|&i| i >= points.all.len())) {
+			self.counts.reject(Refusal::Invalid);
 			return;
 		}
 		let rows = kept::turned(axes, scale);
-		let start = self.pos.len();
 		let local = self.chunks.as_ref().and_then(|c|c.placement(rows,origin));
+		let body = Body { points, faces, owner, rows, origin, local: local.is_some() };
+		let cacheable = self.bodies.enabled() && !(body.local && class.is_some() && self.skip_collapsed && faces.len() >= 16_384);
+		if cacheable && self.bodies.reuse(&body, &mut self.pos, &mut self.tri, self.previous.bodies()) {
+			let (p, t) = self.live();
+			if let Some(c) = &mut self.chunks { c.end(p, t, local.unwrap_or(IDENTITY)); }
+			self.counts.accept(shell, true);
+			return;
+		}
+		self.finish_bodies();
+		let start = self.pos.len();
 		self.pos.reserve(count);
 		self.tri.reserve(faces.len());
-		if !kept::place(&mut self.pos, points, &rows, &origin, local.is_some()) { return; }
+		if !self.bodies.place(&body, &mut self.pos) {
+			self.counts.reject(Refusal::Invalid);
+			return;
+		}
         let first=self.tri.len();
         if let Some(class)=class.filter(|_|faces.len()>=1024) {
             self.topology.append(class,count,start as u32,&mut self.tri);
-        } else {
+        } else if faces_valid {
+            self.tri.extend(faces.iter().map(|&(_, f)| f.map(|i| start as u32 + i)));
+        } else if !self.bodies.shell_faces(&body, start as u32, &mut self.tri) {
             self.tri.extend(faces.iter().filter_map(|&(_,f)|f.iter().all(|i|(*i as usize)<count).then(||f.map(|i|start as u32+i))));
         }
-        if first==self.tri.len(){self.pos.truncate(start);return;}
+        if first==self.tri.len(){self.pos.truncate(start);self.counts.reject(Refusal::Invalid);return;}
         if local.is_some() && class.is_some(){self.compact_pose(first);}
+		let end = (self.pos.len(), self.tri.len());
+		if cacheable { self.bodies.remember(&body, end); } else { self.bodies.advance(end); }
+		self.counts.accept(shell, false);
 		if let Some(c) = &mut self.chunks { c.end(self.pos.len(), self.tri.len(), local.unwrap_or(IDENTITY)); }
 	}
-	pub(in crate::viewer) fn record(&mut self, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, active: bool, staged: Option<(u32,u32)>) {
+	pub(in crate::viewer) fn record(&mut self, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, active: bool, staged: Option<(u64,u64)>) {
+		self.finish_bodies();
+		self.counts.report(active, self.live(), self.omitted, &self.slots);
 		if let Some(m) = &mut self.meter { m.frame(enc, active); }
 		if !active || self.tri.is_empty() {
 			if self.visible {

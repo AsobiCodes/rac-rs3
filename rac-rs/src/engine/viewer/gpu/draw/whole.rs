@@ -15,7 +15,7 @@ impl Gpu {
 		let mut enc = self.device.create_command_encoder(&Default::default());
 		self.levelup_draw(&mut enc, &view);
 		let (sw, sh) = (self.config.width as f32, self.config.height as f32);
-		let dt = DrawTarget { frame, view, enc, cuts: super::presenter::Cuts::new(), gi_level: 0, rs: false, fire_rows: None };
+		let dt = DrawTarget { late_window: false, frame, view, enc, cuts: super::presenter::Cuts::new(), gi_level: 0, rs: false, fire_rows: None };
 		self.frame_finish(dt, sw, sh, capture)
 	}
 }

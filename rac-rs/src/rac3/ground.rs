@@ -130,7 +130,7 @@ pub fn frame(g: &Gpu, level: u64, field: u64, list: &[crate::scene::MobyRec], ra
 	crate::barriers::frame(g.level as u32); // (`level` here counts the loads)
 	let through = rac_engine::viewer::energyfield::wants_movers();
 	let movers = if shell || through || (ground && g.has_ground()) { movers(list, hero.map(|h| h.0), radius) } else { Vec::new() };
-	rac_engine::viewer::shield_track::publish(field, &movers, hero.map(|h| h.1));
+	rac_engine::viewer::shield_track::publish_phase(field, &movers, hero.map(|h| h.1), crate::smooth::fraction());
 	if through {
 		rac_engine::viewer::energyfield::movers(field, movers.iter().map(|m| (m.0, m.1)).chain(hero));
 	}

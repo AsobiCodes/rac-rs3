@@ -7,6 +7,9 @@ use super::*;
 /// A body this far above the surface is a pane over it; nearer ones are the water's own sheets (metres).
 const GAP: f32 = 0.02;
 
+mod rect;
+pub(super) use rect::bounds;
+
 /// The water of the last picture: the eye and the boxes of its surfaces (min x, y, z, max x, y, z).
 #[derive(Default)]
 pub(in crate::viewer) struct Waters {

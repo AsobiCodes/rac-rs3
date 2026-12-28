@@ -14,7 +14,7 @@
 //! page (`reveal::cover_ui`).
 #[allow(dead_code)]
 #[path = "vendor_model.rs"]
-mod disc_model;
+pub(crate) mod disc_model;
 mod pulse;
 mod parts;
 mod scene;
@@ -158,6 +158,7 @@ pub(crate) fn due_now(ram: &mut [u8]) {
 }
 
 struct Watch {
+	gear: Option<crate::scene_draw::gear::Ring>,
 	versions: [u8; N],
 	/// The rises a mod with versions of its own tells of.
 	rises: Rises<N>,
@@ -177,7 +178,7 @@ struct Watch {
 }
 
 static WATCH: Mutex<Watch> =
-	Mutex::new(Watch { versions: [0; N], rises: Rises::new(), silent: [u32::MAX; N], before: [None; N], level: u32::MAX, steady: 0, table: 0, last: None, tested: false, mode: None, upgrading: false });
+	Mutex::new(Watch { gear: None, versions: [0; N], rises: Rises::new(), silent: [u32::MAX; N], before: [None; N], level: u32::MAX, steady: 0, table: 0, last: None, tested: false, mode: None, upgrading: false });
 
 // Snapshot the destination item before the slot map catches up with mode 8.
 // PAL records hold the item name at +4 and the award sentence at +0xd0.
@@ -270,6 +271,10 @@ pub fn field(ram: &[u8], field: u64, audio: Option<&mut rac_engine::audio::Audio
 	let wished = big_trial::due(ram, w.steady, &mut w.table);
 	// A mod's rise waits for the game to be played: one that comes with a pause is shown after it.
 	let plays = crate::omni_bind::mode(ram) == Some(crate::omni_bind::MODE_PLAY);
+	if plays && !upgrading && rac_engine::devtune::f32("gear_warm", 0.) > 0.5 {
+		let known = w.table;
+		w.gear.get_or_insert_with(Default::default).offer(ram, field, known);
+	}
 	let award = if wished.is_some() {
 		wished
 	} else if let Some((_, i)) = test {

@@ -4,8 +4,19 @@ use super::*;
 
 impl Gpu {
 	pub fn ctx(&self) -> SceneCtx {
-		crate::vram::window(self.config.width, self.config.height);
-		SceneCtx { charts: self.waterfx.flow_textures().map(|(v, s)| (v.clone(), s.clone())), studio_level: std::cell::Cell::new(usize::MAX), device: self.device.clone(), queue: GatedQueue::immediate(self.queue.sync().clone()), sampler: self.sampler.clone(), wrap_samplers: self.wrap_samplers.clone(), tex_layout: self.tex_layout.clone(), tex_log: std::cell::RefCell::new(None), repl: Default::default(), repl_pending: Default::default(), repl_cap: Default::default(), repl_origs: Default::default(), orig_on: Default::default(), extra_origs: Default::default(), bindless_layout: self.bindless.as_ref().map(|b| b.layout.clone()), paced: false }
+		self.make_scene_ctx(false)
+	}
+
+	/// Only for new material slots on the drawing thread. This queue
+	/// shares the presenter's pending list, gate and submission order.
+	pub(super) fn ctx_for_fresh(&self) -> SceneCtx {
+		self.make_scene_ctx(self.queue.defers_writes())
+	}
+
+	fn make_scene_ctx(&self, deferred: bool) -> SceneCtx {
+		crate::vram::window((self.config.width, self.config.height), self.real_size());
+		let queue = if deferred { self.presenter.gated() } else { GatedQueue::immediate(self.queue.sync().clone()) };
+		SceneCtx { charts: self.waterfx.flow_textures().map(|(v, s)| (v.clone(), s.clone())), studio_level: std::cell::Cell::new(usize::MAX), device: self.device.clone(), queue, sampler: self.sampler.clone(), wrap_samplers: self.wrap_samplers.clone(), tex_layout: self.tex_layout.clone(), tex_log: std::cell::RefCell::new(None), prop_alpha: Default::default(), repl: Default::default(), repl_pending: Default::default(), repl_cap: Default::default(), repl_origs: Default::default(), orig_on: Default::default(), extra_origs: Default::default(), bindless_layout: self.bindless.as_ref().map(|b| b.layout.clone()), paced: false }
 	}
 
 	#[track_caller]
@@ -31,6 +42,10 @@ impl Gpu {
 /// `buffer` of `bytes` (rounded up to 4, at least 4) for data written later (copyable: `append_props` grows the prop
 /// buffers by a GPU copy).
 pub(super) fn sized_buffer(device: &wgpu::Device, label: &str, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let usage = if matches!(label,"indices"|"actor indices"|"cast index bank") && usage.contains(wgpu::BufferUsages::INDEX)
+        && (crate::devtune::f32("shadow_casters",0.) > 0.5 || crate::devtune::f32("omni_clip",0.) > 0.5) {
+        usage | wgpu::BufferUsages::STORAGE
+    } else { usage };
 	device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: super::buffer_fit::clamp_size(device, label, (bytes as u64).max(4).next_multiple_of(4)), usage: usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })
 }
 
@@ -133,6 +148,8 @@ pub struct SceneCtx {
 	pub tex_layout: wgpu::BindGroupLayout,
 	/// While `build_scene` runs: the texture view of every bind group `upload` / `upload_chain` made with the scene sampler (bindless.rs).
 	pub tex_log: std::cell::RefCell<Option<HashMap<wgpu::BindGroup, wgpu::TextureView>>>,
+	/// A single speculative prop pass only. Match by actual binding, never by key or order.
+	pub(super) prop_alpha: std::cell::RefCell<Option<HashMap<wgpu::BindGroup, (u8, u8)>>>,
 	/// [PC] texture packs (repl_upload.rs): the level's replacements while `build_scene` runs, and the slots still waiting for theirs.
 	pub repl: std::cell::RefCell<Option<std::sync::Arc<crate::texpack::repl::LevelRepl>>>,
 	pub repl_pending: std::cell::RefCell<Vec<super::repl_upload::PendRaw>>,
@@ -208,6 +225,14 @@ pub fn register_runtime_chain(key: u32, chain: Option<Vec<Texture>>) {
 			}
 		}
 	}
+}
+
+/// Snapshot the handles before comparing any pixels.
+pub fn runtime_matches(key: u32, base: &Texture, lower: &[Texture]) -> bool {
+    let old = RUNTIME_CHAINS.lock().unwrap().as_ref().and_then(|m| m.get(&(key & crate::mobies::KEY_MASK)).cloned());
+    let Some(old) = old else { return lower.is_empty() };
+    old.len() == 1 + lower.len().min(3) && old.iter().zip(std::iter::once(base).chain(lower))
+        .all(|(a, b)| a.w == b.w && a.h == b.h && a.rgba == b.rgba)
 }
 
 /// A moved texture must sample the same pixels at every distance.
@@ -322,16 +347,20 @@ impl SceneCtx {
 
 	/// `upload` with the smaller levels (`mip_chain`) already made.
 	#[track_caller]
-	pub(in crate::viewer) fn upload_mips(&self, t: Option<&Texture>, sampler: &wgpu::Sampler, mips: Option<Vec<(u32, u32, Vec<[u8; 4]>)>>) -> wgpu::BindGroup {
+	pub(in crate::viewer) fn upload_mips(&self, t: Option<&Texture>, sampler: &wgpu::Sampler, mips: Option<&super::slot_pixels::Mips>) -> wgpu::BindGroup {
 		let fallback = Texture { w: 1, h: 1, rgba: vec![[200, 0, 200, 255]] };
 		let t = t.unwrap_or(&fallback);
 		let size = wgpu::Extent3d { width: t.w as u32, height: t.h as u32, depth_or_array_layers: 1 };
 		// Mipmaps for the scene sampler only (HUD art is drawn near 1:1 with `nearest`).
-		let mips = if *sampler == self.sampler { mips.unwrap_or_else(|| mip_chain(t)) } else { Vec::new() };
+		let made;
+        let mips = if *sampler != self.sampler { &[][..] } else if let Some(m) = mips { m.as_slice() } else {
+            made = mip_chain(t);
+            made.as_slice()
+        };
 		let site = std::panic::Location::caller();
 		let file = site.file().rsplit(['/', '\\']).next().unwrap_or("scene");
 		let label = match file {
-			"pack_feed.rs" => "runtime material slots".into(),
+			"pack_feed.rs" | "refresh.rs" => "runtime material slots".into(),
 			"props_layout.rs" => "actor materials".into(),
 			"residency.rs" => "P5 colour".into(),
 			"hud_art.rs" => "HUD art".into(),
@@ -349,7 +378,8 @@ impl SceneCtx {
 		bind
 	}
 
-	pub(super) fn rgba(device: &wgpu::Device, queue: &GatedQueue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, t: &Texture, size: wgpu::Extent3d, mips: Vec<(u32, u32, Vec<[u8; 4]>)>, label: &str) -> (wgpu::BindGroup, wgpu::TextureView) {
+	pub(super) fn rgba(device: &wgpu::Device, queue: &GatedQueue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, t: &Texture, size: wgpu::Extent3d, mips: impl AsRef<[(u32, u32, Vec<[u8; 4]>)]>, label: &str) -> (wgpu::BindGroup, wgpu::TextureView) {
+		let mips = mips.as_ref();
 		let tex = device.create_texture(&wgpu::TextureDescriptor {
 			label: Some(label),
 			size,
@@ -587,3 +617,16 @@ impl SceneCtx {
 		(Batch { vbuf, ibuf, draws }, lo, hi, verts, ranges)
 	}
 }
+
+#[test]
+fn refresh_checks_lower_levels_and_shape() {
+    let key = 0x1_ffab;
+    let image = |a| Texture { w: 1, h: 1, rgba: vec![[a; 4]] };
+    register_runtime_chain(key, Some(vec![image(4), image(6)]));
+    assert!(runtime_matches(key, &image(4), &[image(6)]));
+    assert!(!runtime_matches(key, &image(4), &[image(7)]));
+    assert!(!runtime_matches(key, &image(4), &[]));
+    register_runtime_chain(key, None);
+    assert!(runtime_matches(key, &image(4), &[]));
+}
+

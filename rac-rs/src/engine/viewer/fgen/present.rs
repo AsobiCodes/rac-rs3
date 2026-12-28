@@ -21,6 +21,11 @@ use super::sl::{Sl, SlFrame};
 use std::sync::Arc;
 use winit::window::Window;
 
+mod acquire_probe;
+mod buffered;
+#[cfg(windows)]
+mod native;
+
 pub(crate) enum Present {
 	Wgpu(Arc<wgpu::Surface<'static>>),
 	#[cfg(windows)]
@@ -48,6 +53,10 @@ enum OwnSwap {
 
 /// The window's present and what it needs to make the other one.
 pub(crate) struct Screen {
+    probe: Option<acquire_probe::Probe>,
+    target: buffered::Target,
+    #[cfg(windows)]
+    native: Option<native::Request>,
     ready:Option<std::sync::mpsc::Receiver<wgpu::CurrentSurfaceTexture>>,
     route: Option<SurfaceRoute>,
 	instance: wgpu::Instance,
@@ -71,6 +80,7 @@ pub(crate) struct Screen {
 /// The frame's window image.
 pub(crate) enum FrameImage {
 	Surface(wgpu::SurfaceTexture),
+    Buffered(Box<buffered::Buffered>),
 	#[cfg(windows)]
 	Own(OwnFrame),
 }
@@ -144,10 +154,11 @@ fn hwnd_of(window: &Window) -> Option<(isize, isize)> {
 
 impl Screen {
 	pub(crate) fn new(instance: wgpu::Instance, window: Arc<Window>, surface: wgpu::Surface<'static>) -> Screen {
+        let probe = acquire_probe::Probe::new(&window);
 		#[cfg(windows)]
-		return Screen { ready:None,route:None,instance, window, kind: Present::Wgpu(Arc::new(surface)), fg: None, pending: None, hudless: None, sl: None, sl_cur: None };
+		return Screen { native:None,target:Default::default(),probe,ready:None,route:None,instance, window, kind: Present::Wgpu(Arc::new(surface)), fg: None, pending: None, hudless: None, sl: None, sl_cur: None };
 		#[cfg(not(windows))]
-		Screen { ready:None,route:None,instance, window, kind: Present::Wgpu(Arc::new(surface)) }
+		Screen { target:Default::default(),probe,ready:None,route:None,instance, window, kind: Present::Wgpu(Arc::new(surface)) }
 	}
 
 	/// Gpu::new's screen: wgpu's surface, then our own swapchain when RAC_FG=null or FSR frame generation asks for it (`set_own`).
@@ -259,10 +270,21 @@ impl Screen {
 		t
 	}
 
+    /// The plain Vulkan swapchain renders a normal window buffer too.
+    pub(crate) fn direct_window(&self) -> bool {
+        if !self.own() { return true; }
+        #[cfg(windows)]
+        return matches!(&self.kind, Present::Own(Own { swap: OwnSwap::Vk(_), .. }))
+            && self.fg.is_none() && self.sl.is_none() && super::mode()==super::Mode::Null
+            && crate::devtune::f32("window_native",0.)>=0.5;
+        #[cfg(not(windows))]
+        false
+    }
+
 	/// True while our own swapchain presents.
 	pub(crate) fn own(&self) -> bool {
 		#[cfg(windows)]
-		return matches!(self.kind, Present::Own(_));
+		return self.native.is_some() || matches!(self.kind, Present::Own(_));
 		#[cfg(not(windows))]
 		false
 	}
@@ -270,6 +292,9 @@ impl Screen {
 	/// The swapchain for `config` (window size, format, present mode, latency). wgpu: setup.rs `configure_surface` as always.
 	pub(crate) fn configure(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
         self.cancel_early();
+        self.target=Default::default();
+        self.target.allow_after=config.usage.contains(wgpu::TextureUsages::COPY_DST)
+            && config.present_mode==wgpu::PresentMode::Mailbox && config.desired_maximum_frame_latency==1;
 		match &mut self.kind {
 			Present::Wgpu(s) => crate::viewer::gpu::configure_surface(s, device, config),
 			#[cfg(windows)]
@@ -405,20 +430,41 @@ impl Screen {
 	}
 
 	#[cfg(feature="scene-winner")]
-	pub(in crate::viewer) fn image_requested(&self) -> bool {
-		self.ready.is_some()
+	pub(in crate::viewer) fn private_window(&self) -> bool {
+        self.target.after && crate::devtune::f32("window_release", 0.) > 0.5
+    }
+
+    #[cfg(feature="scene-winner")]
+    pub(in crate::viewer) fn image_requested(&self) -> bool {
+        #[cfg(windows)]
+        if self.native.is_some() { return true; }
+		self.ready.is_some() || self.target.after
 	}
 
 	/// The next window image.
 	pub(in crate::viewer) fn prefetch(&mut self,owner:&crate::viewer::presenter::Presenter){
+        #[cfg(windows)]
+        self.ask_native(owner);
         if self.ready.is_none() && let Present::Wgpu(surface)=&self.kind {
-            self.ready=owner.early_image(surface);
+            if let Some(probe) = &mut self.probe {
+                if !probe.step(&self.window) {
+                    self.probe = None;
+                }
+            }
+            self.target.after=self.target.allow_after && owner.after_scene();
+            if !self.target.after {self.ready=owner.early_image(surface);}
         }
     }
     fn cancel_early(&mut self){
+        self.target.after=false;
+        #[cfg(windows)]
+        drop(self.resolve_native());
         if let Some(rx)=self.ready.take(){drop(rx.recv());}
     }
     pub(crate) fn acquire(&mut self) -> Acquired {
+        self.target.after=false;
+        #[cfg(windows)]
+        if let Some(frame)=self.resolve_native(){ return frame; }
 		match &mut self.kind {
 			Present::Wgpu(s) => match self.ready.take().and_then(|r|r.recv().ok()).unwrap_or_else(||s.get_current_texture()) {
 				wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Acquired::Frame(FrameImage::Surface(f)),
@@ -516,6 +562,7 @@ impl FrameImage {
 	pub(crate) fn texture(&self) -> &wgpu::Texture {
 		match self {
 			FrameImage::Surface(f) => &f.texture,
+            FrameImage::Buffered(b) => &b.image,
 			#[cfg(windows)]
 			FrameImage::Own(o) => &o.back,
 		}
@@ -536,6 +583,7 @@ impl FrameImage {
 	pub(crate) fn shot(&self) -> &wgpu::Texture {
 		match self {
 			FrameImage::Surface(f) => &f.texture,
+            FrameImage::Buffered(b) => &b.image,
 			#[cfg(windows)]
 			FrameImage::Own(o) => &o.image,
 		}
@@ -553,6 +601,7 @@ impl FrameImage {
 	/// The frame's last submit (`cmds` hold the copy): on our Vulkan swapchain it waits the acquire semaphore and signals the
 	/// render-done one, armed under the capture's submit lock so no other thread's submit takes them.
 	pub(crate) fn submit_last(&self, q: &wgpu::Queue, cmds: Vec<wgpu::CommandBuffer>) {
+        if let FrameImage::Buffered(b) = self { return b.submit(q, cmds); }
 		#[cfg(windows)]
 		if let FrameImage::Own(OwnFrame { sync: FrameSync::Vk(f), .. }) = self {
 			let _no_capture_submit = (crate::pack::get().capture_submit_lock)();
@@ -577,6 +626,7 @@ impl FrameImage {
 	pub(crate) fn present(self, q: &wgpu::Queue) -> bool {
 		match self {
 			FrameImage::Surface(f) => { q.present(f); true },
+            FrameImage::Buffered(_) => unreachable!("unwrap the submitted surface first"),
 			#[cfg(windows)]
 			FrameImage::Own(o) => {
 				let OwnFrame { sync, fg, sl, .. } = o;

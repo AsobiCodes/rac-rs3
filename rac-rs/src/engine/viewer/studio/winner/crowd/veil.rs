@@ -14,6 +14,7 @@ pub(in crate::viewer::studio::winner) fn fresh() -> bool {
 }
 
 pub(in crate::viewer::studio::winner) fn cover_of(t: &Texture) -> Cover {
+	if let Some((kind, _)) = super::scan::one(t) { return kind; }
 	if pane(t) { Cover::Soft } else { cover(&t.rgba) }
 }
 
@@ -58,7 +59,8 @@ fn painted_pane(t: &Texture) -> bool {
 
 /// The veiled materials of a body, and the pages that were asked. A page that is not there: no glass, and that page alone.
 pub(super) fn keys(a: &Live<'_>) -> (Vec<u32>, Veil, Pages) {
-	keys_by(a, |_, t| cover_of(t))
+	let ready = super::scan::batch(a);
+    keys_by(a, |key, t| ready.iter().find(|p| p.0 == key).map_or_else(|| cover_of(t), |p| p.1.value.0))
 }
 
 pub(super) fn keys_by(a: &Live<'_>, mut read: impl FnMut(u32, &Texture) -> Cover) -> (Vec<u32>, Veil, Pages) {
@@ -101,7 +103,9 @@ pub(super) fn eligible_with(a: &Live<'_>, paged: impl FnOnce() -> bool) -> bool 
 /// A page of this body has holes the solid packet must leave open: the share of them. The same bodies as `split`; RAC_TUNE cast_holes=0: never.
 /// Suits, weapons and detailed bodies keep something else in the fourth channel of their pages.
 pub(super) fn holes(a: &Live<'_>, t: &Texture) -> f32 {
-	if crate::devtune::f32("cast_holes", 1.) > 0.5 && eligible(a) && cover_of(t) == Cover::Cut { super::cover::open(&t.rgba) } else { 0. }
+	if crate::devtune::f32("cast_holes", 1.) <= 0.5 || !eligible(a) { return 0.; }
+    if let Some((_, gap)) = super::scan::one(t) { return gap; }
+    if cover_of(t) == Cover::Cut { super::cover::open(&t.rgba) } else { 0. }
 }
 
 pub(super) fn split(a: &Live<'_>) -> (Option<Materials>, Pages) {

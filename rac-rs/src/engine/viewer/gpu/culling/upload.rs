@@ -1,5 +1,4 @@
-//! Winner drains the pending writes on the drawing thread later this frame.
-//! Skip the extra copy of large tie batches when the previous submit is done.
+//! Winner drains outstanding writes before recording. Keep tie uploads in that order.
 use super::{GatedQueue, Vertex};
 use crate::viewer::{frame_clock, framecsv, profile};
 use std::ops::Range;
@@ -94,7 +93,13 @@ pub(super) fn note(
     let moved_bytes = bytes - q_bytes;
     let moved_ranges = raw - q_ranges;
     // Counts occupy microseconds in X, as in cull_tfrags.
-    let route = if deferred {
+    #[cfg(feature = "scene-winner")]
+    let batched = queue.stages_batch();
+    #[cfg(not(feature = "scene-winner"))]
+    let batched = false;
+    let route = if batched {
+        "ct_batch_bytes"
+    } else if deferred {
         "ct_defer_bytes"
     } else {
         "ct_direct_bytes"

@@ -43,6 +43,7 @@ pub mod reveal; /* [PC] b71 A: weapon upgrade reveal (from notes) */
 pub(crate) mod gpuskin;
 pub(crate) mod gpuhero;
 pub(crate) mod furfx;
+pub(in crate::viewer) mod portrait_world;
 pub(crate) mod bindless;
 mod tie_alpha;
 mod material;
@@ -1125,7 +1126,7 @@ pub struct Scene {
 	/// [PC] perf: the index buffer a pool growth last moved the props indices out of; the next growth copies them
 	/// back into it (`Gpu::append_props`). None until a pool grows.
 	props_ibuf_spare: Option<wgpu::Buffer>,
-	pub props_model: Vec<Vertex>,
+	pub props_model: gpu::plan64::body_install::Model,
 	pub props_ranges: Vec<std::ops::Range<usize>>,
 	/// [PC] perf round 3 (gpuskin.rs): the static (slot, vertex) attribute of the props batch, and this
 	/// frame's slot records and pose entries as uploaded (the clipper, the prompt and the bench mirror read them).
@@ -1377,6 +1378,7 @@ pub struct Gpu {
 	waterfx: waterfx::WaterFx,
 	/// [PC] Fur (furfx.rs): the shell pipeline, built on the first frame with fur.
 	fur: furfx::FurGpu,
+	pub(in crate::viewer) portrait_world: std::sync::OnceLock<Option<portrait_world::Hair>>,
 	/// [PC] The achievement icon atlas (gpu/ach_icons.rs), made at the first frame that draws an icon (`ICON_TEX`).
 	ach_icons: gpu::ach_icons::AchIcons,
 	/// [PC] Water Enhanced: the planar mirrors' uniforms (mirror.rs), one per mirror pass of a frame (`mirror::MAX_MIRRORS`).
@@ -1488,8 +1490,6 @@ pub struct Camera {
 	/// BRIDGE-56 (our notes): the view's up hint, Z except under the Visibomb remote camera's roll.
 	pub up: [f32; 3],
 }
-
-
 
 #[cfg(test)]
 mod shader_tests;

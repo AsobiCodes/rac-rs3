@@ -14,14 +14,14 @@ pub(super) struct Ready {
 	pub wrap: u32,
 	/// The game's own levels; else `mips`, made here.
 	pub chain: Option<Arc<Vec<Texture>>>,
-	pub mips: Option<Vec<(u32, u32, Vec<[u8; 4]>)>>,
+	pub mips: Option<Arc<super::slot_pixels::Mips>>,
 	pub alpha: Option<(u8, u8)>,
 	pub clear: bool,
 	pub word: u32,
 }
 
 impl Ready {
-	fn of(level: Option<usize>, key: u32, slot_key: u32, textures: &HashMap<u32, Texture>) -> Ready {
+	fn of(level: Option<usize>, key: u32, slot_key: u32, textures: &impl crate::viewer::gpu::plan64::TextureSet) -> Ready {
 		let wrap = (key >> crate::shrubs::WRAP_SHIFT) & 3;
 		let kcode = if super::k_slot(key) { key >> crate::mobies::K_CODE_SHIFT } else { 0 };
 		let t = textures.get(&(key & crate::mobies::KEY_MASK));
@@ -32,7 +32,7 @@ impl Ready {
 			key,
 			slot_key,
 			wrap,
-			mips: t.filter(|_| chain.is_none() && wrap == 0).map(crate::viewer::targets::mip_chain),
+			mips: t.filter(|_| chain.is_none() && wrap == 0).map(crate::viewer::targets::mip_chain).map(Arc::new),
 			alpha: crate::viewer::tie_alpha::bounds(t, chain.as_ref().map(|c| c.as_slice())),
 			clear: super::draw::clear_slots(&[(slot_key, 0)].into_iter().collect(), 1, textures)[0],
 			chain,
@@ -40,7 +40,7 @@ impl Ready {
 		}
 	}
 	/// `keys`: (face key, slot key).
-	pub(super) fn all(level: Option<usize>, keys: &[(u32, u32)], textures: &HashMap<u32, Texture>) -> Vec<Ready> {
+	pub(super) fn all(level: Option<usize>, keys: &[(u32, u32)], textures: &impl crate::viewer::gpu::plan64::TextureSet) -> Vec<Ready> {
 		if crate::devtune::f32("tex_ready", 1.) > 0.5 {
 			keys.par_iter().with_max_len(1).map(|&(k, s)| Ready::of(level, k, s, textures)).collect()
 		} else {
@@ -50,14 +50,25 @@ impl Ready {
 }
 
 impl Gpu {
+    pub fn prepare_cast_pages<'a>(&self, bodies: impl Iterator<Item = (usize, &'a Arc<rac_formats::mobies::MobyClass>, u64)>, textures: &impl crate::viewer::gpu::plan64::TextureSet) {
+        #[cfg(feature = "scene-winner")]
+        if super::pixels::enabled("page_batch") && super::pixels::local() && crate::devtune::f32("pages_early", 1.) > 0.5
+            && let Some(stage) = &self.metalenv.studio.winner {
+            stage.incoming_pages(bodies, textures);
+        }
+        #[cfg(not(feature = "scene-winner"))]
+        let _ = (bodies, textures);
+    }
+
 	/// Drop unclaimed paired pages even when the frame skips presentation.
 	pub fn finish_body_pages(&self) {
+		super::slot_pixels::ahead::next_frame();
 		#[cfg(feature = "scene-winner")]
 		crate::viewer::studio::winner::pages::early::pair::finish();
 	}
 
 	/// The pages of bodies that are about to be put in the second draw: (texture key, has a companion below). Only what is not on the card yet.
-	pub fn prepare_pages(&self, want: &[(u32, bool)], textures: &HashMap<u32, Texture>) {
+	pub fn prepare_pages(&self, want: &[(u32, bool)], textures: &impl crate::viewer::gpu::plan64::TextureSet) {
 		#[cfg(feature = "scene-winner")]
 		if let Some(stage) = &self.metalenv.studio.winner {
 			stage.prepare_pages(want, textures);

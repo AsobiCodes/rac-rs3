@@ -86,7 +86,11 @@ impl Slot {
 		Slot { state: AtomicU8::new(s.code()), img: Mutex::new(None), owner: OnceLock::new(), file, over: AtomicUsize::new(0), used: room::Use::default() }
 	}
 
-	pub fn state(&self) -> State {
+    pub(super) fn peek(&self) -> Option<Arc<HudImg>> {
+        self.img.lock().ok()?.clone()
+    }
+
+    pub fn state(&self) -> State {
 		State::from_code(self.state.load(Acquire))
 	}
 
@@ -314,6 +318,8 @@ fn worker(sh: Weak<Shared>) {
 }
 
 fn run(sh: &Arc<Shared>, job: Job) {
+	#[cfg(feature="scene-winner")]
+	let at = crate::viewer::gpu::pixels::epoch();
 	let res = decode(sh, &job.file);
 	match res {
 		Ok(img) => {
@@ -331,13 +337,14 @@ fn run(sh: &Arc<Shared>, job: Job) {
 			let img=Arc::new(img);
             crate::viewer::metalfx::prepare(&img);
             #[cfg(feature="scene-winner")]
-            crate::viewer::studio::winner::pages::prepare(&img);
+            crate::viewer::studio::winner::pages::prepare(&img,at);
             *job.slot.img.lock().unwrap() = Some(img);
 			let _ = job.slot.owner.set(sh.clone());
 			sh.ready.fetch_add(1, Relaxed);
 			job.slot.used.decoded();
 			job.slot.finish(State::Ready);
 			room::keep(sh, &job.slot);
+			super::body_mat::joined::colour(&job.slot);
 		}
 		Err((s, msg)) => {
 			sh.refused.fetch_add(1, Relaxed);

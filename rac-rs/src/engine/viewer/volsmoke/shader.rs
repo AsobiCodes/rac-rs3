@@ -26,7 +26,13 @@ struct G {
 	flow: vec4<f32>,  // the billow noise's offset (metres; flow.rs: wind drift + the frame's mean rise, integrated), wrapped by 1024 m
 	flowd: vec4<f32>, // the same offset wrapped by the detail tile
 };
-@group(0) @binding(9) var<storage, read> vols: array<Vol>;
+// Keep the smoke and fire records at the start of binding 9. The tail
+// is integer storage, so every mask (including all bits set) is exact.
+struct SmokeData {
+	vols: array<Vol, SMOKE_RECORDS>,
+	smoke_tiles: array<vec2<u32>>,
+};
+@group(0) @binding(9) var<storage, read> smoke_data: SmokeData;
 @group(0) @binding(10) var<uniform> g: G;
 
 // The hit list of the pixel's ray: volumes it passes through, with the ray parameters (view depth) it enters and leaves at.
@@ -96,7 +102,7 @@ fn smoke_at(p: vec3<f32>, fp: f32, lit: bool) -> Smp {
 	var alb = vec3<f32>(0.0);
 	var gl = vec3<f32>(0.0);
 	for (var h = 0; h < nh; h++) {
-		let vv = vols[hit_i[h]];
+		let vv = smoke_data.vols[hit_i[h]];
 		let rel = (p - vv.c.xyz) / vec3<f32>(vv.c.w, vv.c.w, vv.c.w * max(vv.mo.w, 1.0));
 		let r2 = dot(rel, rel);
 		if (r2 >= 1.0) { continue; }
@@ -206,13 +212,30 @@ fn ray_ell(eye: vec3<f32>, d: vec3<f32>, v: Vol, tall: f32, k: f32) -> vec2<f32>
 }
 
 // Fills the hit list; returns the span (enter, leave) of all hits, enter > leave when nothing is hit.
-fn find_hits(eye: vec3<f32>, d: vec3<f32>, t_end: f32) -> vec2<f32> {
+fn find_hits(eye: vec3<f32>, d: vec3<f32>, t_end: f32, c: vec2<i32>) -> vec2<f32> {
 	var lo = 1.0e9;
 	var hi = 0.0;
 	nh = 0;
 	let n = min(i32(g.tune3.y), 64);
-	for (var i = 0; i < n; i++) {
-		let vv = vols[i];
+	var bits = vec2<u32>(0u);
+	if (SMOKE_TILES) {
+		let cell = vec2<u32>(c) / vec2<u32>(SMOKE_TILE_SIZE);
+		let pitch = (u32(f.size.x) + SMOKE_TILE_SIZE - 1u) / SMOKE_TILE_SIZE;
+		bits = smoke_data.smoke_tiles[cell.y * pitch + cell.x];
+	}
+	for (var j = 0; j < n; j++) {
+		var i = j;
+		if (SMOKE_TILES) {
+			// Enumerate ascending source IDs to preserve nearest-hit ties.
+			if (bits.x != 0u) {
+				i = i32(firstTrailingBit(bits.x));
+				bits.x = bits.x & (bits.x - 1u);
+			} else if (bits.y != 0u) {
+				i = 32 + i32(firstTrailingBit(bits.y));
+				bits.y = bits.y & (bits.y - 1u);
+			} else { break; }
+		}
+		let vv = smoke_data.vols[i];
 		let e = ray_ell(eye, d, vv, max(vv.mo.w, 1.0), 1.0);
 		let t0 = max(e.x, 0.1);
 		let t1 = min(e.y, t_end);
@@ -249,7 +272,7 @@ fn fire_cuts(eye: vec3<f32>, d: vec3<f32>, t_end: f32, len: f32) {
 	let base = i32(g.tune3.y);
 	for (var j = 0; j < i32(g.cut.x); j++) {
 		if (nc >= 4) { break; }
-		let vv = vols[base + j];
+		let vv = smoke_data.vols[base + j];
 		let sh = ray_ell(eye, d, vv, vv.mo.w, g.cut.y);
 		if (sh.y <= sh.x || sh.y <= 0.0 || sh.x >= t_end) { continue; }
 		let core = ray_ell(eye, d, vv, vv.mo.w, 1.0);
@@ -280,7 +303,7 @@ fn fire_tau(t: f32) -> f32 {
 fn hollow(p: vec3<f32>) -> f32 {
 	var k = 1.0;
 	for (var j = 0; j < nc; j++) {
-		let vv = vols[cut_i[j]];
+		let vv = smoke_data.vols[cut_i[j]];
 		let rel = (p - vv.c.xyz) / vec3<f32>(vv.c.w, vv.c.w, vv.c.w * vv.mo.w);
 		k *= smoothstep(1.0, g.cut.y, length(rel));
 	}
@@ -340,7 +363,7 @@ fn smoke_jit(px: vec2<f32>, fr: f32) -> f32 {
 	let d = view_dir(v.pos.xy);
 	let len = length(d);
 	let vdir = d / len;
-	let hits = find_hits(eye, d, end_depth(c));
+	let hits = find_hits(eye, d, end_depth(c), c);
 	if (nh == 0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
 	fire_cuts(eye, d, hits.y, len);
 	let total = segments();
@@ -356,7 +379,7 @@ fn smoke_jit(px: vec2<f32>, fr: f32) -> f32 {
 	// The self-shadow march reaches across the biggest hit volume (a 10 m plume is dark on its far side, not only 2.5 m in).
 	var rmax = 0.0;
 	for (var h = 0; h < nh; h++) {
-		rmax = max(rmax, vols[hit_i[h]].c.w);
+		rmax = max(rmax, smoke_data.vols[hit_i[h]].c.w);
 	}
 	let slen = clamp(rmax * 1.2, g.tune2.w, g.tune2.w * 3.0);
 	// The light that does not depend on the sample: the sun's phase toward the eye, the key light's colour.
@@ -375,9 +398,14 @@ fn smoke_jit(px: vec2<f32>, fr: f32) -> f32 {
 		let p = eye + d * t;
 		// The smoke behind a flame's core is hidden by the flame (drawn before the smoke): its share is the flame's transmittance.
 		var occ = 1.0;
+		var retained = 1.0;
 		if (nc > 0) {
 			occ = exp(-fire_tau(t));
 			if (occ < 0.004) { break; }
+			if (SMOKE_TILES) {
+				retained = hollow(p);
+				if (retained == 0.0) { continue; }
+			}
 		}
 		let fp = max(texel * t, dt) * (g.cut.z / 0.12);
 		let sm = smoke_at(p, fp, true);
@@ -385,7 +413,8 @@ fn smoke_jit(px: vec2<f32>, fr: f32) -> f32 {
 		if (dens <= 1.0e-4) { continue; }
 		let alb = sm.alb;
 		let gl = sm.gl;
-		dens *= hollow(p) * occ;
+		if (!SMOKE_TILES) { retained = hollow(p); }
+		dens *= retained * occ;
 		if (dens <= 1.0e-4) { continue; }
 		let tau_s = shadow_tau(p, jit, slen);
 		let vis = sun_vis(p);
@@ -442,14 +471,20 @@ fn smoke_taps(pos: vec2<f32>, zc: f32) -> vec4<f32> {
 
 /// The whole WGSL of the pass. `RAC_SMOKE_WGSL=<file>` replaces it with that file's text (look tuning without a rebuild); the
 /// dev switch `RAC_WGSL_DIR` (devtune.rs) works on top, by the label "volsmoke".
-pub fn source() -> String {
+pub fn source(tiles: bool) -> String {
 	if let Some(text) = std::env::var_os("RAC_SMOKE_WGSL").and_then(|p| std::fs::read_to_string(p).ok()) {
 		return text;
 	}
-	built_in()
+	if tiles { variant(true) } else { built_in() }
 }
 
 /// The built-in text.
 pub fn built_in() -> String {
-	format!("{}{}{}{}{}{}", scatter::BLOCK, scatter::HELPERS, DEFS, MARCH, temporal::RESOLVE, APPLY)
+	variant(false)
+}
+
+fn variant(tiles: bool) -> String {
+	let constants = format!("const SMOKE_TILES = {tiles};\nconst SMOKE_TILE_SIZE = {}u;\nconst SMOKE_RECORDS = {}u;\n",
+		super::scissor::TILE, super::RECORDS);
+	format!("{constants}{}{}{}{}{}{}", scatter::BLOCK, scatter::HELPERS, DEFS, MARCH, temporal::RESOLVE, APPLY)
 }

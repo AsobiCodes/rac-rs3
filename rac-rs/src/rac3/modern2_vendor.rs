@@ -191,6 +191,13 @@ impl State {
 
 pub fn field(ram: &[u8], field: u64, modern: bool, shut: bool, buttons: &mut u16, sticks: &mut [u8;4], who: &dyn Fn() -> String) {
 	let site = vendor_native::current().filter(|_| modern);
+	// Resolve the appearance outside the vendor lock. A modal mod page
+	// still needs the suit while it owns input and the shop is shut to keys.
+	if site.is_some_and(|s| vendor_native::open(ram, s) && rd(ram, s.base + 0x50) == Some(0))
+		&& crate::mods_omni::mods_running() && crate::orbit::enabled()
+		&& rac_engine::devtune::f32("weapon_upright", 0.) > 0.5 {
+		crate::orbit::vendor_suit(ram);
+	}
 	let mut guard = STATE.lock().unwrap();
 	let st = guard.get_or_insert_with(State::default);
 	if site != st.site || st.shown.back().is_some_and(|(k,_)| *k > field) {

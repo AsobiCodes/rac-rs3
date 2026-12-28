@@ -28,6 +28,19 @@ const TUNE: &str = "shield_gain=0.057,metal_planar=0,scene_streams=0,post_opaque
 const TUNE_FAST: &str = ",winner_panel_edges=1,winner_fade=1,winner_live_cast=1,s09_ordered=1,s09_texel=1,s09_rigid=1,s09_picture=1,studio_trace_fast=1,studio_subject_z=1,studio_pose_bounds=0,studio_covered_rays=1,studio_prop_front=1,studio_layer_mask=1,winner_panel_packet=1,winner_metal_sheet=2,winner_split_material=1";
 const TUNE_PACKETS: &str = ",studio_winner=3,winner_actors=0,winner_crowd=1,winner_ordered=1,winner_pool=1,fur_compute=1,studio_chunks=3,winner_equipment=1,winner_scale=1,winner_world_pages=1";
 
+// Installed defaults. install_data::apply puts config and environment overrides
+// after these values. The same plan runs for shader preparation and gameplay.
+// The consumers retain their own tier, memory, feature and device limits.
+const TUNE_064: &str = concat!(
+	",shield_phase=1,phase_late=1,slot_ticket=1,dim_plane=1,motion_copy=1,post_input=1",
+	",vram_fit=1,index_window=1,gear_warm=1,pose_upload=1,scene_retire=1,fg_recover=1",
+	",safe_new_game=1,clean_f4=1,classic_fly=1,menu_idle=1,phoenix_slides=1,saber_pad=1,weapon_upright=1",
+);
+const TUNE_064_PACKETS: &str = concat!(
+	",winner_shell_rate=2,trace_beside=1,shared_indices=1,cast_room=2,winner_ahead=0,load_peak=1",
+	",winner_join=1,coarse_lighting=2,lamp_samples=1,sun_grid=1,rt_stable=1,cast_warm=1,tie_restore=2",
+);
+
 type Sets = Vec<(String, OsString)>;
 
 /// The switches for this data folder and these options. `there`: is this path (relative to `data`) complete?
@@ -102,15 +115,14 @@ fn plan(data: &Path, o: &HashMap<String, String>, there: &dyn Fn(&str) -> bool) 
 	for (k, v) in [("RAC_P30_FIXED_CAST", "1"), ("RAC_RENDER_TIER", tier), ("RAC_LIGHT_FILTER", "field4")] {
 		s.push((k.into(), v.into()));
 	}
-	if tier != "high" {
-		tune += ",winner_shell_rate=2";
-	}
 	tune += TUNE_FAST;
+	tune += TUNE_064;
 	// The scenery packets (approved snow, ice and rocks live only there); without them the road over light data and .p5s.
 	if at(&mut s, "RAC_STUDIO_WINNER_ROOT", PACKETS) {
 		s.push(("RAC_STUDIO_WINNER_MAPS".into(), MAPS.into()));
 		s.push(("RAC_FULL_LIGHT".into(), "maps=02,05,06,21".into()));
 		tune += TUNE_PACKETS;
+		tune += TUNE_064_PACKETS;
 		if at(&mut s, "RAC_GF_SOURCES", "final_ids") {
 			s.push(("RAC_GF_RESIDUAL".into(), "1".into()));
 		}

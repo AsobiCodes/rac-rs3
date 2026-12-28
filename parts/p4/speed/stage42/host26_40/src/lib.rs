@@ -5,7 +5,20 @@ use wgpu::{util::DeviceExt, *};
 pub mod ordered;
 pub mod programs;
 mod raster;
+mod scene_lists;
+mod cast_solid;
 mod fade;
+mod fade_sun;
+mod delta;
+mod actors;
+mod skin_tiles;
+mod sun_samples;
+mod lamp_cells;
+mod shade_wave;
+mod actor_pass;
+mod repeat_light;
+mod picture;
+pub use picture::{actor_picture_uv, actor_requires_host_with_picture};
 mod flashes;
 mod lava_page;
 mod fx_visibility;
@@ -52,8 +65,9 @@ pub const PASSES: [&str; 16] = [
 pub const MARKS: u32 = PASSES.len() as u32 + 1;
 type DrawJob = (RenderPipeline, BindGroup);
 type ComputeJob = (ComputePipeline, BindGroup);
-/// The last one is the triangle list the rays use: as the drawn one, but the host may leave triangles out.
-type MovingMesh = (Option<Blas>, BlasTriangleGeometrySizeDescriptor, Buffer, Buffer, ComputeJob, DrawJob, u32, u32, Buffer);
+/// Only a renderer building its own actor BLAS consumes the second index
+/// list. It can omit triangles present in the ordinary raster list.
+type MovingMesh = (Option<Blas>, BlasTriangleGeometrySizeDescriptor, Buffer, Buffer, ComputeJob, cast_solid::Pipes, u32, u32, Option<Buffer>);
 type ChildMesh = (ComputeJob, DrawJob, Buffer, Buffer, u32, u32, u32);
 
 type Res<'a> = BindingResource<'a>;
@@ -133,7 +147,7 @@ type Encode = Box<
             usize, bool, bool,
             Option<&Ordered>,
             bool,
-            [u32; 2], u32,
+            [u32; 2], u32, &[std::ops::Range<u32>],
             bool, bool, bool, bool,
         &Distant, Option<&Capture32>,
         ) -> u32 + Send
@@ -152,6 +166,19 @@ pub struct PaletteSpan {
     pub input_rows: u32,
     pub packed_rows: u32,
     pub append_parents: [u32; 8],
+}
+fn scene_palettes(data: &Data, actors: bool) -> (u32, Vec<PaletteSpan>) {
+    let joint_count = if actors {
+        bytemuck::cast_slice::<u8, u32>(&data["skin_count"])[2]
+    } else {
+        0
+    };
+    let palettes = if actors && data.contains_key("palettes") {
+        spans(&data["palettes"], joint_count)
+    } else {
+        Vec::new()
+    };
+    (joint_count, palettes)
 }
 fn spans(bytes: &[u8], count: u32) -> Vec<PaletteSpan> {
     assert_eq!(bytes.len() % 72, 0);
@@ -179,13 +206,16 @@ fn spans(bytes: &[u8], count: u32) -> Vec<PaletteSpan> {
     out
 }
 pub struct Renderer {
+    inventory:Option<scene_lists::Inventory>,
     pub distant:Distant,
     flashes:Vec<DynamicLight>,
+    pool_frame:Option<flashes::Pool>,
     emitters:Vec<EmissiveShape>,
     area_lighting:bool,
     world_response:bool,
     pub palettes: Vec<PaletteSpan>,
     shared_live: bool,
+    retain_joints: bool,
     /// Scene linear colour after fog and reflection resolve, before display grade and bloom.
     pub linear: TextureView,
     taa: bool,
@@ -207,8 +237,9 @@ pub struct Renderer {
     pub joints: Option<Buffer>,
     /// Live bind rows (64 bytes), absolute u32 indices, 32-byte page records.
     pub skin: Option<Buffer>,
+    skin_mask: Option<Buffer>, mask_supplied: bool,
     pub skin_indices: Option<Buffer>,
-    /// The rays' triangle list, same size and layout: the host writes it whenever it writes `skin_indices`.
+    /// Optional index data for a locally built BLAS. Shared scenes supply their own acceleration structure.
     pub ray_indices: Option<Buffer>,
     pub pages: Buffer,
     /// 512 square RGBA8 sRGB, eight mips. Only write caller-reserved layers.
@@ -216,6 +247,8 @@ pub struct Renderer {
     /// [P88 MEMORY] The material library: the other passes of the level read this same picture.
     pub library: TextureView,
     pub live_end: [u32; 2],
+    cast_runs: Vec<std::ops::Range<u32>>,
+    cast_closed: bool,
     fade_enabled: bool,
     fade_count: u32,
     faded_indices: u32,
@@ -296,6 +329,12 @@ impl Renderer {
         style <= 47 && self.set_page_flags(slot, 0x1080 | (style << 16))
     }
 
+    /// Keep the palette after this record. The caller clears vacated rows.
+    pub fn retain_cast_rows(&mut self, retain: bool) -> bool {
+        self.retain_joints = self.shared_live && retain;
+        self.retain_joints
+    }
+
     /// Set exclusive endpoints, including hero geometry. Shared mode only.
     /// Must be set before record. Limits persist until changed.
     pub fn set_live_counts(&mut self, vertex_end: u32, index_end: u32) -> bool {
@@ -307,6 +346,7 @@ impl Renderer {
         {
             return false;
         }
+        self.cast_runs.clear();
         self.fade_count=0;
         self.faded_indices=0;
         self.live_end = [vertex_end, index_end];
@@ -323,12 +363,16 @@ impl Renderer {
     }
     /// The page has holes: a live body draws nothing there (visibility.wgsl `moving_cut`). After the flags were set.
     pub fn set_page_holes(&mut self, slot: u32) {
+        self.cast_runs.clear();
         if let Some(p) = self.params.get_mut(72 + slot as usize).filter(|_| slot < 2048) { *p = f32::from_bits(p.to_bits() | 0x0400_0000); }
     }
     /// Allow a host-reserved page to take the skinned branch (bit 7).
     pub fn set_page_flags(&mut self, slot: u32, flags: u32) -> bool {
         if slot >= 2048 || slot as u64 * 32 >= self.pages.size() {
             return false;
+        }
+        if flags&0x0400_0000!=0 || (self.cast_closed && !cast_solid::closed::accepts(flags)) {
+            self.cast_runs.clear();
         }
         self.params[72 + slot as usize] = f32::from_bits(flags);
         true
@@ -507,12 +551,15 @@ impl Renderer {
 
     pub fn record_capture(&mut self, q: &Queue, e: &mut CommandEncoder, c: Camera,
         queries: Option<(&QuerySet, u32)>, capture: Option<&Capture32>) {
+        if let Some(stats)=self.inventory.as_mut(){stats.sample(c,self.detail,extent::w());}
         let p = self.previous.unwrap_or(c);
         let a = &mut self.params;
         // The last entry is tagged iff the pending list has a strip tail. Bins and
         // uniform layout are unchanged. Only the area shader reads counts above 64.
         let has_strips = self.flashes.last().is_some_and(|s| s.intensity < 0.);
-        flashes::bin(c,&mut self.flashes,&mut a[..flashes::WORDS]);
+        let plain = self.ordered.as_ref().is_none_or(|o|!o.has_pool());
+        if !plain && let Some(s)=self.pool_frame.as_mut(){s.keep(&self.flashes);}
+        flashes::record(c,&mut self.flashes,&mut a[..flashes::WORDS],plain || self.pool_frame.is_some());
         let has_shapes = !self.emitters.is_empty();
         emitter::write(a,&mut self.emitters);
         if has_strips { a[2127] += MAX_DYNAMIC_LIGHTS as f32; }
@@ -562,6 +609,10 @@ impl Renderer {
         a[2122] = if self.linear_aa { 1. } else { 0. };
         a[15] = if self.taa || self.linear_aa { 1. } else { 0. };
         q.write_buffer(&self.frame, 0, bytemuck::cast_slice(a));
+        if self.ordered.is_some() && let Some(s)=self.pool_frame.as_mut(){s.write(q,c,a);}
+        if let Some(mask)=&self.skin_mask && !std::mem::take(&mut self.mask_supplied) {
+            e.clear_buffer(mask, 0, None);
+        }
         self.faded_indices=(self.encode)(
             e, queries,
             self.index,
@@ -569,7 +620,7 @@ impl Renderer {
             self.linear_aa,
             self.ordered.as_ref(),
             self.extended_timing,
-            self.live_end,self.fade_count,
+            self.live_end,self.fade_count,&self.cast_runs,
             self.metal_any(),
             has_shapes,
             !self.opaque_slots.is_empty() && self.opaque_slots.iter().all(|&s| {
@@ -577,7 +628,7 @@ impl Renderer {
             }),
             !skip || c.occlusion, &self.distant, capture,
         );
-        if self.shared_live {
+        if self.shared_live && !std::mem::take(&mut self.retain_joints) {
             e.clear_buffer(self.joints.as_ref().unwrap(), 0, None);
         }
         self.previous = Some(c);
@@ -625,14 +676,16 @@ impl Renderer {
         let grouped = data.remove("grouped_relief").is_some();
         let shapes = data.remove("emissive_shapes").is_some();
         // Match the untouched room signature before response::light_data installs its pointer.
+        let signature = room.get("lights.bin").and_then(|b| b.get(1038*16..1039*16));
         let l01 = std::env::var("RAC_L01").as_deref()==Ok("1")
-            && room.get("lights.bin").and_then(|b| b.get(1038*16..1039*16))
-                == Some(bytemuck::cast_slice::<f32,u8>(&[7.,234.,1.,88.]));
+            && signature == Some(bytemuck::cast_slice::<f32,u8>(&[7.,234.,1.,88.]));
+        let no_hall = programs::hall::enabled() && signature.is_some_and(programs::hall::absent);
         let scenery_level = data.remove("studio_scenery").and_then(|v|v.first().copied());
         let raster = mesh.is_some() && scenery_level.is_some();let light_id=data.remove("lighting_scene").and_then(|v|v.first().copied());
         let physical_shapes = shapes;
         let split_contact = near_shadow::enabled() && std::env::var_os("RAC_E28_TAP").is_none();
-        let recipe = programs::Recipe {grouped, physical_shapes, l01, split_contact, scenery_level, raster, light_id};
+        let facade_only = data.remove("facade_only").is_some() && scenery_level.is_some() && !raster;
+        let recipe = programs::Recipe {grouped, physical_shapes, l01, no_hall, split_contact, scenery_level, raster, light_id, facade_only};
         let module = |text,shapes| recipe.module(d,text,shapes);
         let source = |text| module(text, shapes);
         let raster_culling = data.remove("raster_culling").is_some();
@@ -652,16 +705,7 @@ impl Renderer {
         // and specular work on empty frames. Never use a previous frame's count.
         let empty_light = shapes.then(|| module(light_code, false));
         let skin = source(include_str!("../skin.wgsl"));
-        let joint_count = if actors {
-            bytemuck::cast_slice::<u8, u32>(&data["skin_count"])[2]
-        } else {
-            0
-        };
-        let palettes = if actors && data.contains_key("palettes") {
-            spans(&data["palettes"], joint_count)
-        } else {
-            Vec::new()
-        };
+        let (joint_count, palettes) = scene_palettes(&data, actors);
         let mut counts: Vec<u32> = bytemuck::cast_slice(&data["counts"]).to_vec();
         if actors {
             let sc: Vec<u32> = bytemuck::cast_slice(&data["skin_count"]).to_vec();
@@ -676,6 +720,7 @@ impl Renderer {
             data.get_mut("pages").unwrap().append(&mut bytes);
         }
         response::adapt(&mut data, actors);
+        let inventory=scene_lists::Inventory::new(&data);
         let borders=seams::buffer(d, q, &data);
         let world_response=world_roles.is_some();
         if let Some(roles) = world_roles { world::adapt(&mut data, roles); } page_relief::tickets(&mut data);lava_page::mark(&mut data,light_id);
@@ -704,14 +749,16 @@ impl Renderer {
         &views, &sampler, &distant.inside.ids, raster_culling, opaque_depth, nb, shared, &owned,gf.as_ref(),
         );
         let (
-        bank1, bind_handle, index_handle, joint_handle, dynamic, child,
+        bank1, bind_handle, index_handle, joint_handle, dynamic, child, skin_mask,
         ) = Self::actor_pipelines(
         d, &data, &room, &views, actors, shared, joint_count, &skin, &vis, &frame, &mut owned, (&pages, &sampler),
         );
         let shadow_map=shadow_map::create(d);
         let counters = cnt.clone();
         let fade_enabled=fade_requested && dynamic.is_some();
-        let ray_list=dynamic.as_ref().map(|m|m.8.clone());
+        // Match the actual pipeline, including after a test order changes its tune.
+        let cast_closed=dynamic.as_ref().is_some_and(|mesh|mesh.5.closed);
+        let ray_list=dynamic.as_ref().and_then(|m|m.8.clone());
         // The room's plant pages are read again for a new size, so only they are kept.
         let reach=reach::Reach::read(&room["lights.bin"]); let room: Data = room.into_iter().filter(|(k,_)|k.starts_with("veg.") || k=="open_sea").collect();
         let world=shared.or(owned.as_ref()).unwrap().clone();
@@ -719,6 +766,8 @@ impl Renderer {
         let (vertices,indices)=(geo.clone(),ix.clone());
         let (lamps_out,film_out,frame_out,pages_kept,diag_out,shadow_out)=
             (lamps.clone(),film.clone(),frame.clone(),pages.clone(),diag.clone(),shadow_map.clone());
+        let pool_frame=flashes::Pool::new(d,cam.len());
+        let pool_buffer=pool_frame.as_ref().map(flashes::Pool::buffer);
         let remake: Remake = Box::new(move |d: &Device, q: &Queue| {
         let t=Self::targets(d);
         let Targets { depth, gb, sun, resolved, radiance, spec, haze, linear, grade, history, output: _, out, velocity }=t.clone();
@@ -731,9 +780,13 @@ impl Renderer {
         ) = Self::lighting_passes(
         d, q, &room, tlas, &light, &empty_light, &post, &depth, &gb, &lamps, &sun, &radiance, &volume, &sampler, pages,
         &views, &mask, &classes, &clusters, &coverage, &resolved, &library, area_lighting, &diag, &spec, &attrs, &haze,
-        &grade, &linear, &film, &history, &out, &velocity, frame, scenery_level.is_some(), light_id, raster, split_contact, shadow_map.as_ref(), charts, &borders,
+        &grade, &linear, &film, &history, &out, &velocity, frame, pool_buffer.as_ref().unwrap_or(frame), scenery_level.is_some(), light_id, raster, split_contact, shadow_map.as_ref(), charts, &borders, fade_enabled,
         );
-        let fade=fade_enabled.then(||fade::Layer::new(d,&spec,&gb,frame));
+        let fade=fade_enabled.then(|| {
+            let partial=(greenery.is_none() && fade_sun::enabled(raster,split_contact))
+                .then(||fade_sun::job(d,&light,frame,&depth,&gb,&lamps,tlas,&sun));
+            fade::Layer::new(d,&spec,&gb,frame,partial,&hero_shade)
+        });
         let batch=scenery_level.map(|_|set::Batch::new(d,mesh.clone().filter(|_|raster),frame,&spec));
         let encode = Self::frame_encoder(
         early.clone(), solid.clone(), dynamic.clone(), child.clone(), owned.clone(), split_raster.clone(), gb, velocity, depth,
@@ -745,12 +798,13 @@ impl Renderer {
         });
         let (t,encode)=remake(d,q);
         Self {
-            shadow_map:shadow_out,distant,linear: t.linear, taa: shared.is_none(), linear_aa: false, moved_history: false, instances, batches, vertices, indices, ordered: None,
+            inventory,shadow_map:shadow_out,distant,linear: t.linear, taa: shared.is_none(), linear_aa: false, moved_history: false, instances, batches, vertices, indices, ordered: None,
             extended_timing: false, clip: None, colour: t.output, depth: t.depth,attributes:t.gb, motion: t.velocity, remake, made: extent::get(), detail: 1.,
-            counters, coverage:gf, joints: joint_handle, skin: bind_handle, skin_indices: index_handle, ray_indices: ray_list, pages: page_handle,
+            counters, coverage:gf, joints: joint_handle, skin: bind_handle, skin_mask, mask_supplied:false, skin_indices: index_handle, ray_indices: ray_list, pages: page_handle,
             bank1,library:library_out,
-            fade_enabled,fade_count:0,faded_indices:0,live_end: [u32::MAX; 2],diag:diag_out,diag_lamps:lamps_out,diag_film:film_out, palettes,
-            shared_live: actors && shared.is_some(), frame:frame_out, params: cam, l01, opaque_slots, reach,
+            cast_runs:Vec::new(),cast_closed,fade_enabled,fade_count:0,faded_indices:0,live_end: [u32::MAX; 2],diag:diag_out,diag_lamps:lamps_out,diag_film:film_out, palettes,
+            shared_live: actors && shared.is_some(), frame:frame_out, pool_frame, params: cam, l01, opaque_slots, reach,
+            retain_joints: false,
             flashes:Vec::with_capacity(MAX_DYNAMIC_LIGHTS),
             emitters:Vec::new(),
             area_lighting, world_response, previous: None, index: 0, encode,
@@ -801,7 +855,11 @@ impl Renderer {
         cam.resize(flashes::WORDS+metal::WORDS+if shapes {emitter::WORDS} else {0},0.);
         if l01 { cam.resize(cam.len()+112,0.); }
         let frame = alloc(&d, cam.len() as u64 * 4, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
-        let clusters = storage("clusters");
+        let clusters = match lamp_cells::shorten(blob("clusters"),room_data("lights.bin"),&mut cam[48],d.limits().max_storage_buffer_binding_size as usize/4) {
+            Some(data)=>d.create_buffer_init(&util::BufferInitDescriptor {label: Some("clusters"),
+                contents: bytemuck::cast_slice(&data),usage:ss}),
+            None=>storage("clusters"),
+        };
         let pages = buffer(d, "pages", ss | BufferUsages::COPY_SRC | BufferUsages::COPY_DST);
         let page_handle = pages.clone();
         let classes = storage("classes");
@@ -1077,7 +1135,7 @@ impl Renderer {
         );
         let split_raster = (raster_culling && nb <= 65535).then(|| {
             let module = source(programs::SPLIT);
-            let prefix = alloc(d, 4, ss | BufferUsages::INDIRECT);
+            let prefix = alloc(d, crate::raster::paired::prefix_bytes((live.size()/4) as u32), ss | BufferUsages::INDIRECT);
             let bounds = raster::boxes(d, &data);
             let split = cp(d, &module, "split_opaque", vec![
                 (6, buf(&args)), (7, buf(&cnt)), (17, buf(&prefix)),
@@ -1115,115 +1173,6 @@ impl Renderer {
         )
     }
 
-    fn actor_pipelines(
-        d: &Device, data: &Data, room: &Data, views: &Vec<TextureView>, actors: bool, shared: Option<&Tlas>,
-        joint_count: u32, skin: &ShaderModule, vis: &ShaderModule, frame: &Buffer, owned: &mut Option<Tlas>, (pages, sampler): (&Buffer, &Sampler),
-    ) -> (
-        Texture, Option<Buffer>, Option<Buffer>, Option<Buffer>, Option<MovingMesh>, Option<ChildMesh>,
-    ) {
-        let ss = BufferUsages::STORAGE;
-        let blob = |name: &str| data[name].as_slice();
-        let buffer = |d: &Device, name: &str, usage| {
-            d.create_buffer_init(&util::BufferInitDescriptor {
-                label: Some(name),
-                contents: blob(name),
-                usage,
-            })
-        };
-        let init = |bytes: &[u8], usage| {
-            d.create_buffer_init(&util::BufferInitDescriptor {
-                label: None,
-                contents: bytes,
-                usage,
-            })
-        };
-        let update_mode = AccelerationStructureUpdateMode::Build;
-        let u = || frame.as_entire_binding();
-        let buf = Buffer::as_entire_binding;
-        let bank1 = views[1].texture().clone();
-        let mut bind_handle = None;
-        let mut index_handle = None;
-        let mut joint_handle = None;
-        let dynamic = if actors {
-            let input = buffer(d, "skin", ss | BufferUsages::COPY_SRC | BufferUsages::COPY_DST);
-            bind_handle = Some(input.clone());
-            let joints = if shared.is_some() {
-                alloc(d, 80 * joint_count as u64, ss | BufferUsages::COPY_SRC | BufferUsages::COPY_DST)
-            } else {
-                buffer(d, "joints", ss | BufferUsages::COPY_SRC | BufferUsages::COPY_DST)
-            };
-            joint_handle = Some(joints.clone());
-            let iv = buffer(
-                d,
-                "skin_indices",
-                BufferUsages::INDEX | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-            );
-            index_handle = Some(iv.clone());
-            let rays = buffer(d, "skin_indices", BufferUsages::BLAS_INPUT | BufferUsages::COPY_DST);
-            let nv = (input.size() / 64) as u32;
-            let count = (iv.size() / 4) as u32;
-            let posed = alloc(d, nv as u64 * 32, BufferUsages::VERTEX | ss | BufferUsages::BLAS_INPUT);
-            let last = alloc(d, nv as u64 * 16, ss);
-            let skinning = cp(
-                d,
-                &skin,
-                "skin",
-                vec![
-                    (0, u()), (1, buf(&input)), (2, buf(&joints)), (3, buf(&posed)), (4, buf(&last)),
-                ],
-            );
-            let raster = rp(d, &vis, "moving", "moving_cut", false, vec![(0, u()), (15, buf(&last)), (10, buf(pages)),
-                (12, BindingResource::TextureView(&views[1])), (14, BindingResource::Sampler(sampler))]);
-            let descriptor = BlasTriangleGeometrySizeDescriptor {
-                vertex_format: VertexFormat::Float32x3,
-                vertex_count: nv,
-                index_format: Some(IndexFormat::Uint32),
-                index_count: Some(count),
-                flags: AccelerationStructureGeometryFlags::OPAQUE,
-            };
-            let obj = owned.as_mut().map(|tlas| {
-                let obj = d.create_blas(
-                    &CreateBlasDescriptor {
-                        label: Some("animated"),
-                        flags: AccelerationStructureFlags::PREFER_FAST_BUILD,
-                        update_mode,
-                    },
-                    BlasGeometrySizeDescriptors::Triangles {
-                        descriptors: vec![descriptor.clone()],
-                    },
-                );
-                tlas[1] = Some(TlasInstance::new(
-                    &obj,
-                    [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
-                    1,
-                    2,
-                ));
-                obj
-            });
-            Some((obj, descriptor, posed, iv, skinning, raster, nv, count, rays))
-        } else {
-            None
-        };
-        // A rigid child can share a parent palette without sharing its lifetime
-        // with the host's variable-length moving draw buffer.
-        let child = joint_handle.as_ref().and_then(|joints| {
-            if room.contains_key("host_children") {return None;}
-            let (bind, index, end) = response::attachment(&data)?;
-            let input = init(&bind, ss);
-            let iv = init(index, BufferUsages::INDEX);
-            let n = (bind.len()/64) as u32;
-            let posed = alloc(d, n as u64*32, BufferUsages::VERTEX | ss);
-            let last = alloc(d, n as u64*16, ss);
-            let sk = cp(d,&skin,"skin",vec![(0,u()),(1,buf(&input)),(2,buf(joints)),
-                                           (3,buf(&posed)),(4,buf(&last))]);
-            let draw = rp(d,&vis,"moving","moving_solid",false,vec![(0,u()),(15,buf(&last))]);
-            Some((sk,draw,posed,iv,n,(index.len()/4) as u32,end))
-        });
-        (
-        bank1, bind_handle, index_handle, joint_handle, dynamic, child,
-        )
-    }
-
     fn lighting_passes(
         d: &Device, q: &Queue, room: &Data, tlas: &Tlas, light: &ShaderModule, empty_light: &Option<ShaderModule>,
         post: &ShaderModule, depth: &TextureView, gb: &TextureView, lamps: &Buffer, sun: &TextureView,
@@ -1231,10 +1180,10 @@ impl Renderer {
         mask: &TextureView, classes: &Buffer, clusters: &Buffer, coverage: &TextureView, resolved: &TextureView,
         library: &TextureView, area_lighting: bool, diag: &Option<Buffer>, spec: &TextureView, attrs: &Buffer,
         haze: &TextureView, grade: &TextureView, linear: &TextureView, film: &Buffer, history: &[TextureView; 2],
-        out: &TextureView, velocity: &TextureView, frame: &Buffer, scenery_enabled:bool, light_id:Option<u8>, raster:bool, split_contact:bool, shadow:Option<&Buffer>, charts:Option<(&TextureView,&Sampler)>, borders:&Buffer,
+        out: &TextureView, velocity: &TextureView, frame: &Buffer, ordered_frame:&Buffer, scenery_enabled:bool, light_id:Option<u8>, raster:bool, split_contact:bool, shadow:Option<&Buffer>, charts:Option<(&TextureView,&Sampler)>, borders:&Buffer, fade_enabled:bool,
     ) -> (
-        ComputeJob, ComputeJob, ComputeJob, Option<[lamp_queue::Dispatch; 2]>, lamp_queue::Dispatch, lamp_queue::Dispatch, ComputeJob, ComputeJob,
-        ComputeJob, ComputeJob, [ComputeJob; 2], [ComputeJob; 2], Option<lush::Lush>, ordered::Composite,
+        ComputeJob, actor_pass::Light, actor_pass::Light, Option<[lamp_queue::Dispatch; 2]>, lamp_queue::Dispatch, lamp_queue::Dispatch, ComputeJob, ComputeJob,
+        ComputeJob, programs::linear::Jobs, [ComputeJob; 2], [ComputeJob; 2], Option<lush::Lush>, ordered::Composite,
     ) {
         let tex = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC;
         use TextureFormat as F;
@@ -1258,7 +1207,7 @@ impl Renderer {
         if let Some(view)=&near {b.push((26,V(view)));} if !area_lighting && let Some(buf28)=&diag{b.push((55,buf(buf28)));}
         if let Some(map)=shadow {b.push((32,buf(map)));}
         let (hero_shade,hero_metal,empty_shade,shade_metal,shade) =
-            lamp_queue::create(d,light,empty_light,tlas,b,light_id);
+            lamp_queue::create(d,light,empty_light,tlas,b,light_id,(fade_enabled && !raster).then_some(spec));
         let mut b = base();
         b.extend([
             (4, tlas.as_binding()), (16, V(&radiance)), (17, V(&spec)), (24, V(&resolved)), (18, buf(&attrs)),
@@ -1276,14 +1225,12 @@ impl Renderer {
         );
         let bloom = layer(quarter().0, quarter().1, F::Rgba16Float);
         let bright = cp(&d, &post, "bright", vec![(0, u()), (2, V(&radiance)), (5, S(&sampler)), (12, V(&bloom))]);
-        let resolve = cp(
-            &d,
-            &post,
-            "resolve",
+        let resolve = programs::linear::Jobs::new(
+            d,post,
             vec![
                 (0, u()), (1, V(&depth)), (2, V(&radiance)), (3, V(&spec)), (4, V(&haze)), (5, S(&sampler)),
                 (6, V(&grade)), (11, V(&gb)), (13, V(&bloom)), (15, V(&linear)), (16, buf(&film)), (17, buf(&lamps)),
-            ],
+            ],raster,
         );
         let aa = [0, 1].map(|i| {
             cp(
@@ -1310,7 +1257,7 @@ impl Renderer {
         });
 
         let greenery = lush::Lush::new(d,q,&room,&frame,&sun,&sampler,&lamps);
-        let composite = ordered::Composite::new(d, &frame, &depth, &lamps, tlas, &attrs, &library, &sampler, &views[1], room.contains_key("open_sea"), charts);
+        let composite = ordered::Composite::new(d, ordered_frame, &depth, &lamps, tlas, &attrs, &library, &sampler, &views[1], room.contains_key("open_sea"), charts);
         (
         trace, hero_shade, hero_metal, empty_shade, shade_metal, shade, refl, fog, bright, resolve, aa, linear_aa_pass,
         greenery, composite,
@@ -1323,9 +1270,9 @@ impl Renderer {
         geo: Buffer, ix: Buffer, args: Buffer, nb: u32, leaves: DrawJob, cnt: Buffer, tally: Buffer, cull: ComputeJob,
         ni: u32, compact: ComputeJob, fine: ComputeJob, coarse: ComputeJob, trace: ComputeJob,
         empty_shade: Option<[lamp_queue::Dispatch; 2]>, shade_metal: lamp_queue::Dispatch, shade: lamp_queue::Dispatch, actors: bool,
-        hero_metal: ComputeJob, hero_shade: ComputeJob, refl: ComputeJob, fog: ComputeJob, radiance: TextureView,
+        hero_metal: actor_pass::Light, hero_shade: actor_pass::Light, refl: ComputeJob, fog: ComputeJob, radiance: TextureView,
         history: [TextureView; 2], greenery: Option<lush::Lush>, composite: ordered::Composite, bright: ComputeJob,
-        resolve: ComputeJob, aa: [ComputeJob; 2], linear_aa_pass: [ComputeJob; 2], linear: TextureView, grade: TextureView, batch:Option<set::Batch>, fade:Option<fade::Layer>,
+        resolve: programs::linear::Jobs, aa: [ComputeJob; 2], linear_aa_pass: [ComputeJob; 2], linear: TextureView, grade: TextureView, batch:Option<set::Batch>, fade:Option<fade::Layer>,
     ) -> Encode {
         Box::new(
             move |e: &mut CommandEncoder,
@@ -1335,7 +1282,7 @@ impl Renderer {
                   linear_aa: bool,
                   orders: Option<&Ordered>,
                   extended: bool,
-                  live_end: [u32; 2], fade_count:u32,
+                  live_end: [u32; 2], fade_count:u32, cast_runs:&[std::ops::Range<u32>],
                   metal: bool,
                   has_shapes: bool,
                   use_early: bool, make_hiz: bool, distant:&Distant, capture: Option<&Capture32>| {
@@ -1357,28 +1304,13 @@ impl Renderer {
                         }
                     }
                     mark(e, 1);
-                if let Some((Some(obj), desc, posed, _, _, _, _, _, rays)) = &dynamic {
-                    let entry = BlasBuildEntry {
-                        blas: obj,
-                        geometry: BlasGeometries::TriangleGeometries(vec![BlasTriangleGeometry {
-                            size: desc,
-                            vertex_buffer: posed,
-                            first_vertex: 0,
-                            vertex_stride: 32,
-                            index_buffer: Some(rays),
-                            first_index: Some(0),
-                            transform_buffer: None,
-                            transform_buffer_offset: None,
-                        }]),
-                    };
-                    e.build_acceleration_structures([&entry], [owned.as_ref().unwrap()]);
-                }
+                Self::record_owned_mesh(e,&dynamic,&owned);
                 mark(e, 2);
                 let mut faded=0;
                 let base=[live_end[0],live_end[1]-fade_count];
                 let render = |e: &mut CommandEncoder, first: Option<&Buffer>| {
                     Self::visibility_pass(e,first,split_raster.is_some(),&gb,&velocity,&depth,&geo,&ix,&args,
-                        nb,solid,&leaves,&cnt,timing,&dynamic,&child,base,distant);
+                        nb,solid,&leaves,&cnt,timing,&dynamic,&child,base,distant,cast_runs);
                 };
                 e.clear_buffer(&tally, 0, None);
                 e.clear_buffer(&cnt, 0, None);
@@ -1408,12 +1340,12 @@ impl Renderer {
                 world_light.draw(e);
                 mark(e, 10);
                 if actors {
-                    let actor=if metal { &hero_metal } else { &hero_shade };
-                    compute(e,actor,groups(8).0, groups(8).1);
+                    let actor=(if metal { &hero_metal } else { &hero_shade }).for_frame(has_shapes);
+                    actor.dispatch(e,groups(8).0, groups(8).1);
                     if fade_count>0 {
                         let section=base[1]..live_end[1];
                         faded=fade.as_ref().unwrap().draw(e,dynamic.as_ref().unwrap(),section,
-                            &gb,&velocity,&depth,&radiance,&trace,actor);
+                            &gb,&velocity,&depth,&radiance,&trace,actor,cast_runs);
                     }
                 }
                 mark(e, 11);
@@ -1453,7 +1385,7 @@ impl Renderer {
                     compute(e, &bright, groups(32).0, groups(32).1);
                 }
                 mark(e, 14 + offset);
-                compute(e, &resolve, groups(8).0, groups(8).1);
+                resolve.record(e,linear_aa && !taa && capture.is_none());
                 mark(e, 15 + offset);
                 if taa {
                     compute(e, &aa[index], groups(8).0, groups(8).1);
@@ -1473,34 +1405,5 @@ impl Renderer {
             },
         )
     }
-}
-
-/// Numeric skin word 7 on picture pages. Split UV seams before packing.
-/// Base UVs stay in words 8 and 9. Use the base page gain for pigment tint.
-pub fn actor_picture_uv(uv: [f32; 2]) -> Option<f32> {
-    if !uv.iter().all(|x| (0.0..=1.0).contains(x)) { return None; }
-    let [u,v] = uv.map(|x| (x*4095.0).round() as u32);
-    Some((1 + u + (v << 12)) as f32)
-}
-
-impl Renderer {
-    /// Link36 subject lighting on a dedicated wardrobe page. No global lighting change.
-    pub fn set_subject_page(&mut self, slot: u32, style: u32) -> bool {
-        (1..=30).contains(&style) && self.set_page_flags(slot, 0x401080 | (style << 16))
-    }
-
-    /// Base descriptor info.w = -(first+1). The next three reserved descriptors
-    /// start at first. They must be private to this material or identically animated.
-    pub fn set_picture_page(&mut self, slot: u32, first: u32) -> bool {
-        if first > 2045 || (first..=first+2).contains(&slot)
-            || (first as u64 + 3)*32 > self.pages.size() { return false; }
-        self.set_page_flags(slot, 0x301080)
-    }
-}
-
-/// A terminal is eligible only when every required picture is resident and
-/// ordered draws remain covered. The old conservative predicate is unchanged.
-pub fn actor_requires_host_with_picture(source: u64, ready: bool) -> bool {
-    actor_requires_host(source) && !(ready && source == 0xe38c_2629_5d0e_7905)
 }
 

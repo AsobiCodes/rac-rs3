@@ -423,7 +423,8 @@ impl SpuVoices {
     }
 
     /// cid 13 -> init 0x14a38: mode 1 splits the voices (all groups {0x18, 0x2f}, group 1 {0, 0x17}), any other mode
-    /// gives every group all 48 voices.
+    /// gives every group all 48 voices. (corrected 2026-10-13: the note said mode 1 sets {0x18, 0x2f} for all groups;
+    /// the code leaves group 1 at {0, 0x17}.)
     pub fn set_voice_mode(&mut self, mode: i32) {
         if mode == 1 {
             self.ranges = [(0x18, 0x2f); 8];

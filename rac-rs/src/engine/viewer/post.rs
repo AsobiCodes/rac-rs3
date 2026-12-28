@@ -24,7 +24,10 @@
 
 use super::*;
 mod lattice;
+mod pair;
+mod paired_blur;
 mod liquid_backdrops;
+mod shore_visible; mod anchor; mod glare;
 
 #[path = "post_gi_cs.rs"]
 mod gi_cs;
@@ -506,7 +509,10 @@ fn lash_receiver(pc: vec3f, n: vec3f, base: vec3f, detail: f32, actor: f32) -> v
 	}
 	let floor_like = smoothstep(0.62,0.91,abs(n.z))*(1.0-actor);
 	let edge = 1.0-clamp(dot(eye,n),0.0,1.0);
-	let cool = 1.0-smoothstep(0.025,0.25,base.r-base.b);
+	// The cold palette protects warm floors and attenuates red. Apply
+	// the red lamp to all floors and take its tint from blue instead.
+	let red_lamp = p.lash[0].r > max(p.lash[0].g,p.lash[0].b);
+	let cool = select(1.0-smoothstep(0.025,0.25,base.r-base.b),1.0,red_lamp);
 	let texture_gain = clamp(0.65+detail*0.35+0.5*(dot(base,vec3f(0.33333))-0.14),0.4,1.0);
 	let surface = mix(0.44,1.0,floor_like)*mix(1.0,cool,floor_like);
 	let pool = 1.2156*(0.133*foot+0.011*rim)*surface*texture_gain;
@@ -514,7 +520,8 @@ fn lash_receiver(pc: vec3f, n: vec3f, base: vec3f, detail: f32, actor: f32) -> v
 	let glossy = sheen*(0.23+1.36*texture_gain)*p.lash[2].w*mix(cool,1.0,actor);
 	let tint = 1.0-exp(-0.27*foot*surface-0.36*bevel);
 	let added = p.lash[0].rgb*pool+p.lash[1].rgb*bevel+p.lash[2].rgb*glossy;
-	return (added-vec3f(base.r*tint,0.0,0.0))*min(1.0,p.lash[0].w)
+	let absorbed = select(vec3f(base.r*tint,0.0,0.0),vec3f(0.0,0.0,base.b*tint),red_lamp);
+	return (added-absorbed)*min(1.0,p.lash[0].w)
 		+ added*max(0.0,p.lash[0].w-1.0);
 }
 
@@ -680,7 +687,7 @@ pub(in crate::viewer) fn graded_post_shader() -> String {
 	let end = start + POST_SHADER[start..].find(COMP_RETURN).expect("fs_comp's return") + COMP_RETURN.len();
 	let comp = POST_SHADER[start..end].replacen("fn fs_comp(", "fn fs_comp_grade(", 1).replacen(COMP_RETURN, COMP_RETURN_GRADED, 1);
 	let base = POST_SHADER.replacen("gi3: vec4<f32>, lash: array<vec4<f32>, 128> };", "gi3: vec4<f32>, lash: array<vec4<f32>, 128>, pgrade: vec4<f32> };", 1);
-	format!("{base}\n{}\n{comp}", super::picture_adjust::CURVE_WGSL)
+	pair::shader(format!("{base}\n{}\n{comp}", super::picture_adjust::CURVE_WGSL))
 }
 
 #[repr(C)]
@@ -819,6 +826,7 @@ const LEVELS: usize = 5;
 pub(super) const FOG_COVER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 struct Targets {
+	g_glare: Option<wgpu::BindGroup>,
 	size: (u32, u32),
 	/// Tells these targets from earlier ones (waterfx.rs binds `scene` and `lin`).
 	generation: u64,
@@ -857,6 +865,7 @@ struct GiTargets {
 	gi: [wgpu::TextureView; 2],
 	g_src: wgpu::BindGroup,
 	g_gi: wgpu::BindGroup,
+	g_paired: Option<[wgpu::BindGroup;2]>,
 	g_blur: [wgpu::BindGroup; 2],
 	g_comp: wgpu::BindGroup,
 	/// The composite's group with the water pass's position target and pre-water scene copy (`bind_water`), and those two.
@@ -881,7 +890,9 @@ struct Views<'a> {
 }
 
 pub(super) struct Post {
+	glare: Option<glare::Mask>,
 	shores: Option<liquid_backdrops::Shores>,
+	known_shore_film: Option<[u8;32]>, film_anchor: bool,
 	lattice: Option<wgpu::Buffer>,
 	layout: wgpu::BindGroupLayout,
 	/// Uniform buffers: the shared one and the blur's second axis.
@@ -903,6 +914,7 @@ pub(super) struct Post {
 	p_gsrc: wgpu::RenderPipeline,
 	p_gi: wgpu::RenderPipeline,
 	p_giblur: wgpu::RenderPipeline,
+	p_paired: Option<wgpu::RenderPipeline>,
 	/// [PC] build 118 C7: the gather with packed geometry (post_gi_cs.rs; None = `RAC_C7=0`, `fs_gi`).
 	gi_cs: Option<gi_cs::Pipes>,
 	/// A 1x1 placeholder for bindings a pass does not read.
@@ -934,7 +946,11 @@ impl Post {
 
 	pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Post {
 		let lattice = lattice::make(device);
-		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("post", lattice::shader(super::studio::post_source(POST_SHADER.to_owned()), lattice.is_some()).into())) });
+		let (ordinary,film_anchor,known_shore_film)=anchor::ordinary();
+		let (ordinary,paired)=paired_blur::shader(ordinary);
+		let glare = glare::Mask::new(device, &ordinary);
+		let ordinary = glare::source(ordinary, &glare);
+        let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("post", lattice::shader(ordinary, lattice.is_some()).into())) });
 		let tex = |binding: u32, sample_type: wgpu::TextureSampleType, multisampled: bool| wgpu::BindGroupLayoutEntry {
 			binding,
 			visibility: wgpu::ShaderStages::FRAGMENT,
@@ -942,7 +958,7 @@ impl Post {
 			count: None,
 		};
 		let float = wgpu::TextureSampleType::Float { filterable: true };
-		let base_entries = [
+		let mut base_entries = [
 				wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
 				tex(1, float, false),
 				tex(2, wgpu::TextureSampleType::Depth, crate::viewer::scene_msaa::msaa() > 1),
@@ -958,10 +974,12 @@ impl Post {
 				tex(12, float, false),
 				tex(13, wgpu::TextureSampleType::Float { filterable: false }, false),
 		];
+		anchor::visibility(&mut base_entries,film_anchor);
 		let mut expanded;
-		let entries = if lattice.is_some() {
+		let entries = if lattice.is_some() || glare.is_some() {
 			expanded = Vec::from(base_entries);
-			expanded.push(lattice::layout());
+			if lattice.is_some() { expanded.push(lattice::layout()); }
+			if glare.is_some() { expanded.push(glare::Mask::layout()); }
 			&expanded[..]
 		} else { &base_entries[..] };
 		let layout = crate::viewer::registry::group(&device, &wgpu::BindGroupLayoutDescriptor {
@@ -973,7 +991,7 @@ impl Post {
 			crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
 				label: Some(fs),
 				layout: Some(&pl),
-				vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+				vertex: wgpu::VertexState { module: &shader, entry_point: Some(anchor::entry(fs,film_anchor)), compilation_options: Default::default(), buffers: &[] },
 				fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: target, blend, write_mask: wgpu::ColorWrites::ALL })] }),
 				primitive: Default::default(),
 				depth_stencil: None,
@@ -985,22 +1003,7 @@ impl Post {
 		};
 		let add = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::REPLACE };
 		// [PC] Global illumination's cells: colour and normal in one pass (two targets).
-		let p_gsrc = crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
-			label: Some("fs_gsrc"),
-			layout: Some(&pl),
-			vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
-			fragment: Some(wgpu::FragmentState {
-				module: &shader,
-				entry_point: Some("fs_gsrc"),
-				compilation_options: Default::default(),
-				targets: &[Some(wgpu::ColorTargetState { format: GI_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }), Some(wgpu::ColorTargetState { format: GI_NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-			}),
-			primitive: Default::default(),
-			depth_stencil: None,
-			multisample: Default::default(),
-			multiview_mask: None,
-			cache: None,
-		});
+		let p_gsrc = paired_blur::mrt(device,&pl,&shader,"fs_gsrc",[GI_FORMAT,GI_NORMAL_FORMAT]);
 		let ubuf = |label| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: std::mem::size_of::<PostU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 		let small = |format| {
 			device
@@ -1009,7 +1012,8 @@ impl Post {
 		};
 		Post {
 			shores: None,
-			lattice,
+			known_shore_film, film_anchor,
+			glare, lattice,
 			p_lin: make("fs_lin", LIN_FORMAT, None, false),
 			p_ao: make("fs_ao", AO_FORMAT, None, false),
 			p_blur: make("fs_blur", AO_FORMAT, None, false),
@@ -1023,6 +1027,7 @@ impl Post {
 			p_gsrc,
 			p_gi: make("fs_gi", GI_FORMAT, None, false),
 			p_giblur: make("fs_giblur", GI_FORMAT, None, false),
+			p_paired: paired.then(||paired_blur::mrt(device,&pl,&shader,"fs_paired_blur",[AO_FORMAT,GI_FORMAT])),
 			gi_cs: gi_cs::Pipes::new(device, &pl),
 			layout,
 			ubuf: ubuf("post uniforms"),
@@ -1114,9 +1119,10 @@ impl Post {
 				tv(13, v.postw.unwrap_or(d)),
 		];
 		let mut expanded;
-		let entries = if let Some(buf) = &self.lattice {
+		let entries = if self.lattice.is_some() || self.glare.is_some() {
 			expanded = Vec::from(base_entries);
-			expanded.push(lattice::entry(buf));
+			if let Some(buf) = &self.lattice { expanded.push(lattice::entry(buf)); }
+			if let Some(mask) = &self.glare { expanded.push(mask.entry()); }
 			&expanded[..]
 		} else { &base_entries[..] };
 		device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1152,6 +1158,7 @@ impl Post {
 			key,
 			geo,
 			g_src: self.bind(device, &self.ubuf, t, &t.scene, Views { lin, ..Default::default() }),
+			g_paired: paired_blur::groups(self,device,t,div,&gi),
 			g_gi: self.bind(device, &self.ubuf, t, &t.scene, Views { lin, ao: Some(&src[1]), bloom: Some(&src[0]), ..Default::default() }),
 			g_blur: [self.bind(device, &self.ubuf, t, &t.scene, Views { lin, gi: Some(&gi[0]), ..Default::default() }), self.bind(device, &self.ubuf_v, t, &t.scene, Views { lin, gi: Some(&gi[1]), ..Default::default() })],
 			g_comp: self.bind(device, &self.ubuf, t, &t.scene, Views { lin, ao: Some(&t.ao[0]), bloom: Some(&t.bloom[0]), glow: Some(&t.glow), rays: Some(&t.rays[1]), gi: Some(&gi[0]), fogc: Some(&t.fogc), ..Default::default() }),
@@ -1231,6 +1238,7 @@ impl Post {
 		let group = |buf: &wgpu::Buffer, v: Views| self.bind_d(device, buf, &depth_only, &scene, v);
 		let l = Some(&lin);
 		Targets {
+			g_glare: self.glare.as_ref().map(|m| m.bind(device,&bloom[0])),
 			g_lin: group(&self.ubuf, Views::default()),
 			g_ao: group(&self.ubuf, Views { lin: l, ..Default::default() }),
 			g_blur: [group(&self.ubuf, Views { lin: l, ao: Some(&ao[0]), ..Default::default() }), group(&self.ubuf_v, Views { lin: l, ao: Some(&ao[1]), ..Default::default() })],
@@ -1263,10 +1271,11 @@ impl Post {
 	#[allow(clippy::too_many_arguments)]
 	/// `fx`: the effect lights (with `glow`). `gi_level` > 0: the global illumination after `mid` (as given to `prepare`). `far`: the
 	/// world far plane the depth was drawn with (`Gpu::world_far`).
-	pub(super) fn encode(&self, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, cam: &Camera, aspect: f32, ao_level: u8, sun_level: u8, part_level: u8, glow: bool, fx: &super::partfx::FxLights, lash: [[f32; 4]; 128], sun: Option<([f32; 2], f32)>, gi_level: u8, far: f32, studio:u32, film:bool, lamps: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, &wgpu::TextureView), mid: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, Option<&wgpu::TextureView>)) {
+	pub(super) fn encode(&self, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, cam: &Camera, aspect: f32, ao_level: u8, sun_level: u8, part_level: u8, glow: bool, fx: &super::partfx::FxLights, lash: [[f32; 4]; 128], sun: Option<([f32; 2], f32)>, gi_level: u8, far: f32, studio:u32, film:bool, mid_uses_ao:bool, lamps: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, &wgpu::TextureView), mid: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, Option<&wgpu::TextureView>)) {
 		let Some(t) = &self.t else { return };
 		let gi = self.gi_on(t, gi_level);
 		let ao = ao_level > 0;
+		let paired = self.p_paired.as_ref().zip(gi.and_then(|g|g.g_paired.as_ref())).filter(|_|ao && !mid_uses_ao);
 		let (w, h) = t.size;
 		let (hw, hh) = (w.div_ceil(2) as f32, h.div_ceil(2) as f32);
 		let (ao_taps, ao_reach) = ao_quality(ao_level);
@@ -1334,6 +1343,8 @@ impl Post {
 		run(enc, "post depth", &t.lin, &self.p_lin, &t.g_lin, over);
 		if ao {
 			run(enc, "post ao", &t.ao[0], &self.p_ao, &t.g_ao, over);
+		}
+		if ao && paired.is_none() {
 			run(enc, "post ao across", &t.ao[1], &self.p_blur, &t.g_blur[0], over);
 			run(enc, "post ao down", &t.ao[0], &self.p_blur, &t.g_blur[1], over);
 		}
@@ -1344,7 +1355,7 @@ impl Post {
 			self.fogc_dirty.set(fog_frame);
 			drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("post fog cover clear"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.fogc, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: clear, store: wgpu::StoreOp::Store } })], depth_stencil_attachment: None, timestamp_writes: crate::viewer::passtime::rw("post fog cover clear"), occlusion_query_set: None, multiview_mask: None }));
 		}
-		mid(enc, &t.scene, ao.then_some(&t.ao[0]));
+		mid(enc, &t.scene, (ao && paired.is_none()).then_some(&t.ao[0]));
 		if let Some(g) = gi {
 			// The grid's cells (colour and normal at once), the gather, its blur across and down.
 			let at = |view| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: over, store: wgpu::StoreOp::Store } });
@@ -1363,8 +1374,13 @@ impl Post {
 				}
 				_ => pass(enc, "post gi", &[at(&g.gi[0])], &self.p_gi, &g.g_gi),
 			}
-			pass(enc, "post gi across", &[at(&g.gi[1])], &self.p_giblur, &g.g_blur[0]);
-			pass(enc, "post gi down", &[at(&g.gi[0])], &self.p_giblur, &g.g_blur[1]);
+			if let Some((pipe,groups)) = paired {
+				pass(enc, "post paired across", &[at(&t.ao[1]),at(&g.gi[1])], pipe, &groups[0]);
+				pass(enc, "post paired down", &[at(&t.ao[0]),at(&g.gi[0])], pipe, &groups[1]);
+			} else {
+				pass(enc, "post gi across", &[at(&g.gi[1])], &self.p_giblur, &g.g_blur[0]);
+				pass(enc, "post gi down", &[at(&g.gi[0])], &self.p_giblur, &g.g_blur[1]);
+			}
 		}
 		run(enc, "post bright", &t.bloom[0], &self.p_bright, &t.g_bright, over);
 		lamps(enc, &t.scene, &t.bloom[0]);
@@ -1374,16 +1390,18 @@ impl Post {
 		for m in (1..LEVELS).rev() {
 			run(enc, "post bloom up", &t.bloom[m - 1], &self.p_up, &t.g_up[m - 1], wgpu::LoadOp::Load);
 		}
+		if let (Some(m), Some(bind)) = (&self.glare, &t.g_glare) { m.encode(enc, bind, t.size); }
 		if sun.is_some() {
 			run(enc, "post ray mask", &t.rays[0], &self.p_rmask, &t.g_rmask, over);
 			run(enc, "post rays", &t.rays[1], &self.p_rays, &t.g_rays, over);
 		}
 	}
 
-	/// The graded picture into every sample of the MSAA target (`msaa`), stored for the HUD pass to load (`gi_level` as for `encode`).
+	/// Keep the colour for the HUD or finish it directly in an independent upscaler slot.
+    /// Returns true only if this call wrote the full input for the current frame.
 	/// `grade` = [PC] the Brightness / Contrast curve folded in (gpu/grade_pass.rs `grade_k`; None = the plain composite).
-	pub(super) fn composite(&self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView, gi_level: u8, grade: Option<[f32; 4]>, shore: Option<&super::waterfx::WaterFx>) {
-		let Some(t) = &self.t else { return };
+	pub(super) fn composite(&self, device: &wgpu::Device, queue: &GatedQueue, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView, gi_level: u8, grade: Option<[f32; 4]>, shore: Option<&super::waterfx::WaterFx>, slot:Option<&wgpu::TextureView>) -> bool {
+		let Some(t) = &self.t else { return false };
 		let pipe = match grade.and_then(|k| self.comp_grade(device, msaa.texture().format()).map(|p| (k, p))) {
 			Some((k, p)) => {
 				let at = std::mem::offset_of!(PostU, pgrade) as u64;
@@ -1405,7 +1423,12 @@ impl Post {
 		};
 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
 			label: Some("post composite"),
-			color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: msaa, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: overwrite(), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(match slot {
+                Some(input)=>super::scene_msaa::att_into(msaa,input,true,
+                    wgpu::Operations { load:overwrite(),store:wgpu::StoreOp::Discard }),
+                None=>wgpu::RenderPassColorAttachment { view: msaa, resolve_target: None, depth_slice: None,
+                    ops: wgpu::Operations { load: overwrite(), store: wgpu::StoreOp::Store } },
+            })],
 			depth_stencil_attachment: None,
 			timestamp_writes: crate::viewer::passtime::rw("post composite"),
 			occlusion_query_set: None,
@@ -1418,29 +1441,7 @@ impl Post {
 		}
 		pass.set_bind_group(0, group, &[]);
 		pass.draw(0..3, 0..1);
-	}
-
-	/// [PC] Brightness / Contrast: the graded composite's pipeline for `format`, built on first use (pipe-guarded).
-	pub(super) fn comp_grade(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-		self.p_comp_grade
-			.get_or_init(|| {
-				crate::viewer::pipe_guard::guard(device, crate::viewer::pipe_guard::Effect::Grade, || {
-					let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("post grade"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("post_grade", lattice::shader(super::studio::post_source(graded_post_shader()), self.lattice.is_some()).into())) });
-					let pl = crate::viewer::registry::layout(&device, &wgpu::PipelineLayoutDescriptor { label: Some("post grade"), bind_group_layouts: &[Some(&self.layout)], immediate_size: 0 });
-					crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
-						label: Some("fs_comp_grade"),
-						layout: Some(&pl),
-						vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
-						fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_comp_grade"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-						primitive: Default::default(),
-						depth_stencil: None,
-						multisample: wgpu::MultisampleState { count: msaa(), ..Default::default() },
-						multiview_mask: None,
-						cache: None,
-					})
-				})
-			})
-			.as_ref()
+        slot.is_some()
 	}
 
 	/// The grid targets when global illumination runs this frame (level `gi_level`, made by `prepare` for these targets).

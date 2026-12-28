@@ -18,6 +18,7 @@ struct SoftU { p: vec4<f32>, n: vec4<f32>, l: array<vec4<f32>, 16> };
 @group(2) @binding(0) var<uniform> soft: SoftU;
 @group(2) @binding(1) var soft_depth: texture_depth_multisampled_2d;
 
+const FIRE_LIVE: bool = false;
 const SMOKE_X: f32 = 2.4;
 // Below this temperature a smoke particle is smoke; the others burn out around it.
 const TS: f32 = 0.28;
@@ -125,6 +126,10 @@ fn culled() -> VOut {
 		let g = clamp((p.a.w - 0.6 * fl) / max(p.b.w - 0.6 * fl, 0.01), 0.0, 1.0);
 		size = p.c.y * (0.9 + 2.2 * g);
 		let a = su.look2.y * su.look.y * (1.0 - smoothstep(TS - 0.1, TS, temp)) * (1.0 - smoothstep(SMOKE_FADE0, SMOKE_FADE1, life)) * p.d.w;
+		// Near only attenuates this value. Keep the final combined cutoff below.
+		if (FIRE_LIVE && a <= 0.0) {
+			return culled();
+		}
 		o.sm = vec4<f32>(vec3<f32>(SMOKE_GREY, SMOKE_GREY * 0.96, SMOKE_GREY * 0.92) + blackbody(temp) * 0.12, a);
 		o.col = vec4<f32>(0.0);
 	} else {
@@ -136,7 +141,11 @@ fn culled() -> VOut {
 		// the fresh cores reach the yellow-white end and the cooling licks go orange then red (overlapping licks take the max, so a big
 		// fire no longer reads as one flat yellow sheet).
 		let hot = select(temp, temp * sqrt(temp), lick);
-		o.col = vec4<f32>(p.d.xyz, fade * hot);
+		let heat = fade * hot;
+		if (FIRE_LIVE && heat <= 0.0) {
+			return culled();
+		}
+		o.col = vec4<f32>(p.d.xyz, heat);
 		// sm.x: the particle's own size (m) for the heat pass (a big fire's tongues and erosion scale with it); sm.w stays 0.
 		o.sm = vec4<f32>(p.c.y, 0.0, 0.0, 0.0);
 	}
@@ -157,6 +166,15 @@ fn culled() -> VOut {
 	if (o.col.w + o.sm.w <= 1.0e-4) {
 		return culled();
 	}
+	var corner = CORNER;
+	let c = corner[vi % 6u];
+	o.uv = c;
+	o.kind = kind;
+	// An upright lick supplies its own axes. Skip the moving billboard's
+	// trigonometry and streak, keeping the same corner and placement.
+	if (FIRE_LIVE && lick) {
+		return lick_vs(p, o, c, nv, size);
+	}
 	// Stretched along its motion across the view (a fast one streaks), turned by its seed while slow.
 	let v = p.b.xyz;
 	let vp = v - nv * dot(v, nv);
@@ -169,10 +187,6 @@ fn culled() -> VOut {
 	let ay = cross(nv, ax);
 	// (A level tongue's lick streaks less: its fast rise drew long vertical stripes.)
 	let streak = select(min(sp * su.look2.x, size * select(1.5, 0.35, lick)), 0.0, now_smoke);
-	var corner = CORNER;
-	let c = corner[vi % 6u];
-	o.uv = c;
-	o.kind = kind;
 	o.q = vec4<f32>(p.c.z * 7.31, p.c.z * 3.77, p.c.z * 5.0 + p.a.w * 0.9, temp);
 	if (lick) {
 		return lick_vs(p, o, c, nv, size);

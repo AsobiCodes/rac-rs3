@@ -137,7 +137,8 @@ pub(crate) fn volume(tag: u8, normal: Option<[f32; 3]>) -> f32 {
         0..=19 => hits::scale(ALL[tag as usize].base).unwrap_or(0.32).min(0.32),
         132 => 2.,
         foes::DISC => foes::REACH,
-        lash::TAG | contact::CHAIN => 0.45,
+        lash::TAG | lash::TIP | lash::HIT | contact::CHAIN => 0.45,
+        lash::FLASH => 0.32,
         placed::ROUND => 0.16,
         _ => crate::fx_motion::ordnance::volume(tag),
     }
@@ -146,7 +147,7 @@ pub(crate) fn volume(tag: u8, normal: Option<[f32; 3]>) -> f32 {
 fn emitter(tag: u8) -> rac_engine::viewer::wfx::exposure::Emitter {
 	use rac_engine::viewer::wfx::exposure::Emitter::*;
 	match tag {
-		0..=19 | 130 | 131 | STORM_LAUNCH => Muzzle,
+		0..=19 | 130 | 131 | STORM_LAUNCH | lash::FLASH => Muzzle,
 		64..=83 | 132 | 160..=179 => Blast,
 		32..=51 => match ALL[(tag - 32) as usize].base {
 			0x97 => Salvo,
@@ -158,7 +159,7 @@ fn emitter(tag: u8) -> rac_engine::viewer::wfx::exposure::Emitter {
 			_ => Other,
 		},
 		96..=115 if ALL[(tag - 96) as usize].base == 0x7f => Lash,
-		lash::TAG => Lash,
+		lash::TAG | lash::TIP | lash::HIT => Lash,
 		140..=145 => Layer,
 		_ => Other,
 	}
@@ -259,6 +260,7 @@ pub fn rows(_: usize) -> &'static [WfxRow] {
 				rows.push(WfxRow { src: Src::Point(STORM_HIT), look: look_power::profile(hit, Role::Hit, true, true), hide: false });
 			}
 		}
+		lash::red_rows(&mut rows);
 		shock_nitro::install(&mut rows); // g43
 		rows
 	})
@@ -281,7 +283,7 @@ struct Frame {
 impl Frame {
 	fn read(ram: &[u8], field: u64, level: u32, table: mob::Table) -> Option<Self> {
 		let (f, version) = crate::arsenal::held(ram)?;
-		let index = index(f.base)?;
+		let index = held_index(f.base, version)?;
 		let hand = u32_at(ram, 0x1a5de0)?;
 		if !active(ram, table, hand) {
 			return None;
@@ -311,6 +313,16 @@ impl Frame {
 			&& p.hand == self.hand
 			&& p.base == self.base
 	}
+}
+
+// PAL 356f38..356fb0 uses warm colours at selectors 0/1 and blue from 2.
+// Retain the M84 early-tier override for comparisons. Otherwise the live
+// per-weapon choice governs every tier, including the red Enhanced sweep.
+fn held_index(base: u8, version: u8) -> Option<u8> {
+	if base == 0x7f && version <= 2 && rac_engine::devtune::f32("whip_retail", 0.) > 0.5 {
+		return None;
+	}
+	index(base)
 }
 
 fn index(base: u8) -> Option<u8> {
@@ -395,6 +407,12 @@ pub struct Events {
 }
 
 impl Events {
+	/// Only the live hand sampled on this field can publish PAL upload locations.
+	pub(crate) fn lash_descriptors(&self, field: u64) -> Option<(u32, u32)> {
+		self.last.filter(|f| f.field == field && f.base == 0x7f)?;
+		self.lash.descriptors
+	}
+
 	pub fn begin(&mut self, ram: &[u8], field: u64, level: u32) -> Option<Stream> {
 		self.ticket = feed::generation();
 		self.points.clear();
@@ -408,8 +426,8 @@ impl Events {
 		// can be swapped, or the renderer can start after the ammo debit.
 		// Only the same held family on consecutive fields is evidence.
 		let inventory = (playing && rac_engine::wfx_option::enabled() && rac_engine::gfx::graphics().enhanced())
-			.then(|| crate::arsenal::held(ram)).flatten().and_then(|(f, _)| {
-				index(f.base)?;
+			.then(|| crate::arsenal::held(ram)).flatten().and_then(|(f, version)| {
+				held_index(f.base, version)?;
 				Some((field, level, f.base, u32_at(ram, 0x1427f0 + 4 * u32::from(f.base))?))
 			});
 		let debit = self.inventory.zip(inventory).is_some_and(|((k,l,b,a),(_,_,base,ammo))| {
@@ -441,7 +459,7 @@ impl Events {
 			foes::sample(ram, t, &mut self.points);
 		}
 		self.active = table.is_some();
-		self.layers = table.is_some() && crate::arsenal::held(ram).is_none_or(|(f, _)| index(f.base).is_some());
+		self.layers = table.is_some() && crate::arsenal::held(ram).is_none_or(|(f, version)| held_index(f.base, version).is_some());
 		let next = table.and_then(|t| Frame::read(ram, field, level, t));
 		let prev = self.last.take().filter(|p| next.is_some_and(|n| n.follows(p)));
 		let stamp = table.map(|t| (field, level, t.start, t.end));
@@ -529,6 +547,8 @@ impl Events {
 			if self.last.is_none_or(|f| f.base != 0x13) { s.append(&mut self.points); }
 			self.spare_stream = Some(s);
 		}
+		// After stream samples, which can carry the colour of a nearby particle.
+		if let Some(f) = &self.last { lash::colour_points(f, &mut self.points); }
 		self.tracks.remember_colour(&self.points);
 		if let Some(i) = ALL.iter().position(|f| f.base == 0x10).map(|i| i as u8) {
 			for p in &mut self.points {

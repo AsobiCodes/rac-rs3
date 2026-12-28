@@ -3,10 +3,13 @@
 //! and are checkpointed separately so a close cannot lose a long cold start.
 use crate::viewer::{pipewarm,registry};
 use std::sync::Mutex;
+#[path="early.rs"]
+mod early;
 
 pub(super) struct Job {
     key:String,
     work:Vec<Box<dyn FnOnce()+Send>>,
+    room:Option<Box<dyn Fn()->bool+Send>>,
 }
 
 /// [P85 FIRST START] The sets a new player needs at once: `shader_sets.txt` in the look folder, one `owner/tag/set` a line (tag in hex), as
@@ -43,10 +46,10 @@ pub(crate) fn room_now(id:u8) -> bool {
 }
 
 /// One more job for the time after the start (before `start_later`).
-pub(crate) fn add_later(d:&wgpu::Device,key:String,run:impl FnOnce()+Send+'static) {
+pub(crate) fn add_later(d:&wgpu::Device,key:String,run:impl Fn()->bool+Send+'static) {
     let mut slot=LATER.lock().unwrap_or_else(|e|e.into_inner());
     let (_,jobs)=slot.get_or_insert_with(||(d.clone(),Vec::new()));
-    jobs.insert(0,Job{key,work:vec![Box::new(run)]});
+    jobs.insert(0,Job{key,work:Vec::new(),room:Some(Box::new(run))});
     LEFT.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
 }
 
@@ -86,9 +89,20 @@ pub(crate) fn start_later(threads:usize) {
             while !STOP.load(std::sync::atomic::Ordering::Acquire) {
                 let Some(_turn)=crate::viewer::build_gate::enter(false) else {break}; // [P89]
                 let item=jobs.lock().unwrap_or_else(|e|e.into_inner()).pop();
-                let Some(Job{key,work})=item else {break};
-                let n=work.len();
-                pipewarm::material(&d,&key,||for run in work {run();});
+                let Some(Job{key,work,room})=item else {break};
+                let n=work.len()+usize::from(room.is_some());
+                if let Some(run)=room {
+                    // A scene is several independent pipelines. Do not retain
+                    // the gate or a cache while paused. Keep its one ticket.
+                    let mut done=false;
+                    pipewarm::material(&d,&key,||done=run());
+                    if !done {
+                        jobs.lock().unwrap_or_else(|e|e.into_inner()).push(Job{key,work,room:Some(run)});
+                        continue;
+                    }
+                } else {
+                    pipewarm::material(&d,&key,||for run in work {run();});
+                }
                 if LEFT.fetch_sub(n,std::sync::atomic::Ordering::AcqRel)==n {
                     eprintln!("shader boot: the sets left for later are complete, {:.1} s",crate::loadlog::secs());
                 }
@@ -105,7 +119,7 @@ pub(super) fn queue(jobs:&mut Vec<Job>, owner:&str, tag:usize, set:usize, run:im
     if let Some(job)=jobs.iter_mut().find(|j|j.key==key) {
         job.work.push(Box::new(run));
     } else {
-        jobs.push(Job{key,work:vec![Box::new(run)]});
+        jobs.push(Job{key,work:vec![Box::new(run)],room:None});
     }
 }
 
@@ -120,7 +134,7 @@ fn threads()->usize {
 /// (ahead.rs). Nobody joins them: the steps wait in the registry for what they need. Without a short list nothing is begun early.
 pub(super) fn ahead(d:&wgpu::Device,mut jobs:Vec<Job>,single:Vec<(&'static str,Box<dyn FnOnce()+Send>)>) {
     let Some(list)=short_list() else {return;};
-    jobs.retain(|j|list.contains(&j.key));
+    jobs=early::split(jobs,&list).0;
     jobs.reverse(); // taken from the end
     for (name,run) in single {
         let _=std::thread::Builder::new().name(name.into()).spawn(move||{registry::uncounted(); run();});
@@ -133,7 +147,7 @@ pub(super) fn ahead(d:&wgpu::Device,mut jobs:Vec<Job>,single:Vec<(&'static str,B
             registry::uncounted();
             loop {
                 let item=jobs.lock().unwrap_or_else(|e|e.into_inner()).pop();
-                let Some(Job{key,work})=item else {break};
+                let Some(Job{key,work,..})=item else {break};
                 pipewarm::material(&d,&key,||for run in work {run();});
             }
         });
@@ -143,7 +157,7 @@ pub(super) fn ahead(d:&wgpu::Device,mut jobs:Vec<Job>,single:Vec<(&'static str,B
 /// `beside`: large pipelines of later start steps, each on a thread of its own next to the sets; the registry hands them over when their step comes.
 pub(super) fn build(d:&wgpu::Device,mut jobs:Vec<Job>,scenes:usize,beside:Vec<Box<dyn FnOnce()+Send+'_>>) {
     if let Some(list)=short_list() {
-        let (now,later):(Vec<Job>,Vec<Job>)=jobs.into_iter().partition(|j|list.contains(&j.key));
+        let (now,later)=early::split(jobs,&list);
         let n=later.iter().map(|j|j.work.len()).sum::<usize>();
         eprintln!("shader boot: {} of {} jobs before the start, {n} sets later",now.len(),now.len()+later.len());
         LEFT.store(n,std::sync::atomic::Ordering::Release);
@@ -157,7 +171,7 @@ pub(super) fn build(d:&wgpu::Device,mut jobs:Vec<Job>,scenes:usize,beside:Vec<Bo
     std::thread::scope(|scope| {
         let drain=|| loop {
             let item=pending.lock().unwrap().pop();
-            let Some(Job{key,work})=item else {break};
+            let Some(Job{key,work,..})=item else {break};
             pipewarm::material(d,&key,||for run in work {run();});
         };
         for (i,run) in beside.into_iter().enumerate() {

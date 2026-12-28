@@ -28,6 +28,7 @@ static GIVEN_UP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 pub fn give_up(why: u8) {
 	let n = if why == 0 { 3 } else { why };
 	if new_look_only() && GIVEN_UP.swap(n, Ordering::AcqRel) != n {
+		super::gpu_errors::context("renderer unavailable");
 		eprintln!("winner: this map cannot be drawn ({}), the game ends", ["", "graphics memory", "files", "an error"][n as usize & 3]);
 	}
 }
@@ -57,7 +58,7 @@ pub fn gone() -> Option<Gone> {
 		_ => {}
 	}
 	match super::gpu_errors::lost_why() {
-		Some(w) if w.contains("Out of memory") => Some(Gone::Memory),
+		Some(w) if super::gpu_errors::memory_loss(&w) => Some(Gone::Memory),
 		Some(_) => Some(Gone::Reset),
 		None => super::gpu_errors::stopped().then_some(Gone::Errors),
 	}

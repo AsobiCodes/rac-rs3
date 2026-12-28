@@ -2,6 +2,7 @@
 //! `catalog.tsv` in hex (`0e.png`, `20043.png`) or its number (`p606.png`) for the level itself, or `<piece>-<n>.png` for page n of an added piece. A picture
 //! finer than the bank its page lies in gets a new layer in the finest bank it fills. RAC_TUNE page_pics=0 leaves them. They are read from ready-made packs
 //! (page_pack.rs); page_pack=0 reads the PNGs themselves, which takes 0.3 to 0.4 s a picture.
+mod load_peak;
 use super::backend::Data;
 use std::{collections::BTreeMap,path::{Path,PathBuf}};
 pub(super) const SIDE:[usize;3]=[128,512,1280];
@@ -140,17 +141,21 @@ fn ready(d:&wgpu::Device,dir:&Path,g:&mut Data,wants:Vec<Want>,layers:u32) {
         if new {counts[to]+=1;}
         (page,f,name,to,new,slot)
     }).collect();
-    let rooms=slots.rooms(&jobs.iter().map(|j|j.5.is_some_and(|s|s.1)).collect::<Vec<_>>());
-    let made:Vec<_>=jobs.par_iter().zip(rooms).map(|((_,f,_,to,_,_),room)|match room {
-        Some((paint,relief))=>f.whole(SIDE[*to],paint,relief),
-        None=>f.colour(SIDE[*to]),
-    }).collect();
     let n=jobs.len();
-    for ((page,f,name,to,new,slot),picture) in jobs.into_iter().zip(made) {
-        let done=picture.and_then(|p|place(g,page,to,&p,new));
-        if done.is_none() {eprintln!("winner: picture {name}: its pack is damaged, the old one stays");continue;}
-        say(dir,name,Some(&format!("page {page} of {}, {} x {}",SIDE[to],f.row.wide,f.row.high)));
-        if let Some((layer,_))=slot {slots.row(name,page,layer,f.row.holes || f.row.from[2].size==0);}
+    if crate::devtune::f32("load_peak",0.)>0.5 {
+        load_peak::fill(dir,g,&mut slots,jobs);
+    } else {
+        let rooms=slots.rooms(&jobs.iter().map(|j|j.5.is_some_and(|s|s.1)).collect::<Vec<_>>());
+        let made:Vec<_>=jobs.par_iter().zip(rooms).map(|((_,f,_,to,_,_),room)|match room {
+            Some((paint,relief))=>f.whole(SIDE[*to],paint,relief),
+            None=>f.colour(SIDE[*to]),
+        }).collect();
+        for ((page,f,name,to,new,slot),picture) in jobs.into_iter().zip(made) {
+            let done=picture.and_then(|p|place(g,page,to,&p,new));
+            if done.is_none() {eprintln!("winner: picture {name}: its pack is damaged, the old one stays");continue;}
+            say(dir,name,Some(&format!("page {page} of {}, {} x {}",SIDE[to],f.row.wide,f.row.high)));
+            if let Some((layer,_))=slot {slots.row(name,page,layer,f.row.holes || f.row.from[2].size==0);}
+        }
     }
     slots.give(g);
     if n>0 {eprintln!("winner: {n} pictures from their packs in {:.2} s",began.elapsed().as_secs_f32());}

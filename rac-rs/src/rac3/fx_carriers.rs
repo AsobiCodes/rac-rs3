@@ -56,6 +56,8 @@ pub(crate) fn rides(all: &[Carrier], from: V, to: V) -> bool {
 pub(crate) struct Bodies {
 	/// Record -> (class, first field seen, last field seen).
 	seen: HashMap<u32, (u32, u64, u64)>,
+	/// Scratch only. The indices are rebuilt against the supplied field.
+	first: HashMap<(u32, u32), usize>,
 	pub now: Vec<Carrier>,
 }
 
@@ -67,6 +69,11 @@ impl Bodies {
 		if self.seen.values().any(|s| s.2 > field) {
 			self.seen.clear();
 		}
+		// Avoid building an index for short lists and at spawn when almost
+		// every body is still too young to carry a glow.
+		let index = old.is_some_and(|l| l.len() >= 64) && new.len() >= 32
+			&& rac_engine::devtune::f32("packet_share", 0.) > 0.5;
+		let mut queries = 0;
 		let hero = new.iter().map(|m| m.addr).filter(|&a| a != 0).min();
 		for m in new.iter().filter(|m| m.addr != 0 && m.class == m.hdr) {
 			let s = self.seen.entry(m.addr).or_insert((m.hdr, field, field));
@@ -78,7 +85,22 @@ impl Bodies {
 			if !own && field - s.1 < AGE {
 				continue;
 			}
-			let Some(p) = old.and_then(|l| l.iter().find(|p| p.addr == m.addr && p.class == m.class)) else { continue };
+			let Some(list) = old else { continue };
+			queries += 1;
+			let previous = if index && queries >= 8 {
+				if queries == 8 {
+					self.first.clear();
+					self.first.reserve(list.len());
+					for (i, p) in list.iter().enumerate() {
+						// No header filter on old parts. Match find's first hit.
+						self.first.entry((p.addr, p.class)).or_insert(i);
+					}
+				}
+				self.first.get(&(m.addr, m.class)).map(|&i| &list[i])
+			} else {
+				list.iter().find(|p| p.addr == m.addr && p.class == m.class)
+			};
+			let Some(p) = previous else { continue };
 			if p.pos != m.pos || p.rows != m.rows {
 				self.now.push(Carrier { was: (p.pos, p.rows), is: (m.pos, m.rows), reach: if own { HERO } else { BODY }, slack: if own { 0.25 } else { 0.03 } });
 			}

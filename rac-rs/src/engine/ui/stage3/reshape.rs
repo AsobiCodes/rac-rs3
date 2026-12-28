@@ -8,6 +8,12 @@ impl Subject {
 	pub(crate) fn move_to(&mut self, q: &dyn QueueWrites, steps: &[Step]) {
 		let (centre, radius) = (self.centre, self.radius);
 		let mut moved = false;
+		if crate::portrait::enabled() {
+			self.portrait_step = steps.first().filter(|(b, _)| {
+				b.first == 0 && b.positions.len() <= self.verts.len()
+					&& b.normals.len() == b.positions.len() && b.skin.len() == b.positions.len()
+			}).cloned();
+		}
 		for (b, mats) in steps {
 			let n = b.positions.len();
 			let Some(to) = self.verts.get_mut(b.first..b.first + n) else { continue };

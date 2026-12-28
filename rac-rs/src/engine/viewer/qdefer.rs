@@ -8,13 +8,13 @@
 //!
 //! The order is the only thing that matters, so the writes are kept in a list instead: `Pending` collects (target, offset, bytes) in
 //! call order, the hand-over of frame N (`Presenter::present_frame*`) takes the list and gives it to the present thread, and the present
-//! thread applies it, in the same order and with the same wgpu calls, right before it submits frame N's command buffers. A write
+//! thread applies it in order right before it submits frame N's command buffers. A write
 //! made after the hand-over goes into the next list, so it lands after frame N's submit exactly as the gate guaranteed. The
-//! render thread meanwhile never touches the queue between two hand-overs.
+//! direct batches may fill staging views after the previous submit. Their drops stay in list order.
 //!
 //! Anything that needs the queue itself (a `submit`, a read-back, a write it must have seen) calls `GatedQueue::sync`: wait for the
 //! gate as before, then apply whatever is pending in order, then use the queue. A write is therefore never behind an operation
-//! that was issued after it. The bytes are copied at the call, as wgpu copies them.
+//! that was issued after it. The bytes are copied at the call or pinned by an immutable Arc until the sink copies them.
 //!
 //! The list is generic over the target types so the ordering can be unit-tested without a GPU (`Sink`).
 //!
@@ -28,7 +28,14 @@
 //! goes back to its owner's pool (`back`) once applied or cancelled, so a picture allocates nothing here.
 
 use std::ops::RangeBounds;
+use std::panic::Location;
 use std::sync::Mutex;
+
+pub(super) mod batch;
+mod reuse;
+mod settle;
+pub(super) mod staging;
+pub(super) mod trace;
 
 /// Where a texture write goes inside its texture and how the bytes are laid out (the plain-data part of `write_texture`'s arguments).
 #[derive(Clone, Copy)]
@@ -40,13 +47,33 @@ pub(super) struct TexMeta {
 	pub size: wgpu::Extent3d,
 }
 
+// Keep the typed allocation and its destructor. Only the sink needs a byte
+// slice. Pod excludes interior mutation, and the owner edits via copy-on-write.
+#[cfg(feature = "scene-winner")]
+trait SharedBytes: Send + Sync {
+	fn bytes(&self) -> &[u8];
+}
+
+#[cfg(feature = "scene-winner")]
+impl<P: bytemuck::Pod + Send + Sync> SharedBytes for Vec<P> {
+	fn bytes(&self) -> &[u8] { bytemuck::cast_slice(self.as_slice()) }
+}
+
+#[cfg(feature = "scene-winner")]
+mod index;
+
 enum Op<B, T> {
-	Buf { buf: B, offset: u64, at: usize, len: usize },
-	Tex { tex: T, meta: TexMeta, at: usize, len: usize },
+    #[cfg(feature = "scene-winner")]
+    MoveIndices { job: Box<index::Move>, site: trace::Site },
+	#[cfg(feature = "scene-winner")]
+	Shared { buf: B, offset: u64, data: std::sync::Arc<dyn SharedBytes>, site: trace::Site },
+	Buf { buf: B, offset: u64, at: usize, len: usize, site: trace::Site },
+	Tex { tex: T, meta: TexMeta, at: usize, len: usize, site: trace::Site },
 	/// [b106 FPS2, review b104 RV1b-F2] A big deferred view's bytes, moved into the list instead of copied into the arena (`OWN_MIN`).
-	Own { buf: B, offset: u64, data: Vec<u8> },
+	Own { buf: B, offset: u64, data: Vec<u8>, site: trace::Site },
 	/// [b108 F2] A texture write whose bytes were moved in (`Pending::write_texture_owned`); `back` takes the buffer once it is spent.
-	OwnTex { tex: T, meta: TexMeta, data: Vec<u8>, back: fn(Vec<u8>) },
+	OwnTex { tex: T, meta: TexMeta, data: Vec<u8>, back: fn(Vec<u8>), site: trace::Site },
+	Staged { view: wgpu::QueueWriteBufferView, offset: u64, site: trace::Site },
 }
 
 /// A deferred view of at least this many bytes hands its buffer to the list (no second copy into the arena); a smaller one is
@@ -55,11 +82,14 @@ const OWN_MIN: usize = 64 << 10;
 
 /// What the writes are applied to: the wgpu queue (or a recorder in the tests).
 pub(super) trait Sink<B, T> {
+	fn buffer_size(&self, _: &B) -> u64 { u64::MAX }
 	fn buffer(&self, buf: &B, offset: u64, data: &[u8]);
 	fn texture(&self, tex: &T, meta: &TexMeta, data: &[u8]);
 }
 
 impl Sink<wgpu::Buffer, wgpu::Texture> for wgpu::Queue {
+	fn buffer_size(&self, buf: &wgpu::Buffer) -> u64 { buf.size() }
+
 	fn buffer(&self, buf: &wgpu::Buffer, offset: u64, data: &[u8]) {
 		self.write_buffer(buf, offset, data);
 	}
@@ -109,7 +139,7 @@ pub(super) struct WriteList<B, T> {
     small_uses: u8,
 	/// How many of `ops` are texture writes (`cancel_textures` scans nothing when there is none).
 	tex_ops: usize,
-	/// Bytes of the `Op::Own` writes listed (with `data.len()` the list's size for `listed_bytes`).
+	/// Bytes outside the arena, including mapped staging views.
 	own_bytes: usize,
 	/// The `Op::Own` buffers after `apply`, for `Pending::recycle` to reuse.
 	spent: Vec<Vec<u8>>,
@@ -133,21 +163,27 @@ impl<B, T> WriteList<B, T> {
 		self.ops.len()
 	}
 
+	#[track_caller]
 	fn push_buffer(&mut self, buf: B, offset: u64, bytes: &[u8]) {
+		self.push_buffer_at(buf, offset, bytes, Location::caller());
+	}
+
+	fn push_buffer_at(&mut self, buf: B, offset: u64, bytes: &[u8], site: trace::Site) {
 		let at = self.data.len();
 		{
             let _grow = (bytes.len() > self.data.capacity() - at)
                 .then(|| crate::viewer::framecsv::events::event("arena_grow", "requested_bytes", at + bytes.len()));
             self.data.extend_from_slice(bytes);
         }
-		self.ops.push(Op::Buf { buf, offset, at, len: bytes.len() });
+		self.ops.push(Op::Buf { buf, offset, at, len: bytes.len(), site });
 	}
 
-	fn push_owned(&mut self, buf: B, offset: u64, data: Vec<u8>) {
+	fn push_owned(&mut self, buf: B, offset: u64, data: Vec<u8>, site: trace::Site) {
 		self.own_bytes += data.len();
-		self.ops.push(Op::Own { buf, offset, data });
+		self.ops.push(Op::Own { buf, offset, data, site });
 	}
 
+	#[track_caller]
 	fn push_texture(&mut self, tex: T, meta: TexMeta, bytes: &[u8]) {
 		let at = self.data.len();
 		{
@@ -155,14 +191,15 @@ impl<B, T> WriteList<B, T> {
                 .then(|| crate::viewer::framecsv::events::event("arena_grow", "requested_bytes", at + bytes.len()));
             self.data.extend_from_slice(bytes);
         }
-		self.ops.push(Op::Tex { tex, meta, at, len: bytes.len() });
+		self.ops.push(Op::Tex { tex, meta, at, len: bytes.len(), site: Location::caller() });
 		self.tex_ops += 1;
 	}
 
 	/// [b108 F2] A texture write whose bytes are moved in (no copy into the arena).
+	#[track_caller]
 	fn push_texture_owned(&mut self, tex: T, meta: TexMeta, data: Vec<u8>, back: fn(Vec<u8>)) {
 		self.own_bytes += data.len();
-		self.ops.push(Op::OwnTex { tex, meta, data, back });
+		self.ops.push(Op::OwnTex { tex, meta, data, back, site: Location::caller() });
 		self.tex_ops += 1;
 	}
 
@@ -202,22 +239,51 @@ impl<B, T> WriteList<B, T> {
 		trim(&mut self.data, self.last_fill);
 	}
 
-	/// Applies every write in the order it was made and empties the list (the arena keeps its capacity).
-	pub(super) fn apply(&mut self, sink: &impl Sink<B, T>) {
-		for op in self.ops.drain(..) {
+	#[cfg(test)]
+	fn apply(&mut self, sink: &impl Sink<B, T>) where B: PartialEq {
+		self.apply_to(sink, "test");
+	}
+
+	/// Apply in call order. Only consecutive arena buffers can share a copy.
+	pub(super) fn apply_to(&mut self, sink: &impl Sink<B, T>, route: &'static str) where B: PartialEq {
+		let merge = batch::enabled() && crate::devtune::f32("submit_merge", 1.) > 0.5;
+		self.apply_mode(sink, merge, route);
+	}
+
+	fn apply_mode(&mut self, sink: &impl Sink<B, T>, merge: bool, route: &'static str) where B: PartialEq {
+		let total = self.ops.len();
+		let mut trace = trace::enabled().then(|| trace::Trace::new(route, total, &self.data));
+		let timed = trace::event("q_apply", route, total);
+		let mut ops = self.ops.drain(..);
+		while let Some(mut op) = ops.next() {
+			let index = total - ops.len() - 1;
+			if merge {
+				let extra = batch::extend(&mut op, ops.as_slice(), sink);
+				if extra != 0 { drop(ops.nth(extra - 1)); }
+			}
+			let sample = trace.as_mut().map(|t| t.start(&op, index));
 			match op {
-				Op::Buf { buf, offset, at, len } => sink.buffer(&buf, offset, &self.data[at..at + len]),
-				Op::Tex { tex, meta, at, len } => sink.texture(&tex, &meta, &self.data[at..at + len]),
-				Op::Own { buf, offset, data } => {
+				Op::Buf { buf, offset, at, len, .. } => sink.buffer(&buf, offset, &self.data[at..at + len]),
+				Op::Tex { tex, meta, at, len, .. } => sink.texture(&tex, &meta, &self.data[at..at + len]),
+				Op::Staged { view, .. } => drop(view),
+                #[cfg(feature = "scene-winner")]
+                Op::MoveIndices { job, .. } => job.submit(),
+				#[cfg(feature = "scene-winner")]
+				Op::Shared { buf, offset, data, .. } => sink.buffer(&buf, offset, data.bytes()),
+				Op::Own { buf, offset, data, .. } => {
 					sink.buffer(&buf, offset, &data);
 					self.spent.push(data);
 				}
-				Op::OwnTex { tex, meta, data, back } => {
+				Op::OwnTex { tex, meta, data, back, .. } => {
 					sink.texture(&tex, &meta, &data);
 					self.spent_tex.push((data, back));
 				}
 			}
+			if let (Some(t), Some(sample)) = (&mut trace, sample) { t.finish(sample); }
 		}
+		drop(ops);
+		drop(timed);
+		if let Some(t) = trace { t.report(); }
 		self.last_fill = self.data.len();
 		self.data.clear();
 		self.tex_ops = 0;
@@ -227,6 +293,7 @@ impl<B, T> WriteList<B, T> {
 
 /// The writes made since the last hand-over (any thread), plus spare lists and byte buffers so a frame allocates nothing.
 pub(super) struct Pending<B, T> {
+	settlement: settle::Settlement,
 	cur: Mutex<WriteList<B, T>>,
 	spare: Mutex<Vec<WriteList<B, T>>>,
 	scratch: Mutex<Vec<Vec<u8>>>,
@@ -234,7 +301,7 @@ pub(super) struct Pending<B, T> {
 
 impl<B, T> Default for Pending<B, T> {
 	fn default() -> Self {
-		Pending { cur: Mutex::new(WriteList::default()), spare: Mutex::new(Vec::new()), scratch: Mutex::new(Vec::new()) }
+		Pending { settlement: settle::Settlement::default(), cur: Mutex::new(WriteList::default()), spare: Mutex::new(Vec::new()), scratch: Mutex::new(Vec::new()) }
 	}
 }
 
@@ -244,14 +311,30 @@ fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
 
 impl<B: Clone, T: Clone> Pending<B, T> {
 	/// Appends a buffer write (an empty one is dropped: wgpu ignores it too).
+	#[track_caller]
 	pub(super) fn write_buffer(&self, buf: &B, offset: u64, bytes: &[u8]) {
 		if !bytes.is_empty() {
 			lock(&self.cur).push_buffer(buf.clone(), offset, bytes);
 		}
 	}
 
+	#[track_caller]
 	pub(super) fn write_texture(&self, tex: &T, meta: TexMeta, bytes: &[u8]) {
 		lock(&self.cur).push_texture(tex.clone(), meta, bytes);
+	}
+
+	// Charge the same logical bytes as a copied write, including repeated
+	// uses of one allocation. No payload survives apply in the spare list.
+	#[cfg(feature = "scene-winner")]
+	#[track_caller]
+	pub(super) fn write_shared<P: bytemuck::Pod + Send + Sync>(
+		&self, buf: &B, offset: u64, data: &std::sync::Arc<Vec<P>>,
+	) {
+		let len = std::mem::size_of_val(data.as_slice());
+		if len == 0 { return; }
+		let mut list = lock(&self.cur);
+		list.own_bytes += len;
+		list.ops.push(Op::Shared { buf: buf.clone(), offset, data: data.clone(), site: Location::caller() });
 	}
 
 	/// Bytes of the writes listed since the last hand-over (`Presenter::settle_listed`: a list that is never handed over, because frames
@@ -262,16 +345,19 @@ impl<B: Clone, T: Clone> Pending<B, T> {
 	}
 
 	/// Appends a buffer write whose bytes are moved in (a big deferred view); an empty one is dropped like in `write_buffer`.
+	#[cfg(any(feature = "scene-winner", test))]
+	#[track_caller]
 	fn write_owned(&self, buf: &B, offset: u64, data: Vec<u8>) {
 		if data.is_empty() {
 			self.give_back(data);
 		} else {
-			lock(&self.cur).push_owned(buf.clone(), offset, data);
+			lock(&self.cur).push_owned(buf.clone(), offset, data, Location::caller());
 		}
 	}
 
 	/// [b108 F2] Appends a texture write whose bytes are moved in (a whole picture the caller is done with): applied like
 	/// `write_texture`, then the buffer goes to `back` (the owner's pool) when the list is recycled. An empty one goes back at once.
+	#[track_caller]
 	pub(super) fn write_texture_owned(&self, tex: &T, meta: TexMeta, data: Vec<u8>, back: fn(Vec<u8>)) {
 		if data.is_empty() {
 			back(data);
@@ -316,16 +402,21 @@ impl<B: Clone, T: Clone> Pending<B, T> {
 			return;
 		}
 		list.trim();
+		let bounded = reuse::bounded();
 		let mut spare = lock(&self.spare);
-		if spare.len() < 4 {
+		if spare.len() < 4 && (!bounded || reuse::fits(reuse::LIST_BYTES, list.storage(), spare.iter().map(WriteList::storage))) {
 			spare.push(list);
 		}
 	}
 
-	/// Applies everything pending now, in order (the caller has made sure no hand-over is still waiting to submit: `GatedQueue::sync`).
-	pub(super) fn flush(&self, sink: &impl Sink<B, T>) {
+	#[cfg(test)]
+	fn flush(&self, sink: &impl Sink<B, T>) where B: PartialEq {
+		self.flush_to(sink, "test");
+	}
+
+	pub(super) fn flush_to(&self, sink: &impl Sink<B, T>, route: &'static str) where B: PartialEq {
 		if let Some(mut list) = self.take() {
-			list.apply(sink);
+			list.apply_to(sink, route);
 			self.recycle(list);
 		}
 	}
@@ -352,8 +443,9 @@ impl<B: Clone, T: Clone> Pending<B, T> {
 	fn give_back(&self, mut v: Vec<u8>) {
 		let used = v.len();
 		trim(&mut v, used);
+		let bounded = reuse::bounded();
 		let mut s = lock(&self.scratch);
-		if s.len() < 8 {
+		if s.len() < 8 && (!bounded || reuse::fits(reuse::SCRATCH_BYTES, v.capacity(), s.iter().map(Vec::capacity))) {
 			s.push(v);
 		}
 	}
@@ -362,14 +454,16 @@ impl<B: Clone, T: Clone> Pending<B, T> {
 /// A deferred `Queue::write_buffer_with`: the caller fills `slice(..)`, the write is made (ordered) when the view is dropped.
 pub(super) struct DeferredView<'a, B: Clone, T: Clone> {
 	pending: &'a Pending<B, T>,
+	site: trace::Site,
 	buf: B,
 	offset: u64,
 	data: Vec<u8>,
 }
 
 impl<'a, B: Clone, T: Clone> DeferredView<'a, B, T> {
+	#[track_caller]
 	pub(super) fn new(pending: &'a Pending<B, T>, buf: &B, offset: u64, size: usize) -> Self {
-		DeferredView { pending, buf: buf.clone(), offset, data: pending.scratch(size) }
+		DeferredView { pending, buf: buf.clone(), offset, data: pending.scratch(size), site: Location::caller() }
 	}
 
 	pub(super) fn slice<S: RangeBounds<usize>>(&mut self, bounds: S) -> wgpu::WriteOnly<'_, [u8]> {
@@ -381,9 +475,11 @@ impl<B: Clone, T: Clone> Drop for DeferredView<'_, B, T> {
 	fn drop(&mut self) {
 		let data = std::mem::take(&mut self.data);
 		if data.len() >= OWN_MIN {
-			self.pending.write_owned(&self.buf, self.offset, data);
+			lock(&self.pending.cur).push_owned(self.buf.clone(), self.offset, data, self.site);
 		} else {
-			self.pending.write_buffer(&self.buf, self.offset, &data);
+			if !data.is_empty() {
+				lock(&self.pending.cur).push_buffer_at(self.buf.clone(), self.offset, &data, self.site);
+			}
 			self.pending.give_back(data);
 		}
 	}
@@ -408,7 +504,7 @@ mod tests {
 		}
 	}
 
-	fn meta(mip: u32) -> TexMeta {
+	pub(super) fn meta(mip: u32) -> TexMeta {
 		TexMeta {
 			mip_level: mip,
 			origin: wgpu::Origin3d::ZERO,
@@ -461,8 +557,15 @@ mod tests {
 		p.flush(&rec);
 		assert!(p.take().is_none());
 		let got = rec.0.into_inner();
-		assert_eq!(got.len(), 5);
-		assert!(got.iter().enumerate().all(|(k, w)| w.1 == k as u64 * 4 && w.2 == vec![k as u8; 4]));
+		let mut offset = 0;
+		for (buf, at, bytes) in got {
+			assert_eq!((buf, at), (3, offset));
+			for byte in bytes {
+				assert_eq!(byte, (offset / 4) as u8);
+				offset += 1;
+			}
+		}
+		assert_eq!(offset, 20);
 	}
 
 	/// Nothing pending: `take` is None (the hand-over of a frame without writes costs nothing) and empty writes are not kept.
@@ -595,10 +698,17 @@ mod tests {
 		let rec = Rec::default();
 		p.flush(&rec);
 		let got = rec.0.into_inner();
-		assert_eq!(got.len(), 800);
+		assert_eq!(got.iter().map(|w| w.2.len()).sum::<usize>(), 800 * 4);
 		for t in 0..4u32 {
-			let mine: Vec<u64> = got.iter().filter(|w| w.0 == t).map(|w| w.1).collect();
-			assert_eq!(mine, (0..200u64).map(|k| k * 4).collect::<Vec<_>>());
+			let mut k = 0u32;
+			for (_, at, bytes) in got.iter().filter(|w| w.0 == t) {
+				assert_eq!(*at, u64::from(k) * 4);
+				for word in bytes.chunks(4) {
+					assert_eq!(word, k.to_le_bytes());
+					k += 1;
+				}
+			}
+			assert_eq!(k, 200);
 		}
 	}
 

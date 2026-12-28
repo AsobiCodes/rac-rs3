@@ -424,11 +424,27 @@ fn tab_id(ram: &[u8], top: u32, root_h: u32, missions: bool, options: bool) -> O
 	grid.or_else(|| crate::modern2_help::kind_of(ram, top, root_h).map(|k| k.tab_id()))
 }
 
+fn dispatch_root_action(a: crate::nm2_pause::Act, classic: bool, rows: usize) {
+	use crate::nm2_pause as np;
+	use rac_engine::ui::kit::pause_tabs::Extra;
+	let extra = match a {
+		np::Act::Row(i) if classic && i as usize == rows => Some(Extra::Pc),
+		np::Act::Row(i) => Extra::at(i as usize, rows),
+		_ => None,
+	};
+	match extra {
+		Some(Extra::Pc) => crate::modern_open::request_from_root(),
+		Some(Extra::Achievements) => rac_engine::achievements::open(),
+		None => np::queue(a),
+	}
+}
+
 /// Game thread, once per field after the PC Options door (modern_open.rs `field`): finds the root, publishes its facts while the
 /// root is up and the style redraws it, and adds the drive's pulses to the game's pad. `shut`: the PC page holds the pad (no drive).
 /// [b21 M] Also classes the pause page from the stack's top and notes whether the picture drawn from this field's state belongs to
-/// the modern root (the opening / closing dims, the root while it closes or hands over to a sub page). Returns whether the root is up.
-pub fn field(ram: &[u8], field: u64, code_gen: u64, style: crate::modern2_style::Style, shut: bool, buttons: &mut u16, sticks:&mut [u8;4], native:bool, options:&mut crate::modern_open::Finder) -> bool {
+/// the modern root (the opening / closing dims, the root while it closes or hands over to a sub page). Returns (root up, Square reserved by the retail code reader).
+pub fn field(ram: &[u8], field: u64, code_gen: u64, style: crate::modern2_style::Style, shut: bool, buttons: &mut u16, sticks:&mut [u8;4], native:bool, options:&mut crate::modern_open::Finder) -> (bool, bool) {
+	let mut saber_square = false;
 	let modern = style.modern();
 	crate::l10n::sample(ram); // [b31 L10N] the game language for the Modern pages
 	let before_eat = *buttons;
@@ -527,6 +543,11 @@ pub fn field(ram: &[u8], field: u64, code_gen: u64, style: crate::modern2_style:
 		} else if asking {
 			st.root.question(buttons, ask)
 		} else {
+			// Only actual pad input can reach the code reader, before the
+			// Classic menu translates stick movement to cursor steps.
+			let pass = if !busy && ask.is_none() && st.root.up {
+				crate::cheats::saber::pass(ram, st.finder.handler(), st.finder.widget, *buttons)
+			} else { 0 };
 			let mut on: Vec<bool> = f.rows.iter().map(|r| r.live).collect();
 			if classic {
 				on.push(true);
@@ -540,21 +561,16 @@ pub fn field(ram: &[u8], field: u64, code_gen: u64, style: crate::modern2_style:
 			if st.root.sel >= on.len() { st.root.sel = f.cur; }
 			if !st.root.up && let Some(i) = st.last.take(f.rows.iter().map(|r| r.text)) { f.cur = i; } // [P90 UI]
 			let a = st.root.field(&on, f.cur, buttons, ask, crate::nm1_hush::tick);
+			if a.is_none() && pass != 0 {
+				*buttons |= pass;
+				saber_square = pass == crate::modern_open::SQUARE;
+				if saber_square { np::hold_eat(pass); }
+			}
 			f.cur = st.root.sel;
 			a
 		};
 		if let Some(a) = act.filter(|_| !busy) {
-			use rac_engine::ui::kit::pause_tabs::Extra;
-			let extra = match a {
-				np::Act::Row(i) if classic && i as usize == f.rows.len() => Some(Extra::Pc),
-				np::Act::Row(i) => Extra::at(i as usize, f.rows.len()),
-				_ => None,
-			};
-			match extra {
-				Some(Extra::Pc) => crate::modern_open::request_from_root(),
-				Some(Extra::Achievements) => rac_engine::achievements::open(),
-				None => np::queue(a),
-			}
+			dispatch_root_action(a, classic, f.rows.len());
 		}
 	} else {
 		st.root = Default::default();
@@ -572,7 +588,7 @@ pub fn field(ram: &[u8], field: u64, code_gen: u64, style: crate::modern2_style:
 	// already be building the next page, and can still refuse its own skip.
 	draw::sample(ram, battle, owned && (matches!(class, stack::Class::Root |
 		stack::Class::Trans | stack::Class::None) || gr || ms || hp || opt));
-	up // keep the mouse free even while the dialog owns input
+	(up, saber_square) // keep the mouse free even while the dialog owns input
 }
 
 static FIELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

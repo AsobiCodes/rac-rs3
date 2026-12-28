@@ -187,8 +187,7 @@ mod settings {
 }
 use settings::*;
 
-// The retail selector is zero based. All nine upgrade slots intentionally
-// share the evolved dye for now. Lamps and reflected radiance use this row too.
+// Shared by the ribbon shader, lamps, surface receivers and reflections.
 #[derive(Clone, Copy, PartialEq)]
 struct Palette {
 	body: V,
@@ -214,7 +213,34 @@ const EVOLVED: Palette = Palette {
 	capsule: [0.075, 0.88, 1.55],
 	rim: [0.012, 0.66, 1.17],
 };
-const PALETTES: [Palette; 9] = [EVOLVED; 9];
+/// Linear point dye for the early tiers, also carried on the live links.
+pub const fn early_glow() -> [f32; 3] {
+	[1., 0.018, 0.]
+}
+const fn early_light(gain: f32) -> V {
+	let [r, g, b] = early_glow();
+	[r * gain, g * gain, b * gain]
+}
+// The art supplies masks. Keep the peak energy of each layer and warm
+// the core without adding blue to the fringe or the afterglow.
+const EARLY: Palette = Palette {
+	body: early_light(1.32),
+	thread: [2.1, 0.090, 0.],
+	ice: [1.94, 0.17, 0.],
+	halo: [0.87, 0.006, 0.],
+	sheet: [0.347, 0.001, 0.],
+	arc: [2.4, 0.105, 0.],
+	flash: [2.22, 0.158, 0.],
+	lamp: early_light(1.28),
+	capsule: early_light(1.55),
+	rim: early_light(1.17),
+};
+const PALETTES: [Palette; 9] = {
+	let mut rows = [EVOLVED; 9];
+	rows[0] = EARLY; // V1
+	rows[1] = EARLY; // V2
+	rows
+};
 fn palette(selector: u8) -> &'static Palette {
 	PALETTES.get(selector as usize).unwrap_or(&EVOLVED)
 }

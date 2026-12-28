@@ -7,6 +7,7 @@
 
 use crate::addrs::{Addrs, NEXT_LEVEL, View, u32_at};
 use crate::shared::Shared;
+use crate::scene_draw::body64::{self, field_owner};
 use crate::world::World;
 use rac_engine::viewer::gpu::arrival;
 use rac_engine::viewer::studio::ahead::shot;
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod first_upload;
+pub(crate) mod images;
 pub(crate) mod flight;
 mod scene_load;
 mod obstacles;
@@ -70,7 +72,8 @@ pub struct NativeState {
 	/// A newly loaded level, for the window to take.
 	pub(crate) world: Option<scene_load::Ready>,
 	pub(crate) scene_ctx: Option<rac_engine::viewer::gpu::SceneCtx>,
-	resident: Option<(u32,u32)>,
+	pub(crate) resident: Option<(u32,u32)>,
+	pub(crate) bodies: field_owner::World,
 	/// Carried with the first world of a level, never with streaming chunks.
 	pub upload: Option<arrival::Upload>,
 	/// [R3W6] (field, the mobies drawn that field), the classes decoded from RAM this level and the level generation (scene.rs).
@@ -163,10 +166,20 @@ impl NativeState {
 
 	/// [R3W6] The mobies of `field` (else the newest before it) with the level generation and every class decoded so far.
 	pub fn mobies_at(&self, field: u64) -> Option<(u64, Vec<Arc<crate::scene::RamClass>>, Arc<Vec<crate::scene::MobyRec>>)> {
-		let l = self.mobies.iter().rev().find(|(f, _)| *f <= field).or(self.mobies.front())?;
+		let l = self.records_at(field)?;
 		// [P89 SWITCH] The pose is that of `l`'s field: a gun switched later than that is not shown yet.
-		let classes = self.moby_classes.iter().map(|c| crate::weapon_stamp::in_step(c, &self.moby_before, l.0, |o| o.hdr == c.hdr).clone()).collect();
+		let classes = self.classes_at(l.0).cloned().collect();
 		Some((self.moby_level, classes, l.1.clone()))
+	}
+
+	/// Position-only clients do not need to resolve the class table or
+	/// clone its references while holding the native scene lock.
+	pub(crate) fn records_at(&self, field: u64) -> Option<&(u64, Arc<Vec<crate::scene::MobyRec>>)> {
+		self.mobies.iter().rev().find(|(f, _)| *f <= field).or(self.mobies.front())
+	}
+
+	pub(crate) fn classes_at(&self, sample: u64) -> impl Iterator<Item = &Arc<crate::scene::RamClass>> {
+		self.moby_classes.iter().map(move |c| crate::weapon_stamp::in_step(c, &self.moby_before, sample, |o| o.hdr == c.hdr))
 	}
 
 	pub fn push(&mut self, field: u64, v: View) {
@@ -380,11 +393,13 @@ impl Tracker {
 		if self.addrs.as_ref().is_some_and(|a| exiting || !a.valid(ram)) {
 			self.addrs = None;
 			if let Ok(mut s) = sh.native.lock() {
+				s.bodies.reset();
 				s.live = false;
 				s.views.clear();
 				s.near.clear();
 				s.fog.clear();
 				s.shadows.clear();
+				crate::scene_draw::retire::history(&mut s);
 				s.tie_history = Default::default();
 				s.clear_lights();
 			}
@@ -519,6 +534,23 @@ impl Tracker {
 		let a = self.addrs.as_ref().unwrap();
 		// [R3W6] The camera block changed on travel. Read the mobies in the new core.
 		let basis = a.basis;
+		self.read_mobies(field, ram, gp, basis, core, key, sh);
+        self.request_world(field, ram, sh, core);
+    }
+
+	fn read_mobies(&mut self, field: u64, ram: &[u8], gp: u32, basis: u32, core: u32, key: (u32, u32), sh: &Shared) {
+		let active = body64::enabled() && !field_owner::ending(sh);
+		if active {
+			let (generation, changed) = self.mobies.generation(key);
+			let epoch = sh.native.lock().ok().and_then(|mut s| {
+				if changed { s.bodies.reset(); }
+				s.bodies.begin(key, generation)
+			});
+			self.mobies.producer.begin(epoch);
+		} else if self.mobies.producer.started() {
+			field_owner::stop(sh, false);
+			self.mobies.producer.begin(None);
+		}
 		if let Some(mut list) = self.mobies.field(ram, basis, core, key) {
 				if rac_engine::gsfull::gs::trace32(field) {
 					for m in &list {
@@ -533,18 +565,24 @@ impl Tracker {
 				crate::moby_fade::apply(ram, gp, key, &v, &mut list); // the game's distance fade (moby_fade.rs)
 				camera = self.unobstructed(ram, field, &v, &mut list);
 			}
-			self.publish_mobies(field, sh, camera, list);
+			let list = Arc::new(list);
+			if self.publish_mobies(field, sh, camera, &list) && active {
+				self.mobies.offers(field, &list);
+			}
 		}
-        self.request_world(field, ram, sh, core);
-    }
+	}
 
-	fn publish_mobies(&mut self, field: u64, sh: &Shared, camera: Option<[f32; 3]>, list: Vec<crate::scene::MobyRec>) {
+	fn publish_mobies(&mut self, field: u64, sh: &Shared, camera: Option<[f32; 3]>, list: &Arc<Vec<crate::scene::MobyRec>>) -> bool {
 		let step = cfg!(panic = "unwind") && rac_engine::devtune::f32("form_step", 0.) > 0.5;
 		let mut incoming = Vec::new();
 		let mut regular = Vec::new();
+		let mut published = false;
 		if let Ok(mut s) = sh.native.lock() {
 			if let (Some(eye), Some((n, drawn))) = (camera, s.views.back_mut()) {
 				if *n == field { drawn.eye = eye; }
+			}
+			if self.mobies.producer.uncertain() {
+				s.bodies.uncertain(field);
 			}
 			if s.moby_level != self.mobies.level {
 				s.mobies.clear();
@@ -562,12 +600,13 @@ impl Tracker {
 				if view.is_some_and(|p| p.3) && shot::on() {
 					incoming = crate::first_picture::incoming(&s.moby_classes, &self.mobies.classes);
 				} else if view.is_some_and(|p| !p.3 && !p.4) && step {
-					regular = visible_models(&s.moby_classes, &self.mobies.classes, &list);
+					regular = visible_models(&s.moby_classes, &self.mobies.classes, list);
 				}
 				s.moby_classes = self.mobies.classes.clone();
 			}
 			s.moby_before.retain(|b| field.saturating_sub(b.0) < KEEP as u64);
-			s.mobies.push_back((field, Arc::new(list)));
+			s.mobies.push_back((field, list.clone()));
+			published = true;
 			if !self.mobies.residual.is_empty() {
 				s.residual.push_back((field, Arc::new(std::mem::take(&mut self.mobies.residual))));
 			}
@@ -578,8 +617,11 @@ impl Tracker {
 				s.mobies.pop_front();
 			}
 		}
+		images::offer(&self.mobies.classes, &incoming);
+		images::offer(&self.mobies.classes, &regular);
 		shot::want(incoming);
 		if !regular.is_empty() { shot::want_regular(field, regular); }
+		published
 	}
 
     /// A restored save already has a camera. Complete the existing first-upload
@@ -598,7 +640,14 @@ impl Tracker {
             state.push(rac_engine::serve::run_base(),view);
             state.live=true;
         }
-        self.request_world(rac_engine::serve::run_base(),ram,sh,core);
+        let field = rac_engine::serve::run_base();
+        if body64::enabled() && !field_owner::ending(sh) {
+            let key = (level, core);
+            let epoch = sh.native.lock().ok().and_then(|mut s| s.bodies.begin(key, self.mobies.generation(key).0));
+            self.mobies.producer.begin(epoch);
+            self.mobies.producer.load(ram, camera.basis, key, field);
+        }
+        self.request_world(field,ram,sh,core);
     }
 
     fn request_world(&mut self,field:u64,ram:&[u8],sh:&Arc<Shared>,core:u32) {
@@ -631,6 +680,7 @@ impl Tracker {
 			} else {
 				self.arrived = Some(false);
 				st.lock().ok().map(|mut s| {
+					if again { s.bodies.reset(); }
 					s.resident = Some(key);
 					s.world_ok = false;
 					s.renderer.clone()
@@ -706,6 +756,10 @@ impl Tracker {
 	/// A valid camera block this field (game.rs: only then the GS picture may leave the world to the native renderer).
 	pub fn live(&self) -> bool {
 		self.addrs.is_some()
+	}
+
+	pub(crate) fn lash_descriptors(&self, field: u64) -> Option<(u32, u32)> {
+		self.weapons.lash_descriptors(field)
 	}
 
 	/// `sig`: the terrain chunk resident in `ram`; `moved`: the level is in the renderer already, only its chunk changed.
@@ -906,6 +960,23 @@ mod tests {
 	}
 
 	#[test]
+	fn weapon_swaps_follow_the_actual_sample_including_the_oldest_fallback() {
+		use field_owner::cases::class;
+		let mut s = NativeState::default();
+		let gun = 0x19_1ed0;
+		let a = Arc::new(class(gun, 1));
+		let b = Arc::new(class(gun, 2));
+		let c = Arc::new(class(gun, 3));
+		s.moby_before = vec![(9, a.clone()), (12, b.clone())];
+		s.moby_classes.push(c.clone());
+		for f in [7, 11, 13] { s.mobies.push_back((f, Arc::new(vec![]))); }
+		for (wanted, selected) in [(0, a.clone()), (10, a), (12, b), (13, c)] {
+			let (_, classes, _) = s.mobies_at(wanted).unwrap();
+			assert!(Arc::ptr_eq(&classes[0], &selected));
+		}
+	}
+
+	#[test]
 	fn picture_env_wins_else_the_row() {
 		assert_eq!(picture_from(None, true), Picture::Native);
 		assert_eq!(picture_from(None, false), Picture::Gs);
@@ -979,11 +1050,13 @@ impl Tracker {
 	// On X -> Y -> X while X is still loading, the old X must stay invalid
 	// until a fresh request is issued. Only the game thread starts a request.
 	fn invalidate(&mut self, s: &mut NativeState) -> Option<scene_load::Ready> {
+		s.bodies.reset();
 		self.tried = None;
 		self.asked = None;
 		self.retry_at = 0;
 		s.resident = None;
 		s.shadows.clear();
+		crate::scene_draw::retire::history(s);
 		self.shadow = None;
 		self.shadow_at = 0;
 		s.world_ok = false;

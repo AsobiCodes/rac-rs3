@@ -102,9 +102,28 @@ pub(crate) fn fit_reusing(cards: &mut Vec<Card>, scratch: &mut Vec<(u32, f32, f3
 		}
 		scratch.push((class, d, cost, i as u32));
 	}
+	let (cap, budget) = (cards_cap(q), px_budget(q));
+	if scratch.len() <= cap && cards.len() <= u32::MAX as usize && crate::viewer::partfx::walk() {
+		// In any class order: one pixel covers truncation of each positive
+		// cost, another the rounding of its f32 addition below 2^24 pixels.
+		// The cast saturates negative costs to zero and oversized ones above
+		// the budget. At most 4096 terms, so the integer bound cannot wrap.
+		let upper: u64 = scratch.iter().map(|row| u64::from(row.2 as u32) + 2).sum();
+		if budget <= 16_777_216. && upper <= budget as u64 {
+			// Every valid card survives. Source indices still increase, so
+			// compact forward in retain order before the usual depth sort.
+			if scratch.len() != cards.len() {
+				for (dst, row) in scratch.iter().enumerate() {
+					let src = row.3 as usize;
+					if src != dst { cards[dst] = cards[src]; }
+				}
+				cards.truncate(scratch.len());
+			}
+			return;
+		}
+	}
 	// Highest class first, near before far.
 	scratch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)));
-	let (cap, budget) = (cards_cap(q), px_budget(q));
 	keep.clear();
 	keep.resize(cards.len(), false);
 	let (mut n, mut px) = (0usize, 0.0f32);

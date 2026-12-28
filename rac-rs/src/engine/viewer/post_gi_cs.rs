@@ -14,8 +14,13 @@
 //! `fs_gi`'s own text by fixed replacements (`gather_text`): only where each value comes from changes, every operation and its
 //! order stay; `gi_pos` is `view_pos` with its depth load taken out. An empty cell (normal alpha < 0.5) stores depth -1: the
 //! linear depth is never below 0 (`linear_depth`, sky = the far plane), and `fs_gi` skips such a cell before it reads its depth.
+//! With RAC_TUNE gi_packed=1, use Rg32Float instead. The second word holds the normal bytes and the bit differences
+//! between their arithmetic decode and the original texture samples. See post_gi_cs/packed.wgsl.
 
 use super::*;
+
+#[path = "post_gi_cs/packed.rs"]
+mod packed;
 
 /// The packed grid geometry: x = linear depth (-1: empty cell), yzw = the stored normal.
 const GEO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
@@ -105,6 +110,8 @@ pub(super) fn shader_text() -> Option<String> {
 
 /// The two pipelines (made by `Post::new` with the post pipeline layout).
 pub(super) struct Pipes {
+	// Keep the target and both passes on the same layout across resizes.
+	geo_format: wgpu::TextureFormat,
 	pub(super) geo: wgpu::RenderPipeline,
 	pub(super) gather: wgpu::RenderPipeline,
 }
@@ -120,6 +127,7 @@ impl Pipes {
 			return None;
 		};
 		let text = super::gi_wave::batch(text);
+		let (text, geo_format) = packed::select(text);
 		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("post gi c7"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("post_gi_cs", text.into())) });
 		let make = |fs: &str, format: wgpu::TextureFormat| {
 			crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
@@ -134,7 +142,7 @@ impl Pipes {
 				cache: None,
 			})
 		};
-		Some(Pipes { geo: make("fs_gi_geo", GEO_FORMAT), gather: make("fs_gi_p", GI_FORMAT) })
+		Some(Pipes { geo_format, geo: make("fs_gi_geo", geo_format), gather: make("fs_gi_p", GI_FORMAT) })
 	}
 }
 
@@ -148,7 +156,7 @@ pub(super) struct Geo {
 impl Post {
 	/// The packed geometry for a `gw` x `gh` grid whose cells are `src` (colour, normal); None while the path is off.
 	pub(super) fn gi_geo(&self, device: &wgpu::Device, t: &Targets, gw: u32, gh: u32, src: &[wgpu::TextureView; 2]) -> Option<Geo> {
-		self.gi_cs.as_ref()?;
+		let format = self.gi_cs.as_ref()?.geo_format;
 		let view = device
 			.create_texture(&wgpu::TextureDescriptor {
 				label: Some("post gi geo"),
@@ -156,14 +164,17 @@ impl Post {
 				mip_level_count: 1,
 				sample_count: 1,
 				dimension: wgpu::TextureDimension::D2,
-				format: GEO_FORMAT,
+				format,
 				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
 				view_formats: &[],
 			})
 			.create_view(&Default::default());
 		let lin = Some(&t.lin);
 		let g_geo = self.bind(device, &self.ubuf, t, &t.scene, Views { lin, ao: Some(&src[1]), ..Default::default() });
-		let g_gi = self.bind(device, &self.ubuf, t, &t.scene, Views { lin, ao: Some(&view), bloom: Some(&src[0]), ..Default::default() });
+		// In the gather only, gi_in is normally a dummy. Both source
+		// targets are read-only here, and the output is a separate GI image.
+		let gi = (format == packed::FORMAT).then_some(&src[1]);
+		let g_gi = self.bind(device, &self.ubuf, t, &t.scene, Views { lin, ao: Some(&view), bloom: Some(&src[0]), gi, ..Default::default() });
 		Some(Geo { view, g_geo, g_gi })
 	}
 }

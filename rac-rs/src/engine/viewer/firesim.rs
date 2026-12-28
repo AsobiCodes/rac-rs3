@@ -22,6 +22,8 @@ use super::firefx::{tune, FireEnv};
 use super::firefx_vol::{Vol, KIND_JET};
 use super::*;
 
+pub(super) mod live;
+
 pub(super) const STEP_WGSL: &str = include_str!("firesim_step.wgsl");
 /// The draw module: the particles (firesim.wgsl) and the flames' heat buffer passes (firesim_heat.wgsl) share one source.
 pub(super) const DRAW_WGSL: &str = concat!(include_str!("firesim.wgsl"), include_str!("firesim_heat.wgsl"));
@@ -304,6 +306,7 @@ pub(super) struct FireSim {
 }
 
 struct SimRes {
+	quads: live::Quads,
 	step: wgpu::ComputePipeline,
 	draw: wgpu::RenderPipeline,
 	ubuf: wgpu::Buffer,
@@ -334,9 +337,10 @@ fn noise_bytes(n: u32) -> Vec<u8> {
 	out
 }
 
-fn shader(device: &wgpu::Device, label: &str, env: &str, src: &'static str) -> wgpu::ShaderModule {
+fn shader(device: &wgpu::Device, label: &str, env: &str, src: &'static str, live: bool) -> wgpu::ShaderModule {
 	let src = match std::env::var_os(env).and_then(|p| std::fs::read_to_string(p).ok()) {
 		Some(s) => std::borrow::Cow::Owned(s),
+		None if live => std::borrow::Cow::Owned(src.replace("const FIRE_LIVE: bool = false;", "const FIRE_LIVE: bool = true;")),
 		None => std::borrow::Cow::Borrowed(src),
 	};
 	crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl(label, src)) })
@@ -357,7 +361,9 @@ const SAMPLER: wgpu::BindingType = wgpu::BindingType::Sampler(wgpu::SamplerBindi
 impl SimRes {
 	fn new(env: &FireEnv<'_>) -> SimRes {
 		let device = env.device;
-		let (step_mod, draw_mod) = (shader(device, "fire_sim_step", "RAC_FIRE_SIM_STEP_WGSL", STEP_WGSL), shader(device, "fire_sim", "RAC_FIRE_SIM_WGSL", DRAW_WGSL));
+		let quads = live::Quads::new(device);
+		let step_mod = shader(device, "fire_sim_step", "RAC_FIRE_SIM_STEP_WGSL", STEP_WGSL, false);
+		let draw_mod = shader(device, "fire_sim", "RAC_FIRE_SIM_WGSL", DRAW_WGSL, quads.enabled());
 		let ext = wgpu::Extent3d { width: NOISE, height: NOISE, depth_or_array_layers: NOISE };
 		let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("fire sim noise"), size: ext, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
 		env.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, &noise_bytes(NOISE), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(NOISE * 4), rows_per_image: Some(NOISE) }, ext);
@@ -402,7 +408,7 @@ impl SimRes {
 			cache: None,
 		});
 		let heat = super::firesim_heat::HeatRes::new(env, &draw_mod, &draw_layout);
-		SimRes { step, draw, ubuf, parts, emits, draw_bind, step_layout, noise, samp, step_bind: None, heat }
+		SimRes { quads, step, draw, ubuf, parts, emits, draw_bind, step_layout, noise, samp, step_bind: None, heat }
 	}
 
 	/// The step's bind group for depth target `key` (remade with the target).
@@ -488,6 +494,7 @@ impl FireSim {
 		if self.reset {
 			self.prev.clear();
 			enc.clear_buffer(&res.parts, 0, None);
+			res.quads.clear();
 			(self.head, self.reset, self.last_spawn) = (0, false, shown - QUIET);
 		}
 		if n > 0 {
@@ -516,7 +523,8 @@ impl FireSim {
 			cp.set_bind_group(0, bind, &[]);
 			cp.dispatch_workgroups(pool.div_ceil(64), 1, 1);
 		}
-		res.heat.pass(env, enc, &res.draw_bind, cam, at, clock, pool);
+		res.quads.spawn(n, pool);
+		res.heat.pass(env, enc, &res.draw_bind, cam, at, clock, pool, &res.quads);
 		self.head = (self.head + n) % pool;
 		self.frame = self.frame.wrapping_add(1);
 	}
@@ -526,7 +534,7 @@ impl FireSim {
 		let (true, Some(res)) = (self.ran, self.res.as_ref()) else { return };
 		pass.set_pipeline(&res.draw);
 		pass.set_bind_group(1, &res.draw_bind, &[]);
-		pass.draw(0..6, 0..self.pool);
+		res.quads.draw(pass, 0, self.pool);
 		res.heat.composite(pass, &res.draw_bind);
 	}
 }

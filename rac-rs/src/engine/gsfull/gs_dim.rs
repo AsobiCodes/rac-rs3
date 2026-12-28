@@ -68,6 +68,8 @@ struct Held {
     h: u32,
     rgba: Vec<u8>,
     depth: Vec<f32>,
+    // Stored with this picture so a switch change cannot reinterpret it.
+    depth_len: Option<usize>,
     no_world: bool,
 }
 
@@ -133,12 +135,24 @@ impl Dim {
             let l = &self.last;
             (*w, *h, *no_world) = (l.w, l.h, l.no_world);
             rgba.clone_from(&l.rgba);
-            depth.clone_from(&l.depth);
+            // This branch always reaches the zero fill below. Preserve
+            // the actual plane length even across a change of resolution.
+            if let Some(len) = l.depth_len {
+                depth.resize(len, 0.0);
+            } else {
+                depth.clone_from(&l.depth);
+            }
         } else {
             let l = &mut self.last;
             (l.w, l.h, l.no_world) = (*w, *h, *no_world);
             l.rgba.clone_from(rgba);
-            l.depth.clone_from(depth);
+            if crate::devtune::f32("dim_plane", 0.) > 0.5 {
+                l.depth.clear();
+                l.depth_len = Some(depth.len());
+            } else {
+                l.depth.clone_from(depth);
+                l.depth_len = None;
+            }
         }
         if self.dark > 0.0 {
             darken(rgba, self.dark);

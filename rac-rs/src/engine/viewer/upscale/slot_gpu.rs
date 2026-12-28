@@ -7,6 +7,7 @@
 
 /// The window-size picture's format (gamma-space LDR, as the scene).
 pub const MID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+mod native;
 pub(super) const SHADER: &str = include_str!("slot_gpu.wgsl");
 /// [PC] Brightness / Contrast: `fs_copy_grade` (the copy with the curve; the uniform's second row `k`).
 const GRADE_PART: &str = include_str!("slot_grade.wgsl");
@@ -79,6 +80,7 @@ pub(in crate::viewer) struct SlotGpu {
 	l_copy: wgpu::BindGroupLayout,
 	targets: Option<Targets>,
 	copy: Option<wgpu::BindGroup>,
+	native: Option<native::Native>,
 }
 
 impl SlotGpu {
@@ -93,7 +95,8 @@ impl SlotGpu {
 		let scale_pipe = pipe("fs_scale", &l_scale, MID_FORMAT, None, 1);
 		let copy_pipe = pipe("fs_copy", &l_copy, format, Some(copy_depth(depth_format)), crate::viewer::targets::msaa());
 		let ubuf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("upscale slot"), size: UBUF_SIZE, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-		SlotGpu { formats: (format, depth_format), ubuf, scale_pipe, copy_pipe, copy_grade: std::sync::OnceLock::new(), l_scale, l_copy, targets: None, copy: None }
+		let native=native::Native::new(device,&l_scale,format,depth_format);
+		SlotGpu { native, formats: (format, depth_format), ubuf, scale_pipe, copy_pipe, copy_grade: std::sync::OnceLock::new(), l_scale, l_copy, targets: None, copy: None }
 	}
 
 	/// [PC] Brightness / Contrast: the graded copy's pipeline, built on first use (pipe-guarded: None = the copy stays plain).
@@ -127,7 +130,10 @@ impl SlotGpu {
 			let mid = texture(device, "upscale mid", MID_FORMAT, win, 1, ra | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING);
 			let msaa = texture(device, "upscale hud colour", format, win, crate::viewer::targets::msaa(), ra | crate::viewer::scene_msaa::copy_usage());
 			let hud_depth = texture(device, "upscale hud depth", depth_format, win, crate::viewer::targets::msaa(), ra);
-			self.targets = Some(Targets { render, win, input, mid, mid_init: std::cell::Cell::new(false), msaa, depth: hud_depth, scale });
+			if let Some(n)=&mut self.native {
+                n.update(device,&self.l_scale,&self.ubuf,&mid);
+            }
+            self.targets = Some(Targets { render, win, input, mid, mid_init: std::cell::Cell::new(false), msaa, depth: hud_depth, scale });
 		}
 		queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms(render, win)));
 		let Some(t) = &self.targets else { return };

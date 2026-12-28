@@ -497,6 +497,33 @@ local function nodes(v, at)
 		plate_name(best[1], best[2], t)
 	end
 end
+-- The tree uses the centre of its header for Nanotech, so it has no
+-- weapon carousel. Keep a direct, clickable route in both directions.
+local EMPTY = {
+	"Resume play with a weapon", "Reprenez le jeu avec une arme",
+	"Mit einer Waffe weiterspielen", "Vuelve al juego con un arma",
+	"Riprendi il gioco con un’arma",
+}
+local function shortcut(v, y)
+	local tree = v.kind == "ratchet"
+	local target
+	for _, entry in v.strip do
+		if (entry.grid ~= "ratchet") == tree then target = entry.grid; break end
+	end
+	if not tree and not target then return end
+	local x, half = tree and 816 or 768, tree and 158 or 110
+	local label = if tree then L.h.weapons else "Ratchet"
+	local edge = if target then GOLD else "668699ff"
+	box(x - half, y - 48, half * 2, 96, "113c5bff", "072643ff", 2, edge)
+	text("bold", 31, "c", edge, x, y - 19, label)
+	if target then
+		local key = if tree then (if s.pad then "L1 / R1" else "Q / E") else (if s.pad then "L3" else "H")
+		s.keycap(x, y + 20, key)
+		s.strip[#s.strip + 1] = { x, y, target, half, 48 }
+	else
+		text("plain", 22, "c", PALE, x, y + 18, EMPTY[(v.lang or 0) + 1] or EMPTY[1], 292)
+	end
+end
 local function header(v)
 	local l, r, y = 46 - s.ox, 2514 + s.ox, 46 - s.oy
 	fill({ 30, 0, r - l, 0, r - l, 106, r - l - 30, 130, 0, 130, 0, 26 }, "15517aee", "04152ef0", l, y)
@@ -510,7 +537,8 @@ local function header(v)
 		star[#star + 1] = q * sin(rad(36 * i)); star[#star + 1] = -q * cos(rad(36 * i))
 	end
 	fill(star, "ffe08aff", "ffc04aff", x, m)
-	text("head", 57, "l", WHITE, l + 160, m + 3, "ARSENAL MASTERY")
+	text("head", 57, "l", WHITE, l + 160, m + 3, "ARSENAL MASTERY", 430)
+	shortcut(v, m)
 	if v.kind == "ratchet" then
 		text("plain", 28, "l", PALE, 1010, y + 44, L.nanotech)
 		text("bold", 35, "l", WHITE, 1022 + width(L.nanotech, 28), y + 42, tostring(v.nanotech))
@@ -586,7 +614,7 @@ local function footer(v)
 	}
 	if v.panel and v.panel.pair then all[#all + 1] = { k.space, h.pair, "triangle" } end
 	all[#all + 1] = { k.back, h.back, "square" }
-	all[#all + 1] = { "Q / E", tree and h.weapons or h.weapon, nil, "L1 / R1" }
+	if #v.strip > 1 then all[#all + 1] = { "Q / E", tree and h.weapons or h.weapon, nil, "L1 / R1" } end
 	all[#all + 1] = { k.esc, h.leave, "circle" }
 	local function wide(q)
 		if not s.pad then return math.max(42, width(q[1], 23, "bold") + 28) end
@@ -904,14 +932,38 @@ local function pointer()
 end
 local KEYS = {
 	{ "left", 0x8000, "ArrowLeft", "KeyA" }, { "right", 0x2000, "ArrowRight", "KeyD" }, { "up", 0x1000, "ArrowUp", "KeyW" }, { "down", 0x4000, "ArrowDown", "KeyS" },
-	{ "take", 0x40, "Enter", "NumpadEnter" }, { "back", 0x80, "Backspace", "Delete" }, { "swap", 0x10, "Space" }, { "before", 4, "KeyQ" }, { "after", 8, "KeyE" },
+	{ "take", 0x40, "Enter", "NumpadEnter" }, { "back", 0x80, "Backspace", "Delete" }, { "swap", 0x10, "Space" },
 	{ "leave", 0x20, "Escape" },
 }
 local MOVE = { left = { -1, 0 }, right = { 1, 0 }, up = { 0, -1 }, down = { 0, 1 } }
+local function tab_key(name)
+	return omni.key(name) or (omni.pressed and omni.pressed(name)) or false
+end
+local function tabs()
+	local q, e = tab_key("KeyQ"), tab_key("KeyE")
+	local before = q or bit32.band(Page.pad or 0, 4) ~= 0
+	local after = e or bit32.band(Page.pad or 0, 8) ~= 0
+	return before, after, q or e
+end
+-- A tab tap can start and finish while a long page is still drawing.
+-- Keep the latest one. Buy/refund action edges are never queued.
+function Page.tabs()
+	if not s then return false end
+	local before, after, typed = tabs()
+	local back, nextTab = before and not s.before, after and not s.after
+	s.before, s.after, s.sampled = before, after, true
+	if back ~= nextTab then
+		s.route = { step = if back then -1 else 1, pad = not typed }
+	end
+	return before or after
+end
+function Page.jump(grid, pad)
+	if s then s.route = { grid = grid, pad = pad } end
+end
 local function input()
 	local pad = (Page.pad or 0)
 	local hit, held = {}, {}
-	local typed = omni.key("MouseLeft")
+	local typed = omni.key("MouseLeft") or (s.route and not s.route.pad)
 	for i, k in KEYS do
 		for n = 3, #k do held[i] = held[i] or omni.key(k[n]) end
 		typed = typed or held[i]
@@ -937,6 +989,7 @@ end
 function Page.open(logic, grid)
 	s = { logic = logic, grid = grid, kept = {}, down = {}, wait = {}, strip = {}, buttons = {}, ready = {}, time = 0, typed = 0, mute = 0, was = Page.pad or 0, pad = (Page.pad or 0) ~= 0, fresh = true, click = true }
 	s.keycap = keycap
+	s.before, s.after = tabs()
 	for _, k in KEYS do s.wait[k[1]] = true end
 	s.ox, s.oy = size()
 	ask()
@@ -972,7 +1025,7 @@ local function mouse()
 		if x >= b[1] and x <= b[1] + b[3] and y >= b[2] and y <= b[2] + b[4] then return b[5] == "take" and "take" or "pair", b[5] end
 	end
 	for _, b in s.strip do
-		if math.abs(x - b[1]) < 62 and math.abs(y - b[2]) < 60 then return "grid", b[3] end
+		if math.abs(x - b[1]) < (b[4] or 62) and math.abs(y - b[2]) < (b[5] or 60) then return "grid", b[3] end
 	end
 end
 local function claim(text)
@@ -982,6 +1035,8 @@ local function claim(text)
 end
 function Page.tick()
 	if not s then return end
+	if not s.sampled then Page.tabs() end
+	s.sampled = false
 	local sound
 	local ox, oy = size()
 	if ox ~= s.ox or oy ~= s.oy then s.ox, s.oy, s.fresh = ox, oy, true end
@@ -991,18 +1046,31 @@ function Page.tick()
 		return nil
 	end
 	local was, grid = s.sel, s.grid
+	local route = s.route
+	s.route = nil
+	if route and #s.view.strip > 1 then
+		s.pad, s.click = route.pad, true
+		s.sure = nil
+		if route.grid then
+			s.kept[s.grid] = s.sel
+			s.grid, s.sel = route.grid, s.kept[route.grid]
+		else
+			change(route.step)
+		end
+		ask()
+		s.fresh = false
+		return claim(draw("move"))
+	end
 	for k, d in MOVE do
 		if hit[k] then s.sel = toward(d[1], d[2]) or s.sel end
 	end
 	local what, id = mouse()
 	if what == "over" or what == "node" then s.sel = id end
 	if s.sel ~= was then sound = "move" end
-	if hit.before or hit.after or what == "grid" then
-		if what == "grid" then
-			s.kept[s.grid] = s.sel
-			s.grid = id
-			s.sel = s.kept[id]
-		else change(hit.after and 1 or -1) end
+	if what == "grid" then
+		s.kept[s.grid] = s.sel
+		s.grid = id
+		s.sel = s.kept[id]
 		sound = "move"
 	end
 	local acted
@@ -1021,7 +1089,7 @@ function Page.tick()
 		end
 	end
 	if hit.back and still and not acted then sound = press("back") or sound; acted = true end
-	if s.sure and (s.sel ~= s.sure or hit.before or hit.after or what == "grid") then s.sure = nil end
+	if s.sure and (s.sel ~= s.sure or what == "grid") then s.sure = nil end
 	if sound or acted or s.sel ~= was then ask(); s.fresh = true end
 	if s.fresh or not s.text then
 		s.fresh = false

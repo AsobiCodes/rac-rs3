@@ -64,6 +64,7 @@ pub(super) struct Res {
 	reduce: wgpu::RenderPipeline,
 	pub(super) latlong: wgpu::RenderPipeline,
 	backdrop: wgpu::RenderPipeline,
+	joined: Option<wgpu::RenderPipeline>,
 	bgroup: wgpu::BindGroup,
 	/// [PC] perf (b118 C2): the compute reduction (None with RAC_C2=0).
 	par: Option<skyreduce::Par>,
@@ -104,9 +105,9 @@ impl SkyModel {
 	}
 
 	/// Draws the backdrop while the new sky is on: first in the sky step of a pass whose group 0 holds level uniforms.
-	pub(in crate::viewer) fn backdrop(&self, pass: &mut wgpu::RenderPass<'_>) {
+	pub(in crate::viewer) fn backdrop(&self, pass: &mut wgpu::RenderPass<'_>, joined: bool) {
 		if let (Some(_), Some(r)) = (self.live(), self.res.get()) {
-			pass.set_pipeline(&r.backdrop);
+			pass.set_pipeline(if joined { r.joined.as_ref().expect("joined backdrop pipeline") } else { &r.backdrop });
 			pass.set_bind_group(1, &r.bgroup, &[]);
 			pass.draw(0..3, 0..1);
 		}
@@ -272,17 +273,19 @@ impl Gpu {
 		let bmod = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("sky backdrop"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("sky backdrop", src.into())) });
 		let ulayout = crate::viewer::registry::input(&self.pipeline,0);
 		let bpl = crate::viewer::registry::layout(&device, &wgpu::PipelineLayoutDescriptor { label: Some("sky backdrop"), bind_group_layouts: &[Some(&ulayout), Some(&self.tex_layout)], immediate_size: 0 });
-		let backdrop = crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
+		let backdrop_pipe = |compare| crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
 			label: Some("sky backdrop"),
 			layout: Some(&bpl),
 			vertex: wgpu::VertexState { module: &bmod, entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
 			fragment: Some(wgpu::FragmentState { module: &bmod, entry_point: Some("fs_backdrop"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: self.config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
 			primitive: Default::default(),
-			depth_stencil: Some(wgpu::DepthStencilState { format: self.depth_format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+			depth_stencil: Some(wgpu::DepthStencilState { format: self.depth_format, depth_write_enabled: Some(false), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default() }),
 			multisample: wgpu::MultisampleState { count: crate::viewer::targets::msaa(), ..Default::default() },
 			multiview_mask: None,
 			cache: None,
 		});
+		let backdrop = backdrop_pipe(wgpu::CompareFunction::Always);
+		let joined = (super::join_requested() || crate::serve::on()).then(|| backdrop_pipe(wgpu::CompareFunction::LessEqual));
 		let bgroup = device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("sky backdrop"),
 			layout: &self.tex_layout,
@@ -302,7 +305,7 @@ impl Gpu {
 			Some(par)
 		});
 		let par = par.flatten();
-		Res { colour, depth, faces, rgroup, ubufs, map, rbuf, reduce, latlong, backdrop, bgroup, par }
+		Res { colour, depth, faces, rgroup, ubufs, map, rbuf, reduce, latlong, backdrop, joined, bgroup, par }
 	}
 }
 

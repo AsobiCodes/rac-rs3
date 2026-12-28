@@ -43,8 +43,8 @@ pub(super) fn log() -> bool {
 
 #[derive(Default)]
 pub(super) struct Hits {
-	/// (feed id, tag, place, fields left, upgraded discharge)
-	live: Vec<(u32, u8, [f32; 3], u8, bool)>,
+	/// (feed id, family index, place, fields left, resolved effect tag)
+	live: Vec<(u32, u8, [f32; 3], u8, u8)>,
 	serial: u32,
 }
 
@@ -54,25 +54,34 @@ impl Hits {
 	}
 
 	/// Each retired shot retains its launching family across hand changes.
-	pub fn sample(&mut self, ended: &[(u8, [f32; 3], bool)], out: &mut Vec<WfxPoint>) {
+	pub fn sample(&mut self, ended: &[(u8, [f32; 3], bool, u8)], out: &mut Vec<WfxPoint>) {
 		for h in &mut self.live {
 			h.3 = h.3.saturating_sub(1);
 		}
 		self.live.retain(|h| h.3 > 0);
-		for &(index, pos, storm) in ended {
+		for &(index, pos, storm, version) in ended {
 			let base = ALL[index as usize].base;
 			if super::tracks::storm::family(base) { continue; } // g42
 			if scale(base).is_some() && crate::weapon_options::enabled(index as usize) {
 				self.serial = self.serial.wrapping_add(1);
-				self.live.push((self.serial, TAG + index, pos, LIVE, storm));
+				// Resolve once from the retired shot. A level-up or weapon change
+				// during the following fields must not recolour its lingering hit.
+				let tag = if base == 0x7f && super::lash::red(version) {
+					super::lash::HIT
+				} else if storm {
+					super::STORM_HIT
+				} else {
+					TAG + index
+				};
+				self.live.push((self.serial, index, pos, LIVE, tag));
 				if log() {
 					eprintln!("[wfx hit] family {:#04x} id {} at {:.2?}", base, self.serial, pos);
 				}
 			}
 		}
-		for &(id, tag, pos, _, storm) in &self.live {
-			if crate::weapon_options::enabled((tag - TAG) as usize) {
-				out.push(point(if storm { super::STORM_HIT } else { tag }, id, pos));
+		for &(id, index, pos, _, tag) in &self.live {
+			if crate::weapon_options::enabled(index as usize) {
+				out.push(point(tag, id, pos));
 			}
 		}
 	}

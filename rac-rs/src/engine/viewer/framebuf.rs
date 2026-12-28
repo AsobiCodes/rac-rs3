@@ -55,6 +55,7 @@ fn class(len: u64) -> u64 {
 }
 
 fn plain(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let _cpu = super::profile::span("frame_new");
     let _alloc = crate::viewer::framecsv::events::event("buffer", label, size as usize);
 	device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(4).next_multiple_of(4), usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
 }
@@ -77,8 +78,16 @@ pub(crate) fn frame_begin(device: &wgpu::Device) {
 		p.free.entry(k).or_default().push((b, last));
 	}
 	// Buffers (pooled or kept) unused for `KEEP_FRAMES` frames are dropped.
-	p.free.retain(|_, v| {
-		v.retain(|&(_, f)| keep(f, last));
+    let linger=crate::devtune::f32("frame_spare",0.)>0.5;
+	p.free.retain(|&(usage,cap), v| {
+        // Keep only the newest small vertex buffer in each size class
+        // through a short gap between effects. At most 4 MiB in total.
+        let extra=linger && usage==wgpu::BufferUsages::VERTEX.bits() && cap<=2<<20;
+        let mut left=v.len();
+        v.retain(|&(_,f)|{
+            left-=1;
+            keep(f,last) || (extra && left==0 && last.wrapping_sub(f)<96)
+        });
 		!v.is_empty()
 	});
 	p.kept.retain(|_, k| keep(k.frame, last));

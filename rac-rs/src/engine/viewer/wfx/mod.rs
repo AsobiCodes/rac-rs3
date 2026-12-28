@@ -322,7 +322,18 @@ impl WeaponFx {
 		let live = look_lash::path(&pts);
 		self.retail.lash = live.and_then(|_| look_lash::path(&pair.cur));
 		if live.is_some() || !pair.lash.is_empty() {
-			self.lash_motion.draw(live, self.retail.lash, &pair.lash, alpha, frames, self.retail.view.map_or(2, |v| v.selector), &mut self.lash_mesh);
+			// A surviving swing may have no camera or the next weapon's view.
+			// Only a view carrying the lash anchors owns its upgrade selector.
+			let selector = match self.retail.view {
+				// Retail strip identification always uses the true selector.
+				// The pack's optional dye applies only to the replacement.
+				Some(v) if v.lash_edges.is_some() && v.selector >= 2 => v.selector,
+				_ => match pts.iter().find(|p| p.tag == look_lash::TAG).and_then(|p| p.rgb) {
+					Some(rgb) if rgb == look_lash::early_glow() => 0,
+					_ => 2,
+				},
+			};
+			self.lash_motion.draw(live, self.retail.lash, &pair.lash, alpha, frames, selector, &mut self.lash_mesh);
 			if crate::devtune::f32("wfx_dump_lamps", 0.) > 0. {
 				eprintln!("[wfx lash display] field {frames} prev {:?} alpha {alpha} eye {:?} links {live:?}", pair.prev_frames, self.eye);
 			}
@@ -396,7 +407,7 @@ impl WeaponFx {
 		let wearer = if !sprite && veil > 0. {
 			obs.iter().find(|o| self.rows[o.row as usize].look.parts.iter()
 				.any(|p| matches!(p.kind, rows::Kind::Cells { flat: false })))
-				.map(|o| super::shield_track::bubble().unwrap_or((o.pos, 0.95)))
+				.map(|o| super::shield_track::displayed_bubble().unwrap_or((o.pos, 0.95)))
 		} else { None };
 		if !sprite { self.retail.wearer = wearer.map(|(c, r)| (c, r, veil)); }
 		for (o, field) in obs.iter().zip(raw) {

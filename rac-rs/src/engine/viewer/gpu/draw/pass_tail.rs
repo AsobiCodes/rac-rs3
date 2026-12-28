@@ -67,8 +67,11 @@ impl Gpu {
 			}
 			None => (&self.moby_pipelines, &self.moby_cull),
 		};
-		let pipelines=family.filter(|_|draws.iter().any(|d|d.cull==0)).map_or(pipelines,|f|pipelines.for_family(f));
-        let culled=family.filter(|_|draws.iter().any(|d|d.cull!=0)).map_or(culled,|f|culled.for_family(f));
+        let kinds = filtered.and_then(|pair|pair.family_culls);
+        let pipelines=family.filter(|_|kinds.map_or_else(||draws.iter().any(|d|d.cull==0),|k|k[0]))
+            .map_or(pipelines,|f|pipelines.for_family(f));
+        let culled=family.filter(|_|kinds.map_or_else(||draws.iter().any(|d|d.cull!=0),|k|k[1]))
+            .map_or(culled,|f|culled.for_family(f));
         let glass = if std::ptr::eq(batch,&scene.props) {
             super::super::glass::ranges(Some(scene), &[],false)
         } else if std::ptr::eq(batch,&scene.clip_batch) {

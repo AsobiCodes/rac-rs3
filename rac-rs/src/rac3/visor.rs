@@ -5,9 +5,7 @@
 //! The pane's file is built in; `visor/7f5747e8bea34c02.pane` in the folder of the material library takes its place. RAC_TUNE helmet_glass=0: none.
 use crate::scene::MobyRec;
 use rac_engine::viewer::studio::visor;
-use rac_formats::level::Texture;
 use rac_formats::mobies::MobyClass;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const FILE: &str = "visor/7f5747e8bea34c02.pane";
@@ -53,7 +51,7 @@ pub fn key(unit: u32) -> Option<u32> {
 }
 
 /// The glass of `helmet` (our model of it, drawn under `unit`).
-pub fn make(unit: u32, identity: u64, helmet: &MobyClass, tex: &mut HashMap<u32, Texture>) -> Option<(u32, MobyClass)> {
+pub fn make(unit: u32, identity: u64, helmet: &MobyClass, tex: &mut rac_engine::viewer::gpu::plan64::Images) -> Option<(u32, MobyClass)> {
 	if identity != crate::studio::HELMET || !visor::on() {
 		return None;
 	}
@@ -79,7 +77,7 @@ pub fn make(unit: u32, identity: u64, helmet: &MobyClass, tex: &mut HashMap<u32,
 	c.metal.clear();
 	c.shadow_prims.clear();
 	c.collision = None;
-	tex.entry(visor::KEY).or_insert_with(visor::picture);
+	tex.ensure_with(visor::KEY, visor::picture);
 	Some((key, c))
 }
 

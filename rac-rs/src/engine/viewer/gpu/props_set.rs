@@ -189,13 +189,18 @@ impl Gpu {
 			let (mut pose, mut jobs): (Vec<super::gpuskin::PoseEntry>, Vec<PoseJob>) = (if old { std::mem::take(&mut scene.props_pose) } else { Vec::new() }, Vec::new());
 			let total = {
 				let _s = super::profile::span("props_slots");
-				if !old && inst.is_empty() {
+				// A layout replacement clears instance records but leaves the pose
+				// buffer intact. Equal nonzero tokens still require the same base
+				// and length in place_direct. Unknown sources always upload.
+				let stable = super::gpuskin::stable_upload();
+				if !stable { pg.stable.clear(); }
+				if !old && !stable && inst.is_empty() {
 					pg.reuse.forget(); // a new scene or a layout rebuild: the GPU buffer's entries are no longer the last build's
 				}
 				pg.reuse.lean.clear();
 				pg.reuse.lean.extend(pg.lean.reaches());
 				let sink = if old { PoseSink::Mirror(&mut pose) } else { PoseSink::Jobs(&mut jobs) };
-				build_records(&srcs, &scene.props_ranges, &scene.props_rad, &|si| props.get(si).map_or(0, |p| born.of(fx_posed.contains_key(&si), si, &|| pose_key(p))), &mut pg.reuse, &mut inst, sink, &mut rad)
+				build_records(&srcs, &scene.props_ranges, &scene.props_rad, &|si| props.get(si).map_or(0, |p| born.of(fx_posed.contains_key(&si), si, &|| pose_key(p))), &mut pg.reuse, &mut inst, sink, &mut rad, stable.then_some(&mut pg.stable))
 			};
 			pg.lean.claim(&mut jobs, &inst);
 			let jobs = (!old).then_some(&jobs[..]);
@@ -409,20 +414,39 @@ fn max_len2(ps: &[[f32; 3]]) -> f32 {
 /// the entries of a pose with last build's token and place instead of writing them again, and lists the ranges it wrote.
 /// [PC] nprops: `sink` takes the poses (the CPU mirror, or the direct mode's job list); gives the entries placed.
 #[allow(clippy::too_many_arguments)]
-fn build_records<'a>(srcs: &[SlotSrc<'a>], ranges: &[std::ops::Range<usize>], model_rad: &[f32], tok: &dyn Fn(usize) -> u64, reuse: &mut super::pose_reuse::PoseReuse, inst: &mut Vec<super::gpuskin::PropInst>, mut sink: PoseSink<'_, 'a>, rad: &mut Vec<f32>) -> usize {
+fn build_records<'a>(srcs: &[SlotSrc<'a>], ranges: &[std::ops::Range<usize>], model_rad: &[f32], tok: &dyn Fn(usize) -> u64, reuse: &mut super::pose_reuse::PoseReuse, inst: &mut Vec<super::gpuskin::PropInst>, mut sink: PoseSink<'_, 'a>, rad: &mut Vec<f32>, mut stable: Option<&mut Vec<(u64, u8)>>) -> usize {
 	use super::gpuskin::{PropInst, KIND_ACTOR, KIND_CAST, KIND_DEFERRED, KIND_PROP};
 	// [PC] perf: `inst` still holds last upload's records; `put_inst` overwrites them in place and lists the changed slots.
 	rad.clear();
 	reuse.begin_in(&sink);
 	let mut idirty = std::mem::take(&mut reuse.inst_dirty);
 	let full = super::super::gpuskin::full_pose_upload();
-	// [PC] perf: lookup only (the pose order follows `srcs`), so the cheap hasher instead of SipHash; kept across frames for its capacity (emptied here).
+	// Lookup only. Each distinct source still occupies one consecutive range.
 	let mut bases = std::mem::take(&mut reuse.bases);
 	bases.clear();
 	let lean = std::mem::take(&mut reuse.lean);
-	let mut add = |ps: &'a [[f32; 3]], ns: &'a [[f32; 3]], n: usize, si: usize| -> (u32, f32) {
-		*bases.entry((ps.as_ptr() as usize, ns.as_ptr() as usize, n)).or_insert_with(|| reuse.place_in(&mut sink, if full { 0 } else { tok(si) }, ps, ns, n, || lean.iter().find(|l| l.0 == si).map_or_else(|| max_len2(&ps[..n]).sqrt(), |l| l.1 * 1.02)))
+	// Place long-lived jobs first. A changing mesh near the start of
+	// the slot table can then grow, vanish or shrink without moving
+	// every static pose behind it. The order of draws stays untouched.
+	let mut add = |ps: &'a [[f32; 3]], ns: &'a [[f32; 3]], n: usize, si: usize, known: Option<u64>| -> (u32, f32) {
+		*bases.entry((ps.as_ptr() as usize, ns.as_ptr() as usize, n)).or_insert_with(|| reuse.place_in(&mut sink, if full { 0 } else { known.unwrap_or_else(|| tok(si)) }, ps, ns, n, || lean.iter().find(|l| l.0 == si).map_or_else(|| max_len2(&ps[..n]).sqrt(), |l| l.1 * 1.02)))
 	};
+	if let Some(history) = stable.as_deref_mut() {
+		history.resize(srcs.len(), (0, 0));
+		for (si, (src, r)) in srcs.iter().zip(ranges).enumerate() {
+			let (ps, ns) = match src {
+				SlotSrc::Prop(j) | SlotSrc::Cast(j) => (j.ps, j.ns),
+				SlotSrc::Deferred { ps, ns } => (*ps, *ns),
+				_ => { history[si] = (0, 0); continue; }
+			};
+			let n = ps.len().min(ns.len()).min(r.len());
+			let token = if n == 0 { 0 } else { tok(si) };
+			let (last, age) = history[si];
+			let held = if token != 0 && token == last { age.saturating_add(1) } else { 0 };
+			history[si] = (token, held);
+			if held >= 8 { add(ps, ns, n, si, Some(token)); }
+		}
+	}
 	for (si, (src, r)) in srcs.iter().zip(ranges).enumerate() {
 		let len = r.len();
 		let mrad = model_rad.get(si).copied().unwrap_or(f32::INFINITY);
@@ -434,7 +458,7 @@ fn build_records<'a>(srcs: &[SlotSrc<'a>], ranges: &[std::ops::Range<usize>], mo
         }
 		let mut bound = mrad;
 		let mut add = |ps: &'a [[f32; 3]], ns: &'a [[f32; 3]], n: usize, actor: bool| -> u32 {
-			let (b, pr) = add(ps, ns, n, si);
+			let (b, pr) = add(ps, ns, n, si, stable.as_ref().map(|h| h[si].0));
 			bound = match (n == len, actor) {
 				(true, _) => pr,
 				(false, false) => pr.max(mrad),

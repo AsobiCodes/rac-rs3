@@ -53,11 +53,19 @@ impl Pose {
 		let mut wardrobe=rac_engine::viewer::studio::Wardrobe::default();
 		let mut maps=std::collections::HashMap::new();
 		wardrobe.wear(0,tier,0x24_0000,class,&mut maps);
-		if maps.is_empty(){return None}
+		let log = rac_engine::devtune::f32("menu_idle_log", 0.) > 0.5;
+		if maps.is_empty() {
+			if log { eprintln!("menu suit: tier={tier} fallback=retail"); }
+			return None;
+		}
 		let basis=[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
 		let matrices=wardrobe.pose(0,0.,[0.;3],basis,&std::sync::Arc::new(self.matrices.clone()));
 		if class.skin.iter().any(|s|s.joints.iter().any(|&i|i as usize>=matrices.len())) {return Some(Err("invalid preview rig".into()))}
 		let (pos,normals)=rac_formats::anim::skin(class,&matrices);
+		if log {
+			eprintln!("menu suit: file={tier}.rskin crc32={:08x} vertices={} triangles={} maps={}",
+				wardrobe.fingerprint(0), pos.len(), class.mesh.faces.len(), maps.len());
+		}
 		crate::orbit::hero::note(class, Some(wardrobe)); // [P86 UI]
 		let mut mesh=std::mem::replace(&mut class.mesh,rac_formats::mesh::Mesh::new(String::new()));
 		mesh.positions=pos;

@@ -22,6 +22,7 @@ macro_rules! here {
 
 pub mod achievements;
 pub mod scan_gate;
+pub(crate) mod portrait;
 pub mod camera_turn;
 pub mod camera_obstacles;
 pub mod camera_cables;
@@ -51,6 +52,7 @@ pub mod devtune;
 pub mod serve;
 pub mod solid;
 pub mod diag;
+pub mod disc_awake; // [PC] the drive with the disc image does not sleep while a game runs
 pub mod dialog_linux;
 pub mod display_res;
 #[cfg(any(test, target_os = "linux"))]

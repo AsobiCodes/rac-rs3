@@ -5,6 +5,10 @@ use super::detail_key;
 use rac_formats::mobies::{MobyClass, Skin};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use crate::viewer::profile::span;
+mod fast;
+mod prime;
 
 #[derive(Clone, Copy)]
 struct Point {
@@ -15,9 +19,11 @@ struct Point {
 }
 #[derive(Clone)]
 pub(super) struct Form {
-	points: Vec<Point>,
+	points: Arc<Vec<Point>>,
+	/// Already split, still unlabelled. When present it replaces the points allocation.
+	staged: Option<Arc<prime::Buffers>>,
 	/// The original face each triangle belongs to (`parse`), then its texture slot (`read_inner`).
-	tri: Vec<(u32, [u32; 3])>,
+	tri: Arc<Vec<Face>>,
 	cuts: [usize; 3],
 	remove_chrome: bool,
 	/// [P83 OWN-PAGE] The share of the triangles whose texture place lies in that of the original face they belong to: 1 = the page has the
@@ -55,25 +61,63 @@ impl Form {
 		crate::refused::check(path, Self::read_inner(c, path, id, figure), "a model that does not fit the body, or of a wrong form or size: the PS2 model stays")
 	}
 	fn read_inner(c: &MobyClass, path: &Path, id: u64, figure: bool) -> Option<Self> {
-		let mut form = match super::ahead::form(path, id, figure) {
+		let cached = {
+			let _span = span("form_lookup");
+			super::ahead::form(path, id, figure)
+		};
+		let mut form = match cached {
 			Some(f) => f,
 			None => Self::parse(c, path, id, figure)?,
 		};
-		super::ahead::again(path, id, figure, &form);
-		for t in &mut form.tri {
-			t.0 = c.mesh.faces.get(t.0 as usize)?.0;
+		{
+			let _span = span("form_cache");
+			super::ahead::again(path, id, figure, &form);
+		}
+		let _span = span("form_bind");
+		if let Some(tri) = Arc::get_mut(&mut form.tri) {
+			for t in tri { t.0 = c.mesh.faces.get(t.0 as usize)?.0; }
+		} else {
+			// The shelf retains the unbound slot numbers. Never overwrite them.
+			let mut tri = Vec::with_capacity(form.tri.len());
+			for &(slot, f) in form.tri.iter() {
+				tri.push((c.mesh.faces.get(slot as usize)?.0, f));
+			}
+			form.tri = Arc::new(tri);
 		}
 		Some(form)
 	}
+	pub(super) fn shelf_copy(&self) -> Self {
+		if fast::enabled() || self.staged.is_some() { return self.clone(); }
+		Self { points: Arc::new((*self.points).clone()), staged: None, tri: Arc::new((*self.tri).clone()), ..*self }
+	}
+	fn count(&self) -> usize {
+		self.staged.as_ref().map_or(self.points.len(), |b| b.len())
+	}
 	pub(super) fn bytes(&self) -> usize {
-		self.points.len() * size_of::<Point>() + self.tri.len() * size_of::<(u32, [u32; 3])>()
+		let bytes = self.staged.as_ref().map_or(self.points.len() * size_of::<Point>(), |b| b.bytes());
+		bytes + self.tri.len() * size_of::<Face>()
 	}
 	/// The file taken apart and checked against the body's geometry (which `id` stands for); no texture slots yet.
 	pub(super) fn parse(c: &MobyClass, path: &Path, id: u64, figure: bool) -> Option<Self> {
-		let size = crate::slim::size(path).ok()?;
-		sane((44..=16_777_216).contains(&size))?;
-		let bytes = crate::slim::read(path).ok()?;
-		let data = &mut bytes.as_slice();
+		let read = span("form_read");
+		let cached = if figure { super::ahead::gear::figure(path) } else { None };
+		let cached = if cached.is_some() {
+			cached
+		} else {
+			let size = crate::slim::size(path).ok()?;
+			sane((44..=16_777_216).contains(&size))?;
+			if figure { None } else { super::ahead::gear::get(path, size) }
+		};
+		let fresh;
+		let bytes = if let Some(ref b) = cached {
+			b.as_slice()
+		} else {
+			fresh = crate::slim::read(path).ok()?;
+			fresh.as_slice()
+		};
+		drop(read);
+		let _span = span("form_parse");
+		let data = &mut &bytes[..];
 		sane(&take::<8>(data)? == b"DETAIL01" && u64::from_le_bytes(take(data)?) == id)?;
 		let n = word(data)? as usize;
 		let m = word(data)? as usize;
@@ -86,6 +130,19 @@ impl Form {
 		// widen the bound for matching source geometry, with room for its rim.
 		let extent = c.mesh.positions.iter().flatten().fold(0.0_f32, |r, x| r.max(x.abs()));
 		let bound = (extent + 0.125).clamp(32., 64.);
+		if fast::enabled() {
+			if prime::enabled() && (n < 16384 || !prime::parallel()) {
+				let (buffers, tri, kept) = prime::Buffers::parse(c, data, n, bound, figure)?;
+				return Some(Self {
+					points: Arc::default(), staged: Some(Arc::new(buffers)),
+					tri: Arc::new(tri), cuts, remove_chrome: extra & 1 != 0, kept,
+				});
+			}
+			let (points, tri, kept) = fast::parse(c, data, n, bound, figure)?;
+			return Some(Self {
+				points: Arc::new(points), staged: None, tri: Arc::new(tri), cuts, remove_chrome: extra & 1 != 0, kept,
+			});
+		}
 		let mut points = Vec::with_capacity(n);
 		let mut tri = Vec::with_capacity(m);
 		for _ in 0..n {
@@ -125,8 +182,9 @@ impl Form {
 		}
 		let kept = if looked == 0 { 1. } else { kept as f32 / looked as f32 };
 		Some(Self {
-			points,
-			tri,
+			points: Arc::new(points),
+			staged: None,
+			tri: Arc::new(tri),
 			cuts,
 			remove_chrome: extra & 1 != 0,
 			kept,
@@ -146,20 +204,30 @@ impl Form {
 			});
 		}
 		Some(Self {
-			points,
-			tri: c.mesh.faces.clone(),
+			points: Arc::new(points),
+			staged: None,
+			tri: Arc::new(c.mesh.faces.clone()),
 			cuts: [c.colour_start, c.second_last_start, c.last_start],
 			remove_chrome: false,
 			kept: 1.,
 		})
 	}
 	fn install(self, c: &mut MobyClass, label: f32) {
-		c.mesh.positions = self.points.iter().map(|p| p.p).collect();
-		c.mesh.normals = self.points.iter().map(|p| p.n).collect();
-		c.mesh.uvs = self.points.iter().map(|p| [label + p.uv[0], p.uv[1]]).collect();
-		c.mesh.faces = self.tri;
+		let _span = span("form_install");
+		if let Some(data) = self.staged {
+			prime::Buffers::install(data, c, label);
+		} else if fast::enabled() && self.points.len() >= 16384 && prime::parallel() {
+			prime::install(c, &self.points, label);
+		} else if fast::enabled() {
+			fast::install(c, &self.points, label);
+		} else {
+			c.mesh.positions = self.points.iter().map(|p| p.p).collect();
+			c.mesh.normals = self.points.iter().map(|p| p.n).collect();
+			c.mesh.uvs = self.points.iter().map(|p| [label + p.uv[0], p.uv[1]]).collect();
+			c.skin = self.points.iter().map(|p| p.s).collect();
+		}
+		c.mesh.faces = Arc::unwrap_or_clone(self.tri);
 		c.mesh.strip_phase.clear();
-		c.skin = self.points.iter().map(|p| p.s).collect();
 		c.normals.clone_from(&c.mesh.normals);
 		[c.colour_start, c.second_last_start, c.last_start] = self.cuts;
 		if self.remove_chrome {
@@ -169,15 +237,17 @@ impl Form {
 	// Works on new content before a local sculpt is available. Only bend smooth
 	// patches within the same rigid chart. Keep positional duplicates together.
 	fn split(&mut self) -> Option<()> {
-		let n = self.points.len();
+		sane(self.staged.is_none())?;
+		let points = Arc::make_mut(&mut self.points);
+		let n = points.len();
 		let mut edges = BTreeMap::new();
 		let mut groups: Vec<_> = (0..n).collect();
 		let mut faces = Vec::with_capacity(self.tri.len() * 4);
-		for &(slot, [i, j, k]) in &self.tri {
+		for &(slot, [i, j, k]) in self.tri.iter() {
 			// A corner in another joint's rest frame must never contribute an
 			// intermediate point. Leave the entire hinge in the supplied shape.
-			let cp = self.points.get(i as usize)?.s;
-			if self.points.get(j as usize)?.s != cp || self.points.get(k as usize)?.s != cp {
+			let cp = points.get(i as usize)?.s;
+			if points.get(j as usize)?.s != cp || points.get(k as usize)?.s != cp {
 				faces.push((slot, [i, j, k]));
 				continue;
 			}
@@ -186,10 +256,10 @@ impl Form {
 				if let Some(q) = edges.get(&pair) {
 					return Some(*q);
 				}
-				let q = self.points.len() as u32;
+				let q = points.len() as u32;
 				let (a, b) = (pair.0 as usize, pair.1 as usize);
-				let p = midpoint(*self.points.get(a)?, *self.points.get(b)?)?;
-				self.points.push(p);
+				let p = midpoint(*points.get(a)?, *points.get(b)?)?;
+				points.push(p);
 				groups.push(groups[a]);
 				edges.insert(pair, q);
 				Some(q)
@@ -199,18 +269,18 @@ impl Form {
 				faces.push((slot, v));
 			}
 		}
-		let mut order: Vec<usize> = (0..self.points.len()).collect();
+		let mut order: Vec<usize> = (0..points.len()).collect();
 		order.sort_by_key(|&i| groups[i]);
 		let mut inv = vec![0u32; order.len()];
 		for (k, &i) in order.iter().enumerate() {
 			inv[i] = k as u32;
 		}
 		self.cuts = self.cuts.map(|cut| order.partition_point(|&i| groups[i] < cut));
-		self.points = order.iter().map(|&i| self.points[i]).collect();
-		self.tri = faces
+		self.points = Arc::new(order.iter().map(|&i| self.points[i]).collect());
+		self.tri = Arc::new(faces
 			.into_iter()
 			.map(|(slot, f): Face| (slot, f.map(|i| inv[i as usize])))
-			.collect();
+			.collect());
 		Some(())
 	}
 }
@@ -259,6 +329,9 @@ pub fn equipment(c: &mut MobyClass) -> bool {
     }
     false
 }
+pub(super) fn equipment_tiers(quality: u32) -> [&'static str; 2] {
+    if quality>=3 {["close","play"]} else {["play","close"]}
+}
 /// The files that can stand for this prop, the first choice first (path, id, no figure).
 pub(super) fn equipment_files(c: &MobyClass) -> Vec<(std::path::PathBuf, u64, bool)> {
     use std::sync::OnceLock;
@@ -273,7 +346,7 @@ pub(super) fn equipment_files(c: &MobyClass) -> Vec<(std::path::PathBuf, u64, bo
     if keys.is_empty(){return none}
     let id=detail_key::key(c);
     if !keys.contains(&id){return none}
-    let choices=if profile.quality>=3 {["close","play"]} else {["play","close"]};
+    let choices=equipment_tiers(profile.quality);
     choices.map(|tier|(root.join(tier).join(format!("{id:016x}.mesh")),id,false)).into()
 }
 
@@ -282,9 +355,13 @@ pub(super) fn equipment_files(c: &MobyClass) -> Vec<(std::path::PathBuf, u64, bo
 pub(super) fn rigid(c: &mut MobyClass, path: &Path, id: u64, name: &str) -> Option<()> {
 	sane(c.joints <= 1 && c.metal.is_empty() && c.flat.is_empty())?;
 	let form = Form::read(c, path, id, false)?;
-	sane(form.cuts == [form.points.len(); 3] && form.points.len() <= 24000)?;
-	for v in &form.points {
-		sane(v.s.joints == [0; 3] && v.s.weights == [1., 0., 0.])?;
+	sane(form.cuts == [form.count(); 3] && form.count() <= 24000)?;
+	if let Some(data) = &form.staged {
+		sane(data.rigid())?;
+	} else {
+		for v in form.points.iter() {
+			sane(v.s.joints == [0; 3] && v.s.weights == [1., 0., 0.])?;
+		}
 	}
 	form.install(c, 0.);
 	c.mesh.name = name.to_string();
@@ -311,7 +388,7 @@ pub fn refine(c: &mut MobyClass) {
 		if let Some(form) = Form::read(c, &path, id, false) {
 			eprintln!(
 				"studio: detail {id:016x} {choice} {n} -> {} vertices, {f} -> {} triangles",
-				form.points.len(),
+				form.count(),
 				form.tri.len()
 			);
 			form.install(c, 1024.);
@@ -329,7 +406,7 @@ pub fn refine(c: &mut MobyClass) {
 	}
 	eprintln!(
 		"studio: detail {id:016x} curved {n} -> {} vertices, {f} -> {} triangles",
-		form.points.len(),
+		form.count(),
 		form.tri.len()
 	);
 	form.install(c, 1024.);
@@ -340,7 +417,8 @@ pub fn refine(c: &mut MobyClass) {
 /// The second value: `Form::kept`.
 pub(super) fn shape(base: &MobyClass, path: &Path, id: u64, label: f32) -> Option<(MobyClass, f32)> {
 	let form = Form::read(base, path, id, true)?;
-	let (mut result, kept) = (base.clone(), form.kept);
+	let kept = form.kept;
+	let mut result = if prime::enabled() { prime::shell(base, form.remove_chrome) } else { base.clone() };
 	form.install(&mut result, label);
 	Some((result, kept))
 }

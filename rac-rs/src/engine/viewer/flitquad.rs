@@ -109,7 +109,9 @@ struct Fire {
 	module: std::sync::OnceLock<wgpu::ShaderModule>,
 }
 
+mod cone;
 pub(super) mod coverage;
+pub(super) mod masks;
 pub(super) mod opaque;
 fn make(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule {
     let src=if label=="level" && opaque::enabled(device) {opaque::source(src)}else{src};
@@ -186,11 +188,19 @@ pub(in crate::viewer) fn fire_text(src: &str, quads: bool) -> Option<(String, us
 	for (a, b) in CALLS {
 		s = once(&s, a, b)?;
 	}
+	// Only the generated fire set has the two-tap variant. The plain
+	// module also serves unlit draws and must keep its original text.
+	if let Some(shared) = cone::source(&s) { s = shared; }
 	if !quads {
 		return Some((s, 0, 0));
 	}
-	s = once(&s, LIGHT, &format!("{}\n{LIGHT}", include_str!("flitquad.wgsl")))?;
-	s = once(&s, SHC, &format!("{SHC}{QUAD_CALL}"))?;
+	// Only the fire modules have light uniforms. Keep the independent
+	// device probe and ordinary shaders free of any extra inputs.
+	let quad = include_str!("flitquad.wgsl");
+	let masked = masks::source(quad);
+	let (quad, call) = masked.as_ref().map_or((quad, QUAD_CALL), |(q, c)| (q.as_str(), c.as_str()));
+	s = once(&s, LIGHT, &format!("{quad}\n{LIGHT}"))?;
+	s = once(&s, SHC, &format!("{SHC}{call}"))?;
 	Some(entries(&s))
 }
 

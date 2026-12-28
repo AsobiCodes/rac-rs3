@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod paired;
 
 impl SceneInputs {
     /// Split the static pass and reject occluded solid instances with this
@@ -14,24 +15,55 @@ pub(super) fn boxes(d: &Device, data: &Data) -> Buffer {
     let v: &[[f32; 8]] = bytemuck::cast_slice(&data["vertices"]);
     let indices: &[u32] = bytemuck::cast_slice(&data["indices"]);
     let batches: &[[u32; 4]] = bytemuck::cast_slice(&data["batches"]);
+    let pair = paired::enabled();
     let mut bounds = vec![[0f32; 8]; batches.len()];
     for (&[start, count, leaves, _], out) in batches.iter().zip(&mut bounds) {
-        if (count==0)==(leaves==0) {continue;}
-        let count=count+leaves;
+        let mixed = count != 0 && leaves != 0;
+        if (mixed && !pair) || (count == 0 && leaves == 0) {continue;}
+        let Some(count) = count.checked_add(leaves) else { continue };
+        if pair && (start > 1<<24 || count > 1<<24 || count % 3 != 0
+            || start as usize + count as usize > indices.len()) { continue; }
+        let mut valid = true;
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for &idx in &indices[start as usize..start as usize + count as usize] {
+            if pair && idx as usize >= v.len() { valid = false; break; }
             let p = &v[idx as usize];
+            // Snorm8x4 normal.w == 101/127 signals current-driven movement.
+            if pair && (p[7].to_ne_bytes()[3] == 101 || !p[..3].iter().all(|x| x.abs() <= 1e5)) {
+                valid = false;
+                break;
+            }
             for j in 0..3 {
                 lo[j] = lo[j].min(p[j]);
                 hi[j] = hi[j].max(p[j]);
             }
         }
+        if !valid { continue; }
         for j in 0..3 {
             out[j] = (lo[j] + hi[j]) * 0.5;
             out[4+j] = (hi[j] - lo[j]) * 0.5;
         }
-        out[3] = 1.;
+        if pair {
+            // Validate runtime geometry against this complete index range.
+            // A negative count also excludes mixed jobs in the old shader.
+            out[3] = if mixed { -(count as f32) } else { count as f32 };
+            out[7] = start as f32;
+        } else { out[3] = 1.; }
+    }
+    if pair {
+        // Keep the installed affine rows after the bounds. Moved ties get
+        // new transforms on the card. They must bypass the static test.
+        let rows: &[[f32; 24]] = bytemuck::cast_slice(&data["instances"]);
+        let limit = u64::from(d.limits().max_storage_buffer_binding_size);
+        if rows.len() <= 262144 && (bounds.len() as u64 + 2 * rows.len() as u64) * 32 <= limit {
+            paired::report(rows, &bounds);
+            bounds.reserve_exact(2 * rows.len());
+            for row in rows {
+                bounds.push(row[..8].try_into().unwrap());
+                bounds.push([row[8], row[9], row[10], row[11], 0., 0., 0., 0.]);
+            }
+        }
     }
     d.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("static batch bounds"),
@@ -102,7 +134,7 @@ impl Renderer {
     pub(super) fn visibility_pass(e:&mut CommandEncoder, first:Option<&Buffer>, split:bool, gb:&TextureView,
         velocity:&TextureView, depth:&TextureView, geo:&Buffer, ix:&Buffer, args:&Buffer, nb:u32,
         solid:&DrawJob, leaves:&DrawJob, cnt:&Buffer, timing:Option<(&QuerySet,u32)>,
-        dynamic:&Option<MovingMesh>, child:&Option<ChildMesh>, live_end:[u32;2], distant:&Distant) {
+        dynamic:&Option<MovingMesh>, child:&Option<ChildMesh>, live_end:[u32;2], distant:&Distant, cast_runs:&[std::ops::Range<u32>]) {
         let resume = first.is_none() && split;
         let mut p = e.begin_render_pass(&RenderPassDescriptor {
             label: Some("visibility"), color_attachments: &[
@@ -154,11 +186,9 @@ impl Renderer {
             p.write_timestamp(set, base + 5);
         }
         if let Some((_, _, posed, iv, _, raster, _, count, _)) = dynamic {
-            p.set_pipeline(&raster.0);
-            p.set_bind_group(0, &raster.1, &[]);
             p.set_vertex_buffer(0, posed.slice(..));
             p.set_index_buffer(iv.slice(..), IndexFormat::Uint32);
-            p.draw_indexed(0..(*count).min(live_end[1]), 0, 0..1);
+            raster.draw(&mut p,0..(*count).min(live_end[1]),cast_runs);
         }
         if let Some((_,draw,posed,iv,_,count,end)) = child {
             if live_end[0]>=*end && live_end[1]>0 {

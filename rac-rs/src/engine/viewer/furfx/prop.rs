@@ -70,7 +70,7 @@ impl crate::viewer::Gpu {
 	/// finds the slot again; a scene without a fur batch gets one. Nothing happens while class and mesh stay the
 	/// same (one map lookup and a 16-sample hash per call); R&C1 has no fur prop and returns at once. `textures` = the caller's decoded
 	/// textures (key & KEY_MASK); the old fur's texels fill keys it lacks. Skipped (old fur kept) when a face texture has no slot yet.
-	pub fn fur_prop_follow(&mut self, prop_meshes: &HashMap<u32, crate::mesh::Mesh>, textures: &HashMap<u32, crate::level::Texture>) {
+	pub fn fur_prop_follow(&mut self, prop_meshes: &HashMap<u32, crate::mesh::Mesh>, textures: &impl crate::viewer::gpu::plan64::TextureSet) {
 		let class = (crate::pack::get().fur_prop)();
 		if class == u32::MAX {
 			return; // R&C1: no fur prop

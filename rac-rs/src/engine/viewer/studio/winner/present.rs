@@ -2,7 +2,7 @@
 //! of the HUD, swap chain, window or input loop.
 use wgpu::{Device,TextureFormat as F,ShaderStages as St,TextureSampleType as Sample};
 pub(super) struct Present {
-    pipe:wgpu::RenderPipeline,pre:wgpu::RenderPipeline,plane:wgpu::Buffer,group:wgpu::BindGroup,pub(super) key:(F,F,u32,u32,u32)
+    pipe:wgpu::RenderPipeline,pre:wgpu::RenderPipeline,pub(super) plane:wgpu::Buffer,group:wgpu::BindGroup,pub(super) key:(F,F,u32,u32,u32)
 }
 impl Present {
     pub fn new(d:&Device,r:&scene_winner::Renderer,key:(F,F,u32,u32,u32),display:bool,response:&super::response::Response)->Self {
@@ -25,7 +25,10 @@ impl Present {
     pub fn planes(&self,q:&wgpu::Queue,m:&[[f32;4];4],near:f32,far:f32){
         let (n,f)=(f64::from(near),f64::from(far));
         let row=|r:usize|[m[0][r],m[1][r],m[2][r],m[3][r]];
-        let exact=[(f/(f-n)) as f32,(-n*f/(f-n)) as f32,(n/(f-n)) as f32,0.];
+        // Reserve clear depth for the sky when it follows the opaque resolve.
+        // One float step below 1 also survives conversion to 24-bit UNORM.
+        let limit=if crate::viewer::volclouds::join_requested(){f32::from_bits(1f32.to_bits()-1)}else{1.};
+        let exact=[(f/(f-n)) as f32,(-n*f/(f-n)) as f32,(n/(f-n)) as f32,limit];
         q.write_buffer(&self.plane,80,bytemuck::cast_slice(&[row(2),row(3),exact]));
     }
     /// The map's response also lays a grey over the scene by distance, without an end: made for the distances of play, where it is thin.

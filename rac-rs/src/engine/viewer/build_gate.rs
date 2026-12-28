@@ -87,6 +87,12 @@ fn wanted_only() -> bool {
 	*ON.get_or_init(|| super::gpu_lost::new_look_only() && crate::devtune::f32("shader_in_play", 0.) < 0.5)
 }
 
+/// Recheck the gate between two independent driver calls. A job that
+/// began during loading can otherwise keep compiling for a minute in play.
+pub(crate) fn spare_room_time() -> bool {
+    !super::metalpipe::boot::groups::stopped() && (!PLAY.load(Ordering::Acquire) || !wanted_only())
+}
+
 /// Waits until a job may begin. None: the program ends. `asked`: a frame wants this set.
 pub(crate) fn enter(asked: bool) -> Option<Turn> {
 	loop {

@@ -3,7 +3,7 @@
 //! because their x coordinates happen to be close.
 type Bounds=[f32;8];
 
-fn union(a:Bounds,b:Bounds)->Bounds {
+pub(super) fn union(a:Bounds,b:Bounds)->Bounds {
     let mut u=a;
     for axis in 0..3 {
         u[axis]=a[axis].min(b[axis]);
@@ -20,7 +20,7 @@ fn half_area(a:Bounds)->f32 {
 }
 
 pub(super) fn group(bounds:&mut Vec<Bounds>) {
-    // At most 32 TLAS entries. Use fixed storage for pair scores and
+    // At most 64 TLAS entries. Use fixed storage for pair scores and
     // refresh only distances involving the newly formed group.
     if bounds.len()<=8 {return;}
     let mut cost=[[0f32;super::MAX];super::MAX];

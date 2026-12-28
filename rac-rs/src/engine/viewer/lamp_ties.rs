@@ -47,6 +47,7 @@ impl RetailGlow {
 	/// How far the new scenery stands in front of each lit face (lamp_reach.rs), as soon as it is measured. Before `follow_ties`, which then
 	/// writes the bodies that are elsewhere anew.
 	pub(in crate::viewer) fn take_reach(&mut self, queue: &presenter::GatedQueue, level: usize) {
+		let _span = crate::viewer::profile::span("lamp_reach_cpu");
 		let Some(src) = self.src.as_mut() else { return };
 		let stamp = crate::viewer::lamp_reach::stamp(level);
 		if src.reach == stamp || stamp == 0 {
@@ -65,6 +66,7 @@ impl RetailGlow {
 	/// Once a frame, before the faces are drawn. Writes only what changed. `low` = metres the new scenery has the body lower than the
 	/// game (coverage/moved.rs: its floor stands under the feet).
 	pub(in crate::viewer) fn follow_ties(&mut self, queue: &presenter::GatedQueue, s: &crate::viewer::Scene, low: impl Fn(usize) -> f64) {
+		let _span = crate::viewer::profile::span("lamp_ties_cpu");
 		let Some(src) = self.src.as_mut() else { return };
 		let pulse = crate::devtune::f32("lamp_pulse", 1.) > 0.5;
 		for l in &mut src.ties {

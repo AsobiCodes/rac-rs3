@@ -21,7 +21,21 @@ pub fn page(v: &View, look: Look) -> PageScreen {
     // Do not expose partial records or a removable-media prompt.
     let waiting = v.phase == Phase::Wait || (v.phase == Phase::Pick && v.slots.len() < 4);
 	let hints = if v.phase == Phase::Pick && !waiting { vec![Hint { kind: HintKind::Change, text: word(&SELECT, lang) }, Hint { kind: HintKind::Back, text: word(&BACK, lang) }] } else { Vec::new() };
-	let dialog = if waiting { None } else { box_for(&f, lang) };
+	let mut dialog = if waiting { None } else { box_for(&f, lang) };
+	if v.want == Want::New && let Some(d) = dialog.as_mut() && crate::nm1_slots::safe_new_game() {
+		// Say which slot and what will replace it even if the card was
+		// unreadable when the game raised its own overwrite question.
+		const REPLACE: T5 = [
+			"Starting a new game will replace your save in slot #. Continue?",
+			"Une nouvelle partie remplacera la sauvegarde de l'emplacement #. Continuer ?",
+			"Ein neues Spiel ersetzt den Spielstand auf Platz #. Fortfahren?",
+			"Una nueva partida sustituir\u{e1} la partida de la ranura #. \u{bf}Continuar?",
+			"Una nuova partita sostituir\u{e0} il salvataggio nello slot #. Continuare?",
+		];
+		d.lines = vec![word(&REPLACE, lang).replace('#', &(v.cur + 1).to_string())];
+		d.buttons[0].text = word(&["Overwrite", "\u{c9}craser", "\u{dc}berschreiben", "Sobrescribir", "Sovrascrivi"], lang);
+		d.buttons[1].text = word(&["Cancel", "Annuler", "Abbrechen", "Cancelar", "Annulla"], lang);
+	}
 	let cards = if waiting { Vec::new() } else { cards(&f, lang) };
 	PageScreen {
 		panel: Panel::Cards { caption, side: String::new(), cards, extra: None },

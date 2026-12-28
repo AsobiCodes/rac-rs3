@@ -29,9 +29,37 @@ pub(super) fn surface(s: &mut String) {
 	let Some(at) = s.find("fn lamps(") else { return };
 	let end = at + s[at..].find("\n}").expect("end of the lamps");
 	match body(&s[at..end]) {
-		Some(new) => s.replace_range(at..end, &new),
+		Some(mut new) => {
+			if crate::lamp_cells::rank::enabled() {
+				crate::lamp_cells::rank::shader(s, &mut new);
+			}
+			s.replace_range(at..end, &new);
+		}
 		None => eprintln!("lamp rays: a light program has another shape, its lamps stay in the order of the list"),
 	}
+}
+
+// Keep the first rating without a ray in straight-line registers. This
+// is the same stable insertion order. It never changes the order in which
+// lamp colours are accumulated, even when two contributions tie.
+fn fixed_rank(old: &str) -> Option<String> {
+	use crate::tier::{self, Tier};
+	let last = match tier::current() { Tier::High => 5, Tier::Medium => 3, Tier::Low => 1 };
+	let mut vars = String::new();
+	let mut insert = String::new();
+	for i in 0..=last {
+		vars += &format!(" var rank{i}=0.;\n");
+		insert += &format!("  let prev{i}=rank{i};if(s>prev{i}){{rank{i}=s;s=prev{i};}}\n");
+	}
+	let (head, rest) = old.split_once(" var top=array<f32,6>(0.,0.,0.,0.,0.,0.);")?;
+	let (score, end) = rest.split_once("  if(rating<=top[most])")?;
+	if !end.contains("return top[most];") { return None; }
+	// The second loop only consults the threshold for lamps inside 88m.
+	// Power is nonnegative here. The rating is bounded by the saturated
+	// incidence (<=1) plus a capped highlight (<=2.5). Leave roundoff slack.
+	let score = score.replace("  let vr=dot(b.xyz,mirrorDir);",
+		&format!("  if(power*3.51<rank{last}){{continue;}}\n  let vr=dot(b.xyz,mirrorDir);"));
+	Some(format!("{head} if(!(distance(pos,eye())<88.)){{return 0.;}}\n{vars}{score}  if(!(rating>rank{last})){{continue;}}\n  var s=rating;\n{insert} }}\n return rank{last};\n}}\n"))
 }
 
 fn body(old: &str) -> Option<String> {
@@ -49,7 +77,12 @@ fn body(old: &str) -> Option<String> {
 	// The strength of the first lamp that gets no ray, by the very text that rates them.
 	let from = s.find(LOOP)?;
 	let rate = s[from..].split_once(RATE)?.0.to_owned() + RATE;
-	let bar = include_str!("../lamp_budget_bar.wgsl").replace("RATE\n", &rate);
+	let mut bar = include_str!("../lamp_budget_bar.wgsl").replace("RATE\n", &rate);
+	if std::env::var("RAC_STATIC_TIER").as_deref() == Ok("1")
+		&& std::env::var("RAC_LAMP_RANK").as_deref() == Ok("1")
+	{
+		bar = fixed_rank(&bar).unwrap_or(bar);
+	}
 	let head = " var rays=0;\n";
 	(s.matches(head).count() == 1).then(|| s = s.replacen(head, include_str!("../lamp_budget_head.wgsl"), 1))?;
 	Some(bar + &s)

@@ -7,7 +7,6 @@ use rac_formats::{
 	mobies::{MobyClass, Skin},
 };
 use std::{
-	collections::HashMap,
 	io::{self, Read},
 	sync::Arc,
 };
@@ -47,6 +46,7 @@ impl Reader<'_> {
 }
 
 struct Asset {
+	extra: usize,
 	rig: Rig,
 	mesh: Mesh,
 	skin: Vec<Skin>,
@@ -103,6 +103,7 @@ impl Asset {
 		let maps = (0..tex).map(|_| r.texture()).collect::<R<Vec<_>>>()?;
 		require(r.0.is_empty())?;
 		Ok(Self {
+			extra,
 			rig: Rig::new(joints, head, inv, flex),
 			mesh,
 			skin,
@@ -114,9 +115,24 @@ impl Asset {
 #[derive(Default)]
 pub struct Wardrobe {
     crc:u32,
+	extra: usize,
 	active: Option<(u32, u32, Rig)>,
 }
 impl Wardrobe {
+	/// The live rig keeps its spring state across an unchanged costume.
+	pub fn binding(&self) -> Option<(u32, u32, u32, usize, usize)> {
+		self.active.as_ref().map(|(unit, look, rig)| (*unit, *look, self.crc, rig.joints, self.extra))
+	}
+
+	pub fn asset_bytes(file: &str) -> Option<usize> {
+		let path = super::profile()?.dir.join(file);
+		match crate::slim::size(&path) {
+			Ok(size) => usize::try_from(size).ok(),
+			Err(e) if e.kind() == io::ErrorKind::NotFound => Some(0),
+			Err(_) => None,
+		}
+	}
+
     /// [P88 HELMET] The suit he wears (0 to 4).
     pub fn look(&self)->Option<u32> {self.active.as_ref().map(|a|a.1)}
     pub fn fingerprint(&self,unit:u32)->u32 {
@@ -131,7 +147,7 @@ impl Wardrobe {
 		}
 	}
 	/// The caller supplies the neutral look ID and reserves the pack's texture slots.
-	pub fn wear(&mut self, unit: u32, look: u32, slot: u32, class: &mut MobyClass, textures: &mut HashMap<u32, Texture>) -> bool {
+	pub fn wear(&mut self, unit: u32, look: u32, slot: u32, class: &mut MobyClass, textures: &mut impl crate::viewer::gpu::plan64::TextureSet) -> bool {
 		let Some(profile) = super::profile() else { return false };
 		let path = profile.dir.join(format!("{look}.rskin"));
 		let Ok(a) = crate::slim::read(&path).and_then(|b| {
@@ -148,10 +164,11 @@ impl Wardrobe {
 				"studio: costume {look} on {unit:#x}, {n} vertices {f} triangles, {} local maps",
 				a.maps.len()
 			);
+			self.extra = a.extra;
 			self.active = Some((unit, look, a.rig));
 		}
 		for (i, t) in a.maps.into_iter().enumerate() {
-			textures.entry(slot + i as u32).or_insert(t);
+			textures.ensure(slot + i as u32, t);
 		}
 		class.mesh = a.mesh;
 		class.skin = a.skin;

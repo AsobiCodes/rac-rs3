@@ -61,6 +61,10 @@ pub(crate) fn msaa_view(device: &wgpu::Device, format: wgpu::TextureFormat, w: u
 
 /// Box-filtered mip chain below `t` (level 0 excluded); alpha is averaged too.
 pub(crate) fn mip_chain(t: &Texture) -> Vec<(u32, u32, Vec<[u8; 4]>)> {
+    mip_chain_on(t, true)
+}
+
+pub(super) fn mip_chain_on(t: &Texture, parallel: bool) -> Vec<(u32, u32, Vec<[u8; 4]>)> {
     use rayon::prelude::*;
     let (mut w,mut h)=(t.w as usize,t.h as usize);
     let mut out:Vec<(u32,u32,Vec<[u8;4]>)>=Vec::new();
@@ -82,7 +86,7 @@ pub(crate) fn mip_chain(t: &Texture) -> Vec<(u32, u32, Vec<[u8; 4]>)> {
                 }
             }
         };
-        if nw*nh>=65536 && nh>=16{
+        if parallel && nw*nh>=65536 && nh>=16{
             next.par_chunks_mut(nw).with_min_len(8).enumerate().for_each(row);
         }else{next.chunks_mut(nw).enumerate().for_each(row);}
         out.push((nw as u32,nh as u32,next));

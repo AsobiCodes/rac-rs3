@@ -4,6 +4,38 @@
 //! burn.rs fails if a burn term is outside that branch).
 //! It is appended to the level shader (`level_source(SHADER, ..)`) and can be replaced from disk (`RAC_WGSL_DIR`, `devtune::wgsl("veg", ..)`).
 
+pub(super) mod instances;
+
+/// Motion extracts everything between veg_wind and veg_ss from this same
+/// source. Keep the optional helper inside that span for both implementations.
+pub(super) fn source(grid: bool) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    const TAIL: &str = "tint: array<vec4<f32>, 32> };";
+    const TOUCH: &str = "fn veg_touch(c: vec3<f32>) -> vec3<f32> {";
+    let src = if super::burnmap::selective() {
+        let start = "fn veg_burn(c: vec3<f32>) -> vec4<f32> {";
+        Cow::Owned(WGSL.replacen(start, r#"fn veg_burn(c: vec3<f32>) -> vec4<f32> {
+    let burnSquare = veg.burn.map[1].yzw;
+    if (burnSquare.z > 0.0 && all(abs(c.xy) < vec2f(16384.0)) &&
+        any(abs(c.xy - burnSquare.xy) > vec2f(burnSquare.z))) { return vec4f(0.0); }"#, 1))
+    } else { Cow::Borrowed(WGSL) };
+    if !grid || src.matches(TAIL).count() != 1 || src.matches(TOUCH).count() != 1 {
+        return src;
+    }
+    let text = src.replacen(TAIL,
+        "tint: array<vec4<f32>, 32>, touch_origin: vec4<f32>, touch_rows: array<vec4<u32>, 128> };", 1);
+    Cow::Owned(text.replacen(TOUCH, r#"fn veg_touch_empty(c: vec3<f32>) -> bool {
+    if (veg.touch_origin.z != 1.0 || !all(abs(c) < vec3<f32>(8192.0))) { return false; }
+    let xy = (c.xy - veg.touch_origin.xy) * 0.5;
+    if (!all(xy >= vec2<f32>(0.0)) || !all(xy < vec2<f32>(128.0))) { return false; }
+    let cell = vec2<u32>(xy);
+    let word = veg.touch_rows[cell.y][cell.x >> 5u];
+    return (word & (1u << (cell.x & 31u))) == 0u;
+}
+fn veg_touch(c: vec3<f32>) -> vec3<f32> {
+    if (veg_touch_empty(c)) { return vec3<f32>(0.0, 0.0, 1.0); }"#, 1))
+}
+
 pub(super) const WGSL: &str = r#"
 struct BurnU { head: vec4<f32>, look: vec4<f32>, map: array<vec4<f32>, 2>, jh: vec4<f32>, jet: array<vec4<f32>, 16> };
 struct VegU { t: vec4<f32>, f: vec4<f32>, k: vec4<f32>, a: vec4<f32>, l: vec4<f32>, act: array<vec4<f32>, 48>, burn: BurnU, tint: array<vec4<f32>, 32> };

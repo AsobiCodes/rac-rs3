@@ -35,6 +35,7 @@ impl Gpu {
 			if slots.iter().any(|&s| scene.props_ranges[s].len() != built.verts.len()) {
 				return false;
 			}
+			plan64::body_install::legacy_changed();
 			for &s in &slots {
 				let r = scene.props_ranges[s].clone();
 				queue.write_buffer(&scene.props.vbuf, (r.start * vsz) as u64, bytemuck::cast_slice(&built.verts));

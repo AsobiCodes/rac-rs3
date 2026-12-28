@@ -39,6 +39,7 @@ function P.enemy(m): number?
 end
 local enemy = P.enemy
 function P.full(b) return math.max(R.i16(b + 4), 0) end
+function P.is_boss(p, hp) return hp > 0 and hp >= p.boss end
 -- A pause, a scene: what the enemies had before it says nothing any more. What runs goes on, its time stood still (G.frame).
 local function gap(p)
 	for _, t in { p.health, p.classes, p.before, p.before_classes, p.touched } do table.clear(t) end
@@ -427,10 +428,10 @@ local function later(p, who, base, class, amount, dead, boss, kill, first, was):
 		if h and h.class == class then
 			h.amount += amount
 			h.dead = h.dead or dead
-			return { who = who, base = base, class = class, amount = amount, dead = dead }
+			return { who = who, base = base, class = class, amount = amount, dead = dead, boss = boss }
 		end
 		p.lost = (p.lost or 0) + 1
-		return { who = who, base = base, class = class, amount = amount, dead = dead }
+		return { who = who, base = base, class = class, amount = amount, dead = dead, boss = boss }
 	end
 	p.n += 1
 	local h = p.todo[p.n]
@@ -457,7 +458,7 @@ local function look(p, m, always)
 	local base = p.family[R.u8(d + 0x17)]
 	if not base then return end
 	local dead = hp <= 0
-	if p.kits[base] or dead then p.new[#p.new + 1] = later(p, m, base, class, (old - hp) * p.scale, dead, P.full(d) >= p.boss, false, nil, nil) end
+	if p.kits[base] or dead then p.new[#p.new + 1] = later(p, m, base, class, (old - hp) * p.scale, dead, P.is_boss(p, P.full(d)), false, nil, nil) end
 end
 local function watch(p, f)
 	p.before, p.health = p.health, p.before
@@ -510,7 +511,7 @@ function P.finish(p, s, f, paid, till: number?)
 		for _, h in p.new do
 			if h.dead then
 				local worth = R.u16(h.who + 0xb6)
-				p.kills[#p.kills + 1] = { h.who, h.base, worth, worth }
+				p.kills[#p.kills + 1] = { h.who, h.base, worth, worth, h.boss }
 			end
 		end
 	end

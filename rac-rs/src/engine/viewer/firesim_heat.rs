@@ -149,7 +149,7 @@ impl HeatRes {
 
 	/// Pass A: the pool's flames (instances pool..2 pool of firesim.wgsl vs_part) into the heat target.
 	#[allow(clippy::too_many_arguments)]
-	pub(super) fn pass(&mut self, env: &FireEnv<'_>, enc: &mut wgpu::CommandEncoder, draw_bind: &wgpu::BindGroup, cam: &Camera, at: &super::firesim::StepIn<'_>, clock: f32, pool: u32) {
+	pub(super) fn pass(&mut self, env: &FireEnv<'_>, enc: &mut wgpu::CommandEncoder, draw_bind: &wgpu::BindGroup, cam: &Camera, at: &super::firesim::StepIn<'_>, clock: f32, pool: u32, quads: &super::firesim::live::Quads) {
 		self.drawn = false;
 		let (div, oct) = tier(at.level);
 		self.target(env.device, at.depth, at.key, div);
@@ -181,7 +181,7 @@ impl HeatRes {
 		rp.set_bind_group(0, &self.u0_bind, &[]);
 		rp.set_bind_group(1, draw_bind, &[]);
 		rp.set_bind_group(2, &t.soft_bind, &[]);
-		rp.draw(0..6, pool..2 * pool);
+		quads.draw(&mut rp, pool, pool);
 		self.drawn = true;
 	}
 

@@ -60,10 +60,18 @@ struct Uniform {
 	reuse: [f32; 4],
 }
 
+// Both the backdrop and the cloud composite must honour opaque Z
+// when the winner colour has already landed. Other views keep Always.
+pub(in crate::viewer) fn join_requested() -> bool {
+	cfg!(feature="scene-winner") && crate::devtune::f32("winner_join", 0.) > 0.5
+		&& crate::devtune::f32("winner_sky", 1.) >= 0.5
+}
+
 struct Pipes {
 	cloud: wgpu::RenderPipeline,
 	resolve: wgpu::RenderPipeline,
 	apply: wgpu::RenderPipeline,
+	joined: Option<wgpu::RenderPipeline>,
 	layout: wgpu::BindGroupLayout,
 	lsamp: wgpu::Sampler,
 	dummy: wgpu::TextureView,
@@ -173,15 +181,15 @@ impl VolClouds {
 			],
 		});
 		let pl = crate::viewer::registry::layout(&device, &wgpu::PipelineLayoutDescriptor { label: Some("volclouds"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-		let make = |fs: &'static str, target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, level: bool| {
+		let make = |fs: &'static str, target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, level: bool, joined: bool| {
 			crate::viewer::registry::render(&device, &wgpu::RenderPipelineDescriptor {
 				label: Some(fs),
 				layout: Some(&pl),
-				vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+				vertex: wgpu::VertexState { module: &shader, entry_point: Some(if joined { "vs_cloud_sky" } else { "vs_full" }), compilation_options: Default::default(), buffers: &[] },
 				fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: target, blend, write_mask: wgpu::ColorWrites::ALL })] }),
 				primitive: Default::default(),
 				// The apply step draws inside the level pass (4x MSAA, its depth target untouched).
-				depth_stencil: level.then(|| wgpu::DepthStencilState { format: self.depth_format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+				depth_stencil: level.then(|| wgpu::DepthStencilState { format: self.depth_format, depth_write_enabled: Some(false), depth_compare: Some(if joined { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always }), stencil: Default::default(), bias: Default::default() }),
 				multisample: wgpu::MultisampleState { count: if level { crate::viewer::targets::msaa() } else { 1 }, ..Default::default() },
 				multiview_mask: None,
 				cache: None,
@@ -205,7 +213,10 @@ impl VolClouds {
 				view_formats: &[],
 			})
 			.create_view(&Default::default());
-		Pipes { cloud: make("fs_cloud", FORMAT, None, false), resolve: make("fs_resolve", FORMAT, None, false), apply: make("fs_apply_clouds", self.format, Some(over), true), layout, lsamp, dummy }
+		let apply = |joined| make("fs_apply_clouds", self.format, Some(over), true, joined);
+		let joined = (join_requested() || crate::serve::on()).then(|| apply(true));
+		Pipes { cloud: make("fs_cloud", FORMAT, None, false, false), resolve: make("fs_resolve", FORMAT, None, false, false),
+			apply: apply(false), joined, layout, lsamp, dummy }
 	}
 
 	fn targets(&self, device: &wgpu::Device, inp: &Input, div: u32) -> Targets {
@@ -397,11 +408,15 @@ impl VolClouds {
 	/// Lays this frame's clouds over the backdrop and the kept sky shells, inside the level pass right after the sky (group 0 is the
 	/// clouds' own here: the caller sets the level uniforms back). False when there is nothing to apply.
 	pub(super) fn apply(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+		self.apply_level(pass, false)
+	}
+
+	pub(super) fn apply_level(&self, pass: &mut wgpu::RenderPass<'_>, joined: bool) -> bool {
 		let (Some(g), Some(pipes)) = (&self.ready, &self.pipes) else { return false };
 		if !crate::splitview::fx(true) {
 			return false; // the Classic half has no clouds
 		}
-		pass.set_pipeline(&pipes.apply);
+		pass.set_pipeline(if joined { pipes.joined.as_ref().expect("joined cloud pipeline") } else { &pipes.apply });
 		pass.set_bind_group(0, g, &[]);
 		pass.draw(0..3, 0..1);
 		true

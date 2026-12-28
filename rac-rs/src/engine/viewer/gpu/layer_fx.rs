@@ -4,6 +4,8 @@
 //! at the smoothed camera, depth-tested against the world, with the blend the game used. Game-neutral; only a pack that calls
 //! `set_layer_tris` has any (R&C1 never does).
 mod transfer;
+mod inputs;
+pub(in crate::viewer) use inputs::LightInput;
 pub mod beam;
 pub mod boards;
 pub mod motion;
@@ -134,6 +136,10 @@ pub struct LayerFx {
 	/// [PC] Particles Enhanced: the additive effect-record triangles of the last call, per layer key (one degenerate quad each), for
 	/// the effect lights (draw/passes.rs `pass_fx_lights`; their `part_verts` runs are run 0, which R&C1's lights skip).
 	lit: BTreeMap<u32, Vec<Vertex>>,
+	/// Alternative snapshot of the same ordered layers. A layer call
+	/// chooses one representation for its entire lifetime.
+	compact: bool,
+	inputs: BTreeMap<u32, Vec<LightInput>>,
 	/// Per layer key: its texture's mean alpha-weighted colour (partfx.rs `tint_of`), set on upload.
 	tints: HashMap<u32, [f32; 3]>,
 	/// Optional visual category, assigned on upload and replaced on slot reuse.
@@ -171,7 +177,9 @@ impl LayerFx {
 		// triangle. Remove those temporary copies before placing the layers.
 		runs.retain(|(_, _, k), _| !LAYER_KEYS.contains(k));
 		self.lit.clear();
+		self.inputs.clear();
 		if !tris.is_empty() {
+			self.compact = crate::devtune::f32("light_inputs", 0.) > 0.5;
 			self.tick += 1;
 		}
 		self.pin();
@@ -208,7 +216,12 @@ impl LayerFx {
 		let quad = [v(0), v(1), v(2), v(2)];
 		runs.entry((run, t.additive, key | flags(t))).or_default().extend(quad);
 		if t.effect && t.additive {
-			self.lit.entry(key & !BEFORE_HAZE).or_default().extend(quad);
+			let key = key & !BEFORE_HAZE;
+			if self.compact {
+				self.inputs.entry(key).or_default().push(LightInput::capture(&quad));
+			} else {
+				self.lit.entry(key).or_default().extend(quad);
+			}
 		}
 	}
 
@@ -241,10 +254,15 @@ impl LayerFx {
 		&self.lit
 	}
 
+	pub(in crate::viewer) fn light_inputs(&self) -> &BTreeMap<u32, Vec<LightInput>> {
+		&self.inputs
+	}
+
 	/// Start of `set_particles` over `n` sprites: the pack's quads for them (empty = draw the sprites as before) and a fresh taken list.
 	pub(super) fn begin_pool(&mut self, n: usize) -> Vec<PoolQuad> {
 		// set_particles has just cleared all runs, including the captured layers.
 		self.lit.clear();
+		self.inputs.clear();
 		let q = std::mem::take(&mut self.pool_quads);
 		self.taken.clear();
 		self.taken.resize(if q.is_empty() { 0 } else { n }, false);
@@ -258,11 +276,17 @@ impl LayerFx {
 		}
 	}
 
-	/// `base` (the pool's particle tints) with the layer keys' tints added, for `partfx::lights` over `lit`.
-	pub(in crate::viewer) fn tints_over(&self, base: &HashMap<u32, [f32; 3]>) -> HashMap<u32, [f32; 3]> {
-		let mut t = base.clone();
-		t.extend(self.tints.iter().map(|(k, v)| (*k, *v)));
-		t
+	/// Look up layer keys first, exactly as if they were inserted over the pool's keys.
+	pub(in crate::viewer) fn tints_over<'a>(&'a self, base: &'a HashMap<u32, [f32; 3]>) -> impl Fn(u32) -> Option<[f32; 3]> + 'a {
+		let merged = (!crate::viewer::partfx::walk()).then(|| {
+			let mut t = base.clone();
+			t.extend(self.tints.iter().map(|(k, v)| (*k, *v)));
+			t
+		});
+		move |key| match &merged {
+			Some(t) => t.get(&key).copied(),
+			None => self.tints.get(&key).or_else(|| base.get(&key)).copied(),
+		}
 	}
 }
 
@@ -436,12 +460,16 @@ mod tests {
 			depth: false, effect: true, replace: false, zwrite: false, alpha: AlphaTest::ALWAYS };
 		fx.begin_layers(&mut runs, std::slice::from_ref(&spark));
 		fx.push_layer(&mut runs, 0, LAYER_KEY, &spark);
-		assert_eq!(fx.lit()[&LAYER_KEY].len(), 4);
+		if fx.compact {
+			assert_eq!(fx.light_inputs()[&LAYER_KEY].len(), 1);
+		} else {
+			assert_eq!(fx.lit()[&LAYER_KEY].len(), 4);
+		}
 		let other = (1, true, 7);
-		runs.insert(other, fx.lit()[&LAYER_KEY].clone());
+		runs.insert(other, runs[&(0, true, LAYER_KEY | NODEPTH)].clone());
 		for _ in 0..2 {
 			fx.begin_layers(&mut runs, &[]);
-			assert!(fx.lit().is_empty());
+			assert!(fx.lit().is_empty() && fx.light_inputs().is_empty());
 			assert_eq!(runs.len(), 1);
 			assert_eq!(runs[&other].len(), 4);
 		}
@@ -450,7 +478,7 @@ mod tests {
 		fx.push_layer(&mut runs, 0, LAYER_KEY, &spark);
 		runs.clear();
 		let _ = fx.begin_pool(0);
-		assert!(fx.lit().is_empty());
+		assert!(fx.lit().is_empty() && fx.light_inputs().is_empty());
 		// A pool may reintroduce a layer key before the captured geometry is
 		// handed back. Don't draw that sprite twice.
 		runs.insert((1, true, LAYER_KEY), Vec::new());

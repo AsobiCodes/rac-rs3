@@ -5,6 +5,7 @@ use crate::viewer::{pipe_guard, registry, scene_msaa::msaa, waterfx::WaterFx};
 use wgpu::*;
 
 pub(super) struct Shores {
+    pub(super) neutral_matches: bool,
     maps: BindGroup,
     plain: RenderPipeline,
     rays: Option<RenderPipeline>,
@@ -17,7 +18,7 @@ fn replace(src: &mut String, before: &str, after: &str) -> Option<()> {
     Some(())
 }
 
-fn source(mut text: String) -> Option<String> {
+fn source(mut text: String, ordinary: Option<[u8; 32]>) -> Option<(String, bool)> {
     text = text.replace("\r\n", "\n");
     // All variants share the one post uniform. A neutral pass sets both
     // curve coefficients to zero and never evaluates the power function.
@@ -68,10 +69,11 @@ fn source(mut text: String) -> Option<String> {
         ("let light=max(vec3f(.0),waves+extra);",
          "let light=max(vec3f(.0),mix(waves,surface,.29-.16*mist)+extra);"),
     ] { replace(&mut text, old, new)?; }
+    let neutral_matches = super::shore_visible::matches(&text, ordinary);
     let (brine, _) = include_str!("../waterfx/currents.wgsl").split_once("fn magma_map(")?;
     text.push('\n');
     text.push_str(&crate::viewer::waterfx::fine::brine(brine).replace("@group(0)", "@group(1)"));
-    Some(text)
+    Some((text, neutral_matches))
 }
 
 fn hardware(mut src: String) -> Option<String> {
@@ -84,7 +86,7 @@ fn hardware(mut src: String) -> Option<String> {
     Some(src)
 }
 
-fn pipeline(device: &Device, name: &'static str, text: String, format: TextureFormat, groups: &[Option<&BindGroupLayout>]) -> Option<RenderPipeline> {
+fn pipeline(device: &Device, name: &'static str, text: String, vertex: &'static str, format: TextureFormat, groups: &[Option<&BindGroupLayout>]) -> Option<RenderPipeline> {
     pipe_guard::optional(device, name, || {
         let label=Some(name);
         let layout=registry::layout(device, &PipelineLayoutDescriptor {
@@ -96,7 +98,7 @@ fn pipeline(device: &Device, name: &'static str, text: String, format: TextureFo
         registry::render(device, &RenderPipelineDescriptor {
             label, layout: Some(&layout),
             vertex: VertexState {
-                module: &shader, entry_point: Some("vs_full"),
+                module: &shader, entry_point: Some(vertex),
                 compilation_options: Default::default(), buffers: &[],
             },
             fragment: Some(FragmentState {
@@ -116,10 +118,15 @@ impl Shores {
         let (view, sampler)=water.flow_textures()?;
         let text=crate::viewer::studio::post_source(super::graded_post_shader());
         if !text.contains("fn at_salt_reflection(") { return None; }
-        let Some(text)=source(super::lattice::shader(text, post.lattice.is_some())) else {
+        let eligible=post.film_anchor && super::anchor::recognized(&text,true);
+        let Some((mut text,neutral_matches))=source(super::lattice::shader(text, post.lattice.is_some()), post.known_shore_film) else {
             eprintln!("liquids: custom sky has different surface hooks, keeping that sky");
             return None;
         };
+        let active=eligible && super::Post::project_film(&mut text);
+        let vertex=super::anchor::entry("fs_comp_grade",active);
+        let neutral_matches=neutral_matches && active==post.film_anchor;
+        let text=super::glare::source(text, &post.glare);
         let resource = |binding, ty| BindGroupLayoutEntry {
             binding, ty, count: None, visibility: ShaderStages::FRAGMENT,
         };
@@ -140,12 +147,12 @@ impl Shores {
             ],
         });
         let fallback="\nfn shore_trace(point:vec3f,ray:vec3f,foot:f32)->vec4f{return vec4f(0.);}\n";
-        let plain=pipeline(device, "shore materials", text.clone()+fallback, post.format,
+        let plain=pipeline(device, "shore materials", text.clone()+fallback, vertex, post.format,
             &[Some(&post.layout), Some(&chart)])?;
-        let rays=water.liquid_layout().and_then(|rt| pipeline(device, "shore reflections", hardware(text)?, post.format,
+        let rays=water.liquid_layout().and_then(|rt| pipeline(device, "shore reflections", hardware(text)?, vertex, post.format,
             &[Some(&post.layout), Some(&chart), Some(rt)]));
         eprintln!("liquids: shoreline materials ready, hardware reflections {}", rays.is_some());
-        Some(Self { maps, plain, rays })
+        Some(Self { neutral_matches, maps, plain, rays })
     }
 
     pub(super) fn select(&self, pass: &mut RenderPass<'_>, water: &WaterFx) {

@@ -17,7 +17,7 @@ struct Map {
     /// Counts the levels: a job of an older one throws its result away.
     turn:u64,
     /// What the game has elsewhere now, what stays open because something the player goes to is in it, and both together.
-    moved:HashSet<u32>,open:HashSet<u32>,away:Arc<HashSet<u32>>,
+    moved:Arc<HashSet<u32>>,open:HashSet<u32>,away:Arc<HashSet<u32>>,
     /// Chunks whose walls were compared with the things of the level.
     seen:HashSet<usize>,
     /// Chunks that are being planned.
@@ -84,8 +84,16 @@ pub fn here(level:usize,chunk:usize) {
     if let Some(m)=map().as_mut().filter(|m|m.level==level) {m.chunk=chunk;}
 }
 /// The bodies the game has moved or hidden: they are no walls at the place of the level file.
-pub(crate) fn away(ids:HashSet<u32>) {
-    if let Some(m)=map().as_mut().filter(|m|m.moved!=ids) {m.away=Arc::new(ids.union(&m.open).copied().collect());m.moved=ids;}
+pub(crate) fn away(ids:Arc<HashSet<u32>>)->Arc<HashSet<u32>> {
+    let mut guard=map();
+    let Some(m)=guard.as_mut() else{return ids};
+    // An immutable set republished by the same packet needs no second scan.
+    if Arc::ptr_eq(&m.moved,&ids) {return ids;}
+    // Reuse the published allocation even after a route change with the same IDs.
+    if *m.moved==*ids {return m.moved.clone();}
+    m.away=Arc::new(ids.union(&m.open).copied().collect());
+    m.moved=ids.clone();
+    ids
 }
 /// Once for new walls: a body with something in it that the player goes to stays open. False: `things` is not known yet.
 pub fn reach(level:usize,things:impl FnOnce()->Vec<V3>)->bool {

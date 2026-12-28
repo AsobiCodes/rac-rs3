@@ -1,5 +1,6 @@
 --!strict
 local R, Levels, Shop = require("ram"), require("levels"), require("shop")
+local Budget = require("xp_budget")
 local P = {}
 function P.new(): any
 	return { ours = {}, last = {}, fill = {}, risen = {}, quiet = {}, quiets = 0, rises = {}, changed = {} }
@@ -48,14 +49,16 @@ function P.print(d): string?
 	end
 	return if any > 0 then table.concat(t, " ") else nil
 end
-local function look(p, g, w, lv, st, now)
+local function look(p, g, w, lv, st, now, pending)
 	local s, xp = g.stats, R.u32(R.XP + 4 * g.base)
 	local ours = if p.ours[g.id] then version(s, p.ours[g.id]) else nil
 	local o = st.own[g.id]
 	if not o then
+		-- A first kill already in the pending list is counted below, never imported twice.
+		local prior = if pending and lv.xp_limit ~= false then math.max(0, xp - pending.total) else xp
 		local v = if ours then 1 else now
 		local level = Levels.start(lv, w, v)
-		st.own[g.id] = { level = level, xp = math.max(w.need[level], if level < w.by_game then xp // 32 else 0), seen = xp, game = v, floor = v, more = 0 }
+		st.own[g.id] = { level = level, xp = math.max(w.need[level], if level < w.by_game then prior // 32 else 0), seen = xp, game = v, floor = v, more = 0 }
 		return true
 	end
 	local game, floor = o.game, o.floor
@@ -75,10 +78,8 @@ local function count(p, g, w, lv, st, worth)
 	local o = st.own[g.id]
 	local away = if R.u8(R.OWNED + g.base) == 0 then 1 else nil
 	local xp = if away then o.seen else R.u32(R.XP + 4 * g.base)
-	local more = math.max(xp - o.seen, 0) / 32
-	-- `worth` is in the game's small unit, 32 of them are one point here (1.1.4; before it a weapon at V5 got 32 times too much).
-	local gain = math.max(more, (worth[g.id] or 0) / 32)
-	local all = o.xp + gain * Levels.run(lv, st.run).xp
+	local more = math.max(xp - o.seen, 0)
+	local all = Budget.apply(w, o, worth[g.id], more, Levels.run(lv, st.run).xp, lv.xp_limit ~= false)
 	local to = math.max(Levels.level_at(w, all), math.min(o.level, w.last))
 	all = math.max(all, w.need[to])
 	-- Everything is known: from here on nothing can fail, so no kill is counted twice or not at all.
@@ -168,7 +169,7 @@ function P.field(p, items, d, set, lv, st, kills)
 		end
 		local now = version(g.stats, R.u8(R.CURRENT + g.base))
 		if not now then continue end
-		if look(p, g, w, lv, st, now) then changed = true end
+		if look(p, g, w, lv, st, now, kills[g.id]) then changed = true end
 		if count(p, g, w, lv, st, kills) then changed = true end
 		if put(p, items, g, w, st) then changed = true end
 		if changed then p.changed[g.base] = true; any = true end

@@ -84,6 +84,10 @@ impl Gpu {
 	/// image: the Classic half of a split view), else None: both dropped unpresented and the sizes planned again (the frame is
 	/// skipped; at most `MAX_SKIPS` in a row).
 	pub(super) fn frame_sizes_check(&mut self, frame: Option<crate::viewer::fgen::present::FrameImage>, view: wgpu::TextureView) -> Option<(Option<crate::viewer::fgen::present::FrameImage>, wgpu::TextureView)> {
+		self.check_window(frame, view, |_| {})
+	}
+
+	pub(super) fn check_window(&mut self, frame: Option<crate::viewer::fgen::present::FrameImage>, view: wgpu::TextureView, on_skip: impl FnOnce(&Self)) -> Option<(Option<crate::viewer::fgen::present::FrameImage>, wgpu::TextureView)> {
 		let Some(f) = &frame else { return Some((frame, view)) };
 		let s = self.frame_sizes(f, &view);
 		let Some(why) = disagree(&s) else {
@@ -99,6 +103,9 @@ impl Gpu {
 			return Some((frame, view));
 		}
 		// The surface cannot be configured while its image is held: drop both first.
+        // Visibility for this frame may have been recorded while waiting
+        // for the surface. Keep BLAS history coherent before any resize.
+        on_skip(self);
 		drop(view);
 		drop(frame);
 		let real = self.real_size();

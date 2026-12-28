@@ -41,11 +41,13 @@ const SLACK: f32 = 0.01;
 /// world sphere is no bigger than that radius (small.rs `slot_casts`).
 /// `slots` (tb4 fix S1): only these slots (a light's `omni::Reach`, ascending), None = all.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draws(scene: &Scene, c: Option<&Cascade>, view: Option<&View>, no_add: bool, only: Option<&SlotSet>, small: Option<f32>, solid: &dyn Fn(&Draw) -> bool, slots: Option<&[u32]>, cut: &mut Vec<(u32, u32, u32)>, out: &mut Vec<(u32, u32, u32)>) {
+pub(super) fn draws(scene: &Scene, c: Option<&Cascade>, view: Option<&View>, covered: Option<&super::nested::Covered<'_>>, no_add: bool, only: Option<&SlotSet>, small: Option<f32>, solid: &dyn Fn(&Draw) -> bool, slots: Option<&[u32]>, cut: &mut Vec<(u32, u32, u32)>, out: &mut Vec<(u32, u32, u32)>, mut direct: Option<&mut super::direct::Direct>) {
 	let runs = &scene.slot_runs;
 	let (skip, log) = (super::super::gfxq::sun_skip(), super::diag::on());
 	cut.clear();
 	out.clear();
+    let mut skipped_indices=0u64;
+    let omit_faded = crate::devtune::f32("shadow_faded", 0.) > 0.5;
 	for s in super::omni::ix(runs.len(), slots) {
 		let r = &runs[s];
 		let listed = only.is_none_or(|o| o.has(s));
@@ -57,6 +59,10 @@ pub(super) fn draws(scene: &Scene, c: Option<&Cascade>, view: Option<&View>, no_
 			if !casts(inst.k[0]) || (no_add && scene.tail.light_only(s)) || skipped(skip, scene.props_class.get(s).copied()) {
 				continue;
 			}
+			// sh_place clips the entire instance for alpha below 96.
+            // Keep the 32.5 tie and any non-finite value on its normal path.
+            let a=inst.a[1];
+            if omit_faded && a.is_finite() && (a-(a+0.5).floor()).abs()*512. >= 33. { continue; }
 			let sp = scene.sun_rad.get(s).and_then(|&m| sphere(inst, m));
 			if !super::small::slot_casts(listed, small, sp.map(|p| p.1)) {
 				continue;
@@ -66,6 +72,10 @@ pub(super) fn draws(scene: &Scene, c: Option<&Cascade>, view: Option<&View>, no_
 				if c.is_some_and(|c| !c.touches(centre, rad)) || view.is_some_and(|v| v.rejects_sphere(centre, rad)) {
 					continue;
 				}
+                if covered.is_some_and(|a| a.contains(centre,rad)) {
+                    skipped_indices += r.iter().map(|run|u64::from(run.2)).sum::<u64>();
+                    continue;
+                }
 			}
 			if log {
 				eprintln!("sun_log: slot {s} class {:?} kind {:#x} add {} sphere {sp:?}", scene.props_class.get(s), inst.k[0], scene.tail.light_only(s));
@@ -73,8 +83,12 @@ pub(super) fn draws(scene: &Scene, c: Option<&Cascade>, view: Option<&View>, no_
 		} else if !listed {
 			continue;
 		}
+		if let Some(batch) = direct.as_deref_mut() && batch.slot(scene, s, r, solid, cut) { continue; }
 		cut.extend(r.iter().copied().filter(|r| r.2 > 0));
 	}
+    if covered.is_some() && crate::devtune::f32("shadow_list", 0.) > 0.5 {
+        eprintln!("shadow inner: {}", skipped_indices / 3);
+    }
 	cut.sort_unstable();
 	for &(di, start, count) in cut.iter() {
 		let Some(d) = scene.props.draws.get(di as usize) else { continue };

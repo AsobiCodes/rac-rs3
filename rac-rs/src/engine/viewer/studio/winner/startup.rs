@@ -61,24 +61,58 @@ fn read_rooms(text:&str) -> Vec<Room> {
     text.lines().filter_map(|l| {
         let n:Vec<u8>=l.split_whitespace().map_while(|w|w.parse().ok()).collect();
         let [light_id,scenery,raster,l01,world,area]=n[..] else {return None};
-        Some(Room{light_id,scenery:scenery!=0,raster:raster!=0,l01:l01!=0,world:world!=0,area:area!=0})
+        Some(Room{light_id,facade_only:false,scenery:scenery!=0,raster:raster!=0,l01:l01!=0,world:world!=0,area:area!=0,no_hall:false})
     }).collect()
 }
 
 // Read only the light header. A chunk or a station can override the default table.
-fn lighting_prefix(path:&Path) -> bool {
-    crate::slim::part(path,1038*16,16).is_ok_and(|tag|tag==bytemuck::cast_slice::<f32,u8>(&[7.,234.,1.,88.]))
+fn lighting_prefix(path:&Path,fixed:bool,fold:bool) -> (bool,bool) {
+    if !fixed && !fold {return (false,false);}
+    let Ok(tag)=crate::slim::part(path,1038*16,16) else {return (false,false)};
+    (fixed && tag==bytemuck::cast_slice::<f32,u8>(&[7.,234.,1.,88.]),
+     fold && programs::hall::absent(&tag))
+}
+
+// The six-column first-start list can precede extraction. Keep its dynamic
+// fallback unless a real room header proves otherwise. A map with mixed
+// chunk headers needs both pipelines, even when it has just one list entry.
+fn listed_halls(rooms:Vec<Room>, known:&std::collections::BTreeSet<Room>) -> Vec<Room> {
+    let mut warm=Vec::with_capacity(rooms.len());
+    for r in rooms {
+        let mut folded=false;
+        let mut dynamic=false;
+        for variant in known.iter().filter(|v|v.light_id==r.light_id && v.l01==r.l01) {
+            if variant.no_hall {folded=true;} else {dynamic=true;}
+        }
+        if !folded || dynamic {warm.push(r);}
+        if folded {warm.push(Room{no_hall:true,..r});}
+    }
+    warm
 }
 
 pub(in crate::viewer) fn rooms(g:&Gpu) -> Vec<Room> {rooms_on(&g.device,g.p5_pipeline.is_some())}
 /// `scenes`: the scene pipeline is made too.
 pub(in crate::viewer) fn rooms_on(d:&Device,scenes:bool) -> Vec<Room> {
+    let mut rooms=base_rooms(d,scenes);
+    // Warm both because the six-column list can precede extraction.
+    // The bound immutable attributes alone select a variant at draw time.
+    if crate::devtune::f32("facade_only",0.)>0.5 {
+        for i in 0..rooms.len() {
+            let r=rooms[i];
+            if r.scenery && !r.raster { rooms.push(Room{facade_only:true,..r}); }
+        }
+    }
+    rooms
+}
+fn base_rooms(d:&Device,scenes:bool) -> Vec<Room> {
     if !active(d) || !scenes || std::env::var_os("RAC_E28_TAP").is_some() {
         return Vec::new();
     }
     let Some(profile)=profile() else { return Vec::new() };
-    if let Some(rooms)=listed(profile.quality) {return rooms;}
-    let Some(dir)=std::env::var_os("RAC_STUDIO_WINNER_ROOT") else {return Vec::new()};
+    let fold=programs::hall::enabled();
+    let named=listed(profile.quality);
+    if named.is_some() && !fold {return named.unwrap_or_default();}
+    let Some(dir)=std::env::var_os("RAC_STUDIO_WINNER_ROOT") else {return named.unwrap_or_default()};
     let dir=Path::new(&dir);
     let mut roots=vec![dir.to_owned()];
     if dir.ends_with("winner19") {
@@ -93,17 +127,17 @@ pub(in crate::viewer) fn rooms_on(d:&Device,scenes:bool) -> Vec<Room> {
     let fixed=std::env::var("RAC_L01").as_deref()==Ok("1");
     for p in profile.presets.values().filter(|p|selected(p.level)) {
         let Ok(light_id)=u8::try_from(p.level) else { continue };
-        let mut flags=vec![fixed && lighting_prefix(&p.dir.join("lights.bin"))];
-        if fixed {
+        let mut flags=vec![lighting_prefix(&p.dir.join("lights.bin"),fixed,fold)];
+        if fixed || fold {
             for root in &roots {
                 if let Some(packet)=super::packet::folder(root,p.level) {
                     let path=packet.join("lights.bin");
-                    if crate::slim::is_file(&path) {flags.push(lighting_prefix(&path));}
+                    if crate::slim::is_file(&path) {flags.push(lighting_prefix(&path,fixed,fold));}
                 }
             }
         }
-        for l01 in flags {
-            let base=Room {light_id,scenery:false,raster:false,l01,
+        for (l01,no_hall) in flags {
+            let base=Room {light_id,facade_only:false,scenery:false,raster:false,l01,no_hall,
                 world:response35::uses_world(p.level),area:area(p.level)};
             // A packet can be shared with a chunk lacking scene hits.
             all.insert(base);
@@ -112,6 +146,7 @@ pub(in crate::viewer) fn rooms_on(d:&Device,scenes:bool) -> Vec<Room> {
             }
         }
     }
+    if let Some(rooms)=named {return listed_halls(rooms,&all);}
     if std::env::var_os("RAC_SHADER_ROOMS").is_some() {
         for r in &all {
             let n=[r.light_id,r.scenery as u8,r.raster as u8,r.l01 as u8,r.world as u8,r.area as u8];
@@ -154,6 +189,15 @@ pub(in crate::viewer) fn warm(d:&Device, rooms:&[Room]) {
 pub(in crate::viewer) fn later(d:&Device, rooms:Vec<Room>) {
     for room in rooms {
         let device=d.clone();
-        crate::viewer::metalpipe::boot::groups::add_later(d,format!("room/{}/{}",room.light_id,u8::from(room.scenery)),move||programs::room(&device,room));
+        let mut key=format!("room/{}/{}",room.light_id,u8::from(room.scenery));
+        if room.facade_only {key.push_str("/facade");}
+        crate::viewer::metalpipe::boot::groups::add_later(d,key,move||{
+            if crate::devtune::f32("room_wait",0.) > 0.5 {
+                programs::room_when(&device,room,crate::viewer::build_gate::spare_room_time)
+            } else {
+                programs::room(&device,room);
+                true
+            }
+        });
     }
 }

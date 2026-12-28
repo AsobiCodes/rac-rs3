@@ -12,9 +12,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Pixels = Vec<[u8; 4]>;
+pub(super) mod joined;
+
+pub(crate) mod prefetch;
 
 struct Body {
 	files: Vec<PathBuf>,
+	/// In the same order as the pack map. Only bodies with up to six pages are warmed.
+	names: Vec<TexName>,
 	/// Has every page a companion page? Empty: not known yet.
 	known: OnceLock<bool>,
 	refused: AtomicBool,
@@ -152,8 +157,15 @@ impl Body {
 impl Bodies {
 	fn new(packs: Arc<super::Packs>) -> Arc<Bodies> {
 		let mut by: HashMap<u64, Body> = HashMap::new();
-		for ((id, _), file) in &packs.bodies {
-			by.entry(*id).or_insert_with(|| Body { files: Vec::new(), known: OnceLock::new(), refused: AtomicBool::new(false) }).files.push(file.path.clone());
+		let index = prefetch::enabled();
+		for ((id, name), file) in &packs.bodies {
+			let body = by.entry(*id).or_insert_with(|| Body {
+				files: Vec::new(), names: Vec::new(), known: OnceLock::new(), refused: AtomicBool::new(false),
+			});
+			body.files.push(file.path.clone());
+			if index && body.files.len() <= 6 {
+				body.names.push(*name);
+			}
 		}
 		Arc::new(Bodies { packs, by, asked: AtomicBool::new(false), gone: AtomicBool::new(false) })
 	}
@@ -275,12 +287,29 @@ fn stack(c: Texture, m: Option<&Pixels>, who: &str) -> Texture {
 pub fn expect(id: u64) {
 	if !super::hudrepl::enabled() { return }
 	let Some(p) = super::packs() else { return };
+	let warm = prefetch::enabled();
+	if warm && let Some(scan) = prefetch::index(&p) {
+		let Some(body) = scan.by.get(&id) else { return };
+		if body.files.len() > 6 { return }
+		if body.names.len() == body.files.len() {
+			return expect_names(id, &body.names, true);
+		}
+	}
+	// No companion scan, another pack, or an index built before the option was enabled.
 	let names: Vec<_> = p.bodies.keys().filter(|k| k.0 == id).map(|k| k.1).take(7).collect();
+	expect_names(id, &names, warm);
+}
+
+fn expect_names(id: u64, names: &[TexName], warm: bool) {
 	if names.is_empty() || names.len() > 6 { return }
 	let paired = has(id);
-	for name in names {
-		let _ = super::hudrepl::lookup_body(id, &name);
-		if paired && room() { load(id, &name, true); }
+	for &name in names {
+		let slot = super::hudrepl::lookup_body(id, &name);
+		if warm && let Some(slot) = &slot { prefetch::rearm(slot); }
+		if paired && room() {
+			let data = load(id, &name, true);
+			if let Some(slot) = slot { joined::link(&slot, &data); }
+		}
 	}
 }
 
@@ -296,15 +325,17 @@ fn load(id: u64, name: &TexName, warm: bool) -> Arc<OnceLock<Option<Pixels>>> {
 				static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 				let cell = Arc::new(OnceLock::new());
 				let (out, path) = (cell.clone(), super::packs().and_then(|p| p.bodies.get(&(id, *name)).map(|f| f.path.clone())));
-				let job = move || {
-					let _ = out.set(path.as_deref().and_then(read));
+				#[cfg(feature = "scene-winner")]
+                let at = crate::viewer::gpu::pixels::epoch();
+                let job = move || {
+                    let _ = out.set(path.as_deref().and_then(read));
 					// Publish first. A draw never waits for speculative mip levels.
+                    if crate::viewer::gpu::pixels::enabled("page_batch") || crate::viewer::gpu::pixels::enabled("slot_batch") { crate::hot::idle(); }
 					#[cfg(feature = "scene-winner")]
-					if warm && let Some(Some(m)) = out.get() {
-						crate::viewer::studio::winner::pages::prepare_companion(m);
+					if (warm || crate::viewer::gpu::pixels::enabled("page_batch")) && let Some(Some(m)) = out.get() {
+						crate::viewer::studio::winner::pages::prepare_companion(m, at);
 					}
-					#[cfg(not(feature = "scene-winner"))]
-					let _ = warm;
+					if warm { joined::data(&out); }
 				};
 				if std::thread::Builder::new().name("body page".into()).spawn(job).is_err() {
 					let _ = cell.set(None);
@@ -314,14 +345,40 @@ fn load(id: u64, name: &TexName, warm: bool) -> Arc<OnceLock<Option<Pixels>>> {
 			.page.clone()
 }
 
+/// A private build can read an already decoded companion without consuming it.
+pub fn cached_page(id: u64, name: &TexName, colour: Texture) -> Result<Texture, Texture> {
+	let cell = LOADS.try_lock().ok().and_then(|l| l.as_ref()?.get(&(id, *name)).map(|v| v.page.clone()));
+	let Some(data) = cell.as_ref().and_then(|c| c.get()) else { return Err(colour) };
+	Ok(stack(colour, data.as_ref(), "body"))
+}
+
 /// Take the colour only when the companion is available.
 pub fn page(id: u64, name: &TexName, colour: impl FnOnce() -> Option<Repl>) -> Option<Repl> {
+	page_with_room(id, name, |_, _| colour())
+}
+
+/// The decoder can size its first allocation for both planes. The load
+/// still decides readiness and is consumed only after a successful poll.
+pub(crate) fn page_with_room(id: u64, name: &TexName,
+	colour: impl FnOnce(usize, &dyn Fn(&Arc<super::hudrepl::Slot>)) -> Option<Repl>) -> Option<Repl> {
 	if !has(id) {
-		return colour();
+		return colour(0, &|_| {});
 	}
 	let load = load(id, name, false);
 	let Some(m) = load.get() else { return Some(Repl::Pending) };
-	let r = colour()?;
+	let count = m.as_ref().map_or(0, Vec::len);
+	// A normal lookup can encounter an unfinished colour after its
+	// companion has arrived. Link only this existing request. The decoder
+	// publishes the colour first and the live poll retains its own answer.
+	let pending = |slot: &Arc<super::hudrepl::Slot>| {
+		if (256 * 256..=1024 * 1024).contains(&count)
+			&& crate::devtune::f32("paint_prime", 0.) > 0.5
+			&& crate::devtune::f32("slot_fast", 0.) > 0.5
+		{
+			joined::link(slot, &load);
+		}
+	};
+	let r = colour(count, &pending)?;
 	let Repl::Done(c) = r else { return Some(r) };
 	if let Some(l) = &mut *LOADS.lock().unwrap_or_else(|e| e.into_inner()) {
 		l.remove(&(id, *name));

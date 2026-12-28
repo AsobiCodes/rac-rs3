@@ -7,7 +7,7 @@ use rac_engine::ui::kit::page::PageScreen;
 use rac_engine::ui::T5;
 
 pub const ROWS: [T5; 5] = [
-	["Play", "Jouer", "Spielen", "Jugar", "Gioca"],
+	["New game", "Nouvelle partie", "Neues Spiel", "Nueva partida", "Nuova partita"],
 	["Load game", "Charger", "Laden", "Cargar", "Carica"],
 	["Options", "Options", "Optionen", "Opciones", "Opzioni"],
 	["PC Options", "PC Options", "PC Options", "PC Options", "PC Options"],
@@ -22,7 +22,11 @@ pub const QUIT_ASK: T5 = [
 ];
 
 pub fn column(look: Look, sel: usize, live: bool) -> PageScreen {
-	look.title(ROWS.iter().map(|t| word(t, look.lang)), sel, live)
+	let mut rows = ROWS;
+	if !crate::nm1_slots::safe_new_game() {
+		rows[0] = ["Play", "Jouer", "Spielen", "Jugar", "Gioca"];
+	}
+	look.title(rows.iter().map(|t| word(t, look.lang)), sel, live)
 }
 
 pub fn page(f: &Facts, look: Look) -> PageScreen {

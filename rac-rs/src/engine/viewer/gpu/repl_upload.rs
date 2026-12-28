@@ -2,6 +2,7 @@
 //! (`SceneCtx::upload_slot`) and are swapped in by `Gpu::swap_repl` when it is not. Without a textures mod `SceneCtx::repl` is None
 //! and `upload_slot` is exactly the `upload` / `upload_chain` call of the draw it replaced.
 
+pub(super) mod ordered;
 use super::*;
 use crate::texpack::chain::ReplTex;
 use crate::texpack::dds::Fmt;
@@ -165,8 +166,12 @@ impl SceneCtx {
 		if let (State::Ready(t), false) = (&state, waits) {
 			let r = self.repl.borrow();
 			if let Some((r, e)) = r.as_ref().and_then(|r| r.entry(key).map(|e| (r, e))) {
-				match self.repl_bind(r, e, t, chain.map(<[_]>::len), sampler) {
-					Ok(Some((b, view, uploaded))) => {
+				let capture = self.prop_alpha.borrow().is_some();
+				match self.repl_bind(r, e, t, chain.map(<[_]>::len), sampler, capture) {
+					Ok(Some((b, view, uploaded, alpha))) => {
+						if let (Some(a), Some(log)) = (alpha, self.prop_alpha.borrow_mut().as_mut()) {
+							log.insert(b.clone(), a);
+						}
 						self.repl_cap.set(self.repl_cap.get().charge(uploaded));
 						if let Some(log) = self.tex_log.borrow_mut().as_mut() {
 							log.insert(b.clone(), view);
@@ -184,6 +189,11 @@ impl SceneCtx {
 			Some(c) => self.upload_chain(c, sampler),
 			None => self.upload(orig, sampler),
 		};
+		if let Some(log) = self.prop_alpha.borrow_mut().as_mut()
+			&& let Some(a) = ordered::original(orig, chain)
+		{
+			log.insert(b.clone(), a);
+		}
 		self.orig_extra(&b, key, sampler); // [PC] split view
 		if waits || matches!(state, State::Pending) {
 			self.repl_pending.borrow_mut().push((b.clone(), key, chain.map(<[_]>::len), wrap));
@@ -196,11 +206,12 @@ impl SceneCtx {
 	/// The plain chain was made by the loader from the level-0 file (`Entry::plain_for_bind`, dropped once uploaded). If it is not held
 	/// (the budget had no room for it) nothing is built here: `Ok(None)`, a loader thread rebuilds it and the caller keeps the slot's
 	/// picture and asks again (`Gpu::swap_repl`). The GPU textures are cached in the entry.
-	pub(in crate::viewer) fn repl_bind(&self, repl: &Arc<LevelRepl>, e: &Entry, t: &Arc<ReplTex>, chain: Option<usize>, sampler: &wgpu::Sampler) -> Result<Option<(wgpu::BindGroup, wgpu::TextureView, usize)>, String> {
+	pub(in crate::viewer) fn repl_bind(&self, repl: &Arc<LevelRepl>, e: &Entry, t: &Arc<ReplTex>, chain: Option<usize>, sampler: &wgpu::Sampler, capture: bool) -> Result<Option<(wgpu::BindGroup, wgpu::TextureView, usize, Option<(u8, u8)>)>, String> {
 		let authored = chain == Some(e.n) && e.n >= 2;
 		let mut g = e.gpu.lock().unwrap();
 		let slot = &mut g[!authored as usize];
 		let mut uploaded = 0;
+		let mut alpha = None; // A cached GPU image need not match the currently available CPU chain.
 		if slot.is_none() {
 			let t = if authored {
 				t.clone()
@@ -211,6 +222,7 @@ impl SceneCtx {
 				}
 			};
 			*slot = Some(self.repl_texture(&t)?);
+			if capture { alpha = ordered::uploaded(&t); }
 			uploaded = t.bytes();
 			if !authored {
 				e.release_plain();
@@ -225,7 +237,7 @@ impl SceneCtx {
 				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
 			],
 		});
-		Ok(Some((bind, view, uploaded)))
+		Ok(Some((bind, view, uploaded, alpha)))
 	}
 
 	/// The GPU texture of a chain, uploaded as it is. A BC chain needs `TEXTURE_COMPRESSION_BC`; without it the loader has decoded the
@@ -321,14 +333,15 @@ impl Gpu {
 			};
 			
 			let sampler = if p.wrap != 0 { &self.wrap_samplers[p.wrap as usize - 1] } else { &self.sampler };
-			match ctx.repl_bind(&rs.repl, e, &t, p.chain, sampler) {
+			let capture = ordered::enabled() && scene.props.draws.iter().any(|d| d.texture == p.idx);
+			match ctx.repl_bind(&rs.repl, e, &t, p.chain, sampler, capture) {
 				Ok(None) => {
 					// The upload chain is being rebuilt: the slot keeps its picture and comes back when it is ready.
 					left = true;
 					i += 1;
 					continue;
 				}
-				Ok(Some((b, view, uploaded))) => {
+				Ok(Some((b, view, uploaded, alpha))) => {
 					bytes += uploaded;
 					count += 1;
 					changed = true;
@@ -337,6 +350,7 @@ impl Gpu {
 						v.insert(b.clone(), view);
 					}
 					scene.tie_alpha.forget(p.idx);
+					if let Some(a) = alpha { scene.tie_alpha.note_ordered(p.idx, &b, a); }
 					scene.bind_groups[p.idx] = b;
 				}
 				Err(m) => eprintln!("texpack: key {:#x}: {m}", p.key),

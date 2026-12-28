@@ -25,13 +25,17 @@ pub struct BlendClock {
 impl BlendClock {
 	/// This redraw's place (0..1) from the field before `field` to `field`, the newest. Once per redraw; `dt` = one field in seconds.
 	pub fn place(&mut self, field: u64, now: Instant, dt: f32) -> f32 {
+        let diagnostics=crate::devtune::f32("phase_log",0.)>0.5;
+        let elapsed=if diagnostics {self.looked.map_or(0.,|last|now.saturating_duration_since(last).as_secs_f32())}else{0.};
 		if self.field != Some(field) {
 			self.start = Some(self.start_of(field, now, dt));
 			self.field = Some(field);
 		}
 		self.looked = Some(now);
 		let t = self.start.map_or(dt, |s| now.saturating_duration_since(s).as_secs_f32());
-		if dt > 0.0 { (t / dt).clamp(0.0, 1.0) } else { 1.0 }
+        let phase=if dt > 0.0 { (t / dt).clamp(0.0, 1.0) } else { 1.0 };
+        if diagnostics {eprintln!("scene phase {field} {phase:.6} {:.4}",elapsed*1000.);}
+        phase
 	}
 
 	fn start_of(&self, field: u64, now: Instant, dt: f32) -> Instant {
@@ -40,8 +44,26 @@ impl BlendClock {
 			(Some(f), Some(s)) if field > f && field - f <= MAX_STEP => Some(s + one * (field - f) as u32),
 			_ => None,
 		};
+        // Advance the actual displayed time, not an expired deadline.
+        // On a repeat that reached phase 1 we have spent all available
+        // motion. Discard excess time instead of predicting future poses.
+        // A fresh pair carries this phase forward for short gaps only.
+        if crate::devtune::f32("phase_late",0.)>=1.5
+            && let (Some(d),Some(f),Some(last))=(due,self.field,self.looked)
+            && last<=now && now-last < one*3 {
+            let from_last=last+one*((field-f-1) as u32);
+            return d.max(from_last).max(now.checked_sub(one).unwrap_or(now)).min(now);
+        }
 		match due {
 			Some(d) if d <= now && now - d < one => self.looked.map_or(d, |l| d.max(l)),
+            // A renderer close to the simulation rate can arrive barely
+            // more than one step late. Resetting to zero then repeats the
+            // previous pose, followed by a double step. Keep at most one
+            // step of progress, never predict beyond the latest pose.
+            Some(d) if d<=now && now-d<one*2 && crate::devtune::f32("phase_late",0.)>0.5 => {
+                let floor=now.checked_sub(one).unwrap_or(now);
+                self.looked.map_or(floor,|l|floor.max(l))
+            }
 			_ => now,
 		}
 	}

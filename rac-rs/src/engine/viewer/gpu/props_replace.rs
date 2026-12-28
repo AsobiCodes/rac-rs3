@@ -8,8 +8,10 @@
 //! attribute and radius, so the picture is the regrow's; only where a slot's vertices sit in the buffer differs (read only
 //! through the indices, the slot attribute and `props_model[range]`). Only reachable from a pack that calls it.
 
-use super::props_append::{meshes_known, new_slots, NewSlots};
-use super::props_retex::{retexture, Retex};
+use super::props_append::{arrive, meshes_known, new_slots, NewSlots};
+use super::props_retex::{retexture_with, Retex};
+pub(super) mod patch;
+mod start;
 use super::*;
 
 /// Where the slots of the replaced classes put their new vertices.
@@ -51,14 +53,34 @@ pub(super) struct Plan {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan(cf: &HashMap<u32, ClassFaces>, tex_slots: &HashMap<u32, usize>, classes: &[u32], ranges: &[std::ops::Range<usize>], order: &[usize], used: usize, changed: &[u32], meshes: &[&Mesh]) -> Plan {
 	let built = new_slots(meshes, 0);
-	let lens: Vec<usize> = built.ranges.iter().map(|r| r.len()).collect();
-	let placed = place(classes, ranges, used, changed, &lens);
+	let lens: Vec<_> = built.ranges.iter().map(|r| r.len()).collect();
+	let (placed, ranges, layout) = layout_for(cf, tex_slots, classes, ranges, order, used, changed, &lens, None);
+	Plan { built, placed, ranges, layout }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_for(cf: &HashMap<u32, ClassFaces>, tex_slots: &HashMap<u32, usize>, classes: &[u32], ranges: &[std::ops::Range<usize>], order: &[usize], used: usize, changed: &[u32], lens: &[usize], scene: Option<&Scene>) -> (Placed, Vec<std::ops::Range<usize>>, Retex) {
+	let mut placed = place(classes, ranges, used, changed, lens);
+	// A smaller model leaves a hole. Reuse it before growing into the tail,
+	// which may already be reserved for an unpublished set of bodies.
+	// All writes still go through the ordinary slot update and invalidation.
+	if placed.end > used && crate::devtune::f32("ap_holes", 0.) > 0.5
+		&& let Some(live) = scene
+	{
+		let sizes: Vec<_> = placed.slots.iter().map(|(s, k, _)| (*s, lens[*k])).collect();
+		if let Some(fit) = super::props_recast::settle(ranges, &sizes, used)
+			&& sizes.iter().all(|&(i, _)| live.props_model.fits(&fit[i]))
+		{
+			for (s, _, range) in &mut placed.slots { *range = fit[*s].clone(); }
+			placed.end = used;
+		}
+	}
 	let mut ranges = ranges.to_vec();
 	for (s, _, r) in &placed.slots {
 		ranges[*s] = r.clone();
 	}
-	let layout = retexture(cf, tex_slots, classes, &ranges, order, changed);
-	Plan { built, placed, ranges, layout }
+	let layout = retexture_with(cf, tex_slots, classes, &ranges, order, changed, scene);
+	(placed, ranges, layout)
 }
 
 /// The new vertices of `plan` in a CPU copy of the props vertices (`props_model`; grown to `placed.end`, new room zeroed).
@@ -68,6 +90,71 @@ pub(super) fn put_model(model: &mut Vec<Vertex>, plan: &Plan) {
 	}
 	for (_, k, r) in &plan.placed.slots {
 		model[r.clone()].copy_from_slice(&plan.built.verts[plan.built.ranges[*k].clone()]);
+	}
+}
+
+// A single replacement that fills the complete build can hand off its
+// owned vertices. Leave the multi-slot and non-contiguous paths unchanged.
+fn write_one(scene: &mut Scene, queue: &GatedQueue, p: &mut Plan) -> bool {
+	let [(slot, k, r)] = p.placed.slots.as_slice() else { return false };
+	let n = p.built.verts.len();
+	if n == 0 || p.built.ranges[*k] != (0..n) || r.len() != n { return false; }
+	let old = scene.props_model.len();
+	let grows = r.start == old && r.end == p.placed.end;
+	if !grows && (p.placed.end != old || !scene.props_model.fits(r)) { return false; }
+
+	let writes = super::profile::span("ap_replace_write");
+	let vertices = std::sync::Arc::new(std::mem::take(&mut p.built.verts));
+	let offset = (r.start * std::mem::size_of::<Vertex>()) as u64;
+	#[cfg(feature = "scene-winner")]
+	if !grows {
+		// The ordered queue can retain the same immutable buffer as the
+		// model until the submit gate drains.
+		queue.write_shared(&scene.props.vbuf, offset, &vertices);
+	} else {
+		queue.write_buffer(&scene.props.vbuf, offset, bytemuck::cast_slice(vertices.as_slice()));
+	}
+	#[cfg(not(feature = "scene-winner"))]
+	queue.write_buffer(&scene.props.vbuf, offset, bytemuck::cast_slice(vertices.as_slice()));
+	if let Some(sj) = &scene.props_sj {
+		let attr: Vec<[u32; 2]> = (0..n as u32).map(|j| [*slot as u32, j]).collect();
+		queue.write_buffer(sj, r.start as u64 * 8, bytemuck::cast_slice(&attr));
+	}
+	drop(writes);
+	let _copy = super::profile::span("ap_replace_model");
+	if grows {
+		scene.props_model.append_owned(std::sync::Arc::unwrap_or_clone(vertices));
+	} else {
+		let shared = crate::devtune::f32("ap_place", 0.) > 0.5
+			&& scene.props_model.replace_shared(&mut [(r.clone(), &vertices)], old);
+		if !shared {
+			scene.props_model[r.clone()].copy_from_slice(vertices.as_slice());
+		}
+	}
+	true
+}
+
+fn write_slots(scene: &mut Scene, queue: &GatedQueue, p: &Plan, vsz: usize) {
+	let writes = super::profile::span("ap_replace_write");
+	for (s, k, r) in &p.placed.slots {
+		let v = &p.built.verts[p.built.ranges[*k].clone()];
+		if v.is_empty() {
+			continue;
+		}
+		queue.write_buffer(&scene.props.vbuf, (r.start * vsz) as u64, bytemuck::cast_slice(v));
+		if let Some(sj) = &scene.props_sj {
+			let attr: Vec<[u32; 2]> = (0..r.len() as u32).map(|j| [*s as u32, j]).collect();
+			queue.write_buffer(sj, r.start as u64 * 8, bytemuck::cast_slice(&attr));
+		}
+	}
+	drop(writes);
+	let old = scene.props_model.len();
+	if old < p.placed.end {
+		let tail = scene.props_model.tail();
+		tail.resize(tail.len() + p.placed.end - old, <Vertex as bytemuck::Zeroable>::zeroed());
+	}
+	for (_, k, r) in &p.placed.slots {
+		scene.props_model[r.clone()].copy_from_slice(&p.built.verts[p.built.ranges[*k].clone()]);
 	}
 }
 
@@ -101,13 +188,36 @@ impl Gpu {
 			return false;
 		}
 		let old: Vec<Option<ClassFaces>> = changed.iter().map(|c| scene.class_faces.remove(c)).collect();
-		for (&c, m) in changed.iter().zip(&meshes) {
-			scene.class_faces.insert(c, ClassFaces::of(m));
-		}
-		let p = plan(&scene.class_faces, &scene.tex_slots, &scene.props_class, &scene.props_ranges, &scene.props_order, scene.props_model.len(), &changed, &meshes);
+		let stream = crate::devtune::f32("ap_stream", 0.) > 0.5;
+		let build = super::profile::span("ap_replace_build");
+		let faces = &mut scene.class_faces;
+		let mut make_faces = || {
+			for (&c, m) in changed.iter().zip(&meshes) { faces.insert(c, ClassFaces::of(m)); }
+		};
+		let arrival = arrive::enabled(&meshes);
+		let share = start::enabled(&meshes, &changed, &scene.props_class, &scene.props_ranges);
+		let vertices = || {
+			if share { start::Build::per_class(&meshes, arrival) }
+			else if arrival { start::Build::Original(arrive::slots(&meshes, 0)) }
+			else { start::Build::Original(new_slots(&meshes, 0)) }
+		};
+		let built = if share || arrival || stream && meshes.iter().any(|m| m.positions.len() >= 8192) {
+			rayon::join(vertices, make_faces).0
+		} else {
+			make_faces();
+			vertices()
+		};
+		drop(build);
+		let lens = built.lengths();
+		let (placed, ranges, layout) = layout_for(&scene.class_faces, &scene.tex_slots, &scene.props_class,
+			&scene.props_ranges, &scene.props_order, scene.props_model.len(), &changed, &lens, Some(scene));
 		let vsz = std::mem::size_of::<Vertex>();
 		let vcap = (scene.props.vbuf.size() as usize / vsz).min(scene.props_sj.as_ref().map_or(usize::MAX, |b| b.size() as usize / 8));
-		if p.placed.end > vcap || p.layout.indices.len() * 4 > scene.props.ibuf.size() as usize {
+		let vcap = plan64::body_install::legacy_capacity(scene, vcap);
+		if placed.end > vcap || layout.index_bytes() > scene.props.ibuf.size() as usize {
+			if super::profile::on() {
+				eprintln!("replace capacity: vertices {}/{} indices {}/{} bytes", placed.end, vcap, layout.index_bytes(), scene.props.ibuf.size());
+			}
 			for (&c, o) in changed.iter().zip(old) {
 				match o {
 					Some(o) => scene.class_faces.insert(c, o),
@@ -116,24 +226,27 @@ impl Gpu {
 			}
 			return false;
 		}
-		for (s, k, r) in &p.placed.slots {
-			let v = &p.built.verts[p.built.ranges[*k].clone()];
-			if v.is_empty() {
-				continue;
+		// Copies read only the old index bank. Submit them before listing
+		// unrelated vertex writes, so their sync need not drain those too.
+		if stream { layout.upload(&self.device, queue, scene); }
+		let (ranges, layout) = match built {
+			start::Build::Original(built) => {
+				let mut p = Plan { built, placed, ranges, layout };
+				if !arrival || !write_one(scene, queue, &mut p) {
+					write_slots(scene, queue, &p, vsz);
+				}
+				for (s, k, _) in &p.placed.slots {
+					scene.props_rad[*s] = p.built.rad[*k];
+				}
+				(p.ranges, p.layout)
 			}
-			queue.write_buffer(&scene.props.vbuf, (r.start * vsz) as u64, bytemuck::cast_slice(v));
-			if let Some(sj) = &scene.props_sj {
-				let attr: Vec<[u32; 2]> = (0..r.len() as u32).map(|j| [*s as u32, j]).collect();
-				queue.write_buffer(sj, r.start as u64 * 8, bytemuck::cast_slice(&attr));
+			start::Build::Shared(classes) => {
+				start::write(scene, queue, &placed, &classes);
+				(ranges, layout)
 			}
-		}
-		put_model(&mut scene.props_model, &p);
-		for (s, k, _) in &p.placed.slots {
-			scene.props_rad[*s] = p.built.rad[*k];
-		}
-		let Plan { ranges, layout, .. } = p;
+		};
 		scene.props_ranges = ranges;
-		queue.write_buffer(&scene.props.ibuf, 0, bytemuck::cast_slice(&layout.indices));
+		if !stream { layout.upload(&self.device, queue, scene); }
 		scene.props.draws = layout.draws;
 		scene.slot_runs = layout.slot_runs;
 		for (s, f) in layout.faces {
@@ -151,6 +264,7 @@ impl Gpu {
 		scene.clip_masked = Vec::new();
 		scene.clip_view = None;
 		scene.clip_queue = Vec::new();
+		plan64::body_install::legacy_changed();
 		true
 	}
 }

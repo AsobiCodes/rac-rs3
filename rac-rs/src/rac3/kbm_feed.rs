@@ -24,6 +24,8 @@ fn edges(bits: u32, prev: u32) -> u32 {
 pub struct KeyFeed {
 	spans: Vec<Span>,
 	prev_pc: u32,
+	/// Opt-in hidden playback. Owned by this order, reset on each new feed.
+	replay: Option<rac_engine::omni::InputSnap>,
 	/// The wheel notches held in the last field (up, down).
 	wheel: [bool; 2],
 	stream: crate::input::Stream,
@@ -31,6 +33,10 @@ pub struct KeyFeed {
 
 /// Parses the feed; an entry or a name that does not parse is an error (a dropped key proves nothing).
 pub fn parse(s: &str) -> Result<Vec<Span>, String> {
+	parse_keys(s, false)
+}
+
+fn parse_keys(s: &str, replay: bool) -> Result<Vec<Span>, String> {
 	let mut v = Vec::new();
 	for e in s.split(';').map(str::trim).filter(|e| !e.is_empty()) {
 		let bad = |why: &str| format!("RAC3_KEYS entry '{e}': {why} (want from-to:Name+Name)");
@@ -38,7 +44,13 @@ pub fn parse(s: &str) -> Result<Vec<Span>, String> {
 		let (a, b) = range.split_once('-').unwrap_or((range, range));
 		let from = a.trim().parse().map_err(|_| bad("field"))?;
 		let to = b.trim().parse().map_err(|_| bad("field"))?;
-		let held = keys.split('+').map(|k| names::from_name(k).ok_or_else(|| bad(&format!("unknown input '{k}'")))).collect::<Result<Vec<_>, _>>()?;
+		let held = keys.split('+').map(|k| {
+			// F4 is a window shortcut, deliberately absent from the binding table.
+			if replay && k.trim().eq_ignore_ascii_case("F4") {
+				return Ok(Input::Key(winit::keyboard::KeyCode::F4));
+			}
+			names::from_name(k).ok_or_else(|| bad(&format!("unknown input '{k}'")))
+		}).collect::<Result<Vec<_>, _>>()?;
 		v.push(Span { from, to, held });
 	}
 	Ok(v)
@@ -46,11 +58,14 @@ pub fn parse(s: &str) -> Result<Vec<Span>, String> {
 
 impl KeyFeed {
 	fn new(spans: Vec<Span>) -> Self {
-		Self { spans, prev_pc: 0, wheel: [false; 2], stream: crate::input::Stream::new() }
+		Self { spans, replay: None, prev_pc: 0, wheel: [false; 2], stream: crate::input::Stream::new() }
 	}
 
 	fn sample(&mut self, field: u64, menu: Option<kbm::MenuCtx>, binds: &kbm::Binds) -> kbm::Out {
-		let held: Vec<Input> = self.spans.iter().filter(|s| (s.from..=s.to).contains(&field)).flat_map(|s| s.held.iter().copied()).collect();
+		let mut held: Vec<Input> = self.spans.iter().filter(|s| (s.from..=s.to).contains(&field)).flat_map(|s| s.held.iter().copied()).collect();
+		if let Some(snap) = self.replay.as_mut() {
+			replay_keys(field, snap, &mut held);
+		}
 		let keys = held.iter().filter_map(|i| match i { Input::Key(k) => Some(*k), _ => None });
 		crate::input::keyboard(&mut self.stream, FIELD, menu, keys, &|i| held.contains(&i), binds)
 	}
@@ -58,8 +73,22 @@ impl KeyFeed {
 	/// From `RAC3_KEYS` (None when unset).
 	pub fn from_env() -> Result<Option<KeyFeed>, String> {
 		match std::env::var("RAC3_KEYS") {
-			Ok(s) => Ok(Some(Self::new(parse(&s)?))),
+			Ok(s) => {
+				let replay = std::env::var_os("RAC_TEST_WINDOW").is_some_and(|v| v == "hidden")
+					&& rac_engine::devtune::f32("key_replay", 0.) > 0.5;
+				let mut f = Self::new(if replay { parse_keys(&s, true)? } else { parse(&s)? });
+				if replay { f.replay = Some(rac_engine::omni::InputSnap::NEUTRAL); }
+				Ok(Some(f))
+			}
 			Err(_) => Ok(None),
+		}
+	}
+
+	/// Hidden windows supply a neutral snapshot. Publish the recorded
+	/// keyboard instead, except while another UI or the camera owns it.
+	pub(crate) fn publish(&self) {
+		if let Some(snap) = &self.replay && !rac_engine::ui::is_open() && !crate::director::flying() {
+			rac_engine::omni::input::set_field(snap);
 		}
 	}
 
@@ -96,6 +125,32 @@ impl KeyFeed {
 			eprintln!("rac3: keys: field {field}: pad {:#06x}", o.buttons);
 		}
 	}
+}
+
+/// Mirror the keyboard part of note_window_event before the game's bindings.
+/// A captured key still reaches Omni, including its release, but produces no
+/// game button. Mouse and wheel feeds keep their existing behaviour.
+fn replay_keys(field: u64, snap: &mut rac_engine::omni::InputSnap, held: &mut Vec<Input>) {
+	use rac_engine::omni::input;
+	use winit::keyboard::KeyCode;
+	let prev = snap.held;
+	*snap = rac_engine::omni::InputSnap { focused: true, ..rac_engine::omni::InputSnap::NEUTRAL };
+	let captured = crate::mods_omni::mods_running() && !rac_engine::ui::is_open()
+		&& !crate::vendor_net::free() && (crate::omni_pc::modal() || input::keyboard_taken());
+	for &i in held.iter() {
+		let Input::Key(k) = i else { continue };
+		let Some(u) = input::usage(k) else { continue };
+		let (word, bit) = (usize::from(u >> 6), 1u64 << (u & 63));
+		if (prev[word] | snap.held[word]) & bit == 0 {
+			snap.pressed[word] |= bit;
+			eprintln!("rac3: replay field {field} key {k:?} captured={captured}");
+			if k == KeyCode::F4 && !captured && !rac_engine::ui::is_open() && !rac_engine::devcam::list_open() {
+				crate::debug_keys::key(k);
+			}
+		}
+		snap.held[word] |= bit;
+	}
+	held.retain(|i| !matches!(i, Input::Key(k) if captured || *k == KeyCode::F4));
 }
 
 #[cfg(test)]

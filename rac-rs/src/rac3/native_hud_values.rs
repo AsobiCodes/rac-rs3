@@ -32,6 +32,10 @@ fn word(ram: &[u8], a: u32) -> Option<u32> {
     Some(u32::from_le_bytes(ram.get(i..i+4).observed()?.try_into().ok().observed()?))
 }
 
+fn health_hud() -> bool {
+    rac_engine::devtune::f32("hud_health", 1.) > 0.5
+}
+
 fn checked(a:u32) -> Option<u32> {
     ((0x100000..0x1fff000).contains(&a) && a & 3 == 0).then_some(a)
 }
@@ -67,12 +71,18 @@ impl Widgets<'_> {
         word(self.ram,vt+28).observed()?.checked_sub(self.paint)
     }
 
+    // Text is packed bytewise in the language bank. Only the widget and
+    // the pointer field are word-aligned, not the string they refer to.
+    fn text_bytes(&self, v:u32) -> Option<(u32, &[u8])> {
+        let addr = word(self.ram, v + 60).filter(|a| *a >= 0x100000)?;
+        let start = addr as usize;
+        Some((addr, self.ram.get(start..start.checked_add(64)?)?))
+    }
+
     fn text(&self, v:u32) -> Option<String> {
         if self.class(v).observed()? != 0x1c08 { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
         if !self.visible(v).observed()? { return Some(String::new()); }
-        let addr = word(self.ram,v+60).observed()? as usize;
-        if addr < 0x100000 { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
-        let bytes = self.ram.get(addr..addr+64).observed()?;
+        let bytes = self.text_bytes(v).observed()?.1;
         let part = &bytes[..bytes.iter().position(|&b| b==0).observed()?];
         // [b159 P12c-1] accented letters: 0x80 + a code byte
         let (mut s, mut it) = (String::new(), part.iter().copied());
@@ -102,32 +112,32 @@ impl Widgets<'_> {
         Some(p)
     }
 
-    // 479318 checks player state before selecting the displayed denominator.
-    // 443d18 requires a valid PVar table and the damage-section bit.
-    fn health_values(&self) -> Option<(u32,u32)> {
-        if word(self.ram,0x1a71a4).observed()?==0x31 {
-            // The mount state can precede its object. The visible digits
-            // and cap below still have to agree with the live pilot values.
-            let Some(obj) = self.ptr(0x1a65c0) else {
-                if !crate::retail_ui::locked(self.field) { return None; }
-                return Some((word(self.ram,0x1a7430)?, word(self.ram,0x142668)?));
-            };
-            // [UI-H] 26 has a separate hull gauge. 483370 leaves the pilot's
-            // own 90000 digits and cap in place for class 1ad5.
-            if matches!(self.paint,0x526cd0|0x5285b0) && word(self.ram,obj+0xaa).observed()? & 0xffff == 0x1ad5 {
-                return Some((word(self.ram,0x1a7430).observed()?,word(self.ram,0x142668).observed()?));
+    // PAL Veldin 47a4f8..47a58c. Only two mounts replace the pilot's
+    // digits with a vehicle percentage. Other hulls use a separate gauge.
+    fn health_values(&self) -> Option<(u32,u32,bool)> {
+        let mounted = word(self.ram,0x1a71a4).observed()? == 0x31;
+        let old_mount = mounted && !health_hud();
+        if mounted {
+            let obj = self.ptr(0x1a65c0);
+            let class = obj.and_then(|m| word(self.ram,m+0xaa)).map(|k| k & 0xffff);
+            // 443828 can return null while the vehicle is entering. PAL
+            // leaves the pilot values intact on the branch at 47a558.
+            let damage = obj.filter(|_| matches!(class, Some(0x1a17 | 0x107e)))
+                .filter(|&m| word(self.ram, m+0x34).is_some_and(|bits| bits & 0x20 != 0))
+                .and_then(|m| self.ptr(m+0x68)).and_then(|vars| self.ptr(vars));
+            if let Some(damage) = damage {
+                let limit = word(self.ram,damage+4).observed()? as i16;
+                let value = self.value(damage).observed()?;
+                if limit<=0 || !(0.0..=limit as f32).contains(&value) { return None; }
+                return Some(((value*100./limit as f32).trunc() as u32,100,true));
             }
-            // [/UI-H]
-            if !matches!(word(self.ram,obj+0xaa).observed()? & 0xffff,0x1a17|0x107e)
-                || word(self.ram,obj+0x34).observed()? & 0x20 == 0 { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
-            let damage = self.ptr(self.ptr(obj+0x68).observed()?).observed()?;
-            let limit = word(self.ram,damage+4).observed()? as i16;
-            let value = self.value(damage).observed()?;
-            if limit<=0 || !(0.0..=limit as f32).contains(&value) { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
-            return Some(((value*100./limit as f32).trunc() as u32,100));
+            if old_mount && !(obj.is_none() && crate::retail_ui::locked(self.field)
+                || matches!(self.paint,0x526cd0|0x5285b0) && class == Some(0x1ad5)) {
+                return None;
+            }
         }
-        let max = if *self.ram.get(0x1a71c4).observed()?==1 { 4 } else { word(self.ram,0x142668).observed()? };
-        Some((word(self.ram,0x1a7430).observed()?,max))
+        let max = if !old_mount && *self.ram.get(0x1a71c4).observed()? == 1 { 4 } else { word(self.ram,0x142668).observed()? };
+        Some((word(self.ram,0x1a7430).observed()?,max,false))
     }
 
     // [UI-H]
@@ -184,7 +194,7 @@ impl Widgets<'_> {
 
     fn health(&self, c:&[u32]) -> Option<Panel> {
         let mut p = self.panel(c[4],127.).observed()?;
-        let (hp,max) = self.health_values().observed()?;
+        let (hp,max,vehicle) = self.health_values().observed()?;
         if !(1..=999).contains(&max) || hp>max { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
         let cap = self.text(c[4]).observed()?;
         // PAL pads the four-point cap to /04. Validate the digits, not their padding.
@@ -199,22 +209,29 @@ impl Widgets<'_> {
             if digit>9 { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
             shown = shown*10+digit;
         }
-        if hp != shown || !self.visible(c[5]).observed()? || !self.visible(c[7]).observed()? { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
-        let xp = self.value(c[5]+24).observed()? / f32::from_bits(0x3e039581); // 4799a8..4799cc
-        if !(0.0..=1.001).contains(&xp) { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
-        // 90008 is still an inferred variant, not a separately skippable child.
-        if self.visible(c[6]).observed()? { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
+        if hp != shown || !self.visible(c[7]).observed()? { if rac_engine::draw_gate::diagnostic() { eprintln!("value38 reject={}",line!()); } return None; }
+        // PAL 47aab8..47abf0 (Veldin). HP, XP and the Nano-pak share a
+        // parent. A secondary meter must not invalidate verified HP digits.
+        let width = |i:usize, full:u32| {
+            if !self.visible(c[i])? { return None; }
+            self.value(c[i] + 24).map(|w| w / f32::from_bits(full))
+        };
+        let progress = width(5, 0x3e039581);
+        let xp = if health_hud() {
+            p.extra = width(6, 0x3d3077cd).map(|v| v.clamp(0., 1.));
+            p.lines[1] = self.text(c[10]).unwrap_or_default();
+            progress.unwrap_or(0.).clamp(0., 1.)
+        } else {
+            let value = progress.observed()?;
+            if !(0.0..=1.001).contains(&value) || self.visible(c[6]).observed()? { return None; }
+            p.lines[1] = self.text(c[10]).observed()?;
+            value
+        };
         p.lines[0] = format!("{hp} / {max}");
-        p.lines[1] = self.text(c[10]).observed()?;
-        // [UI-H] 107e and 1a17 replace the numerator. The 1ad5 pilot does not.
-        if word(self.ram,0x1a71a4).observed()?==0x31
-            && let Some(obj) = self.ptr(0x1a65c0) {
-            if matches!(word(self.ram,obj+0xaa).observed()? & 0xffff,0x107e|0x1a17) {
-                p.vehicle_percent = true;
-                p.lines[2] = "HULL".into();
-            }
+        if vehicle {
+            p.vehicle_percent = true;
+            p.lines[2] = "HULL".into();
         }
-        // [/UI-H]
         p.fill = [hp as f32/max as f32,xp];
         p.warning = warning(word(self.ram,c[7]+56).observed()?);
         Some(p)
@@ -466,8 +483,13 @@ pub(super) fn read_group(ram:&[u8], paint:u32, group:u32, gp:u32, field:u64, pus
     let own = || if crate::retail_ui::locked(field) {
         for (&node,&class) in c.iter().zip(shape) {
             if class==T {
-                if let Some(addr)=g.ptr(node+60) {
-                    crate::retail_ui::text::owned_source(field,addr);
+                let source = if health_hud() {
+                    g.text_bytes(node).map(|(addr, _)| addr)
+                } else {
+                    g.ptr(node + 60)
+                };
+                if let Some(addr) = source {
+                    crate::retail_ui::text::owned_source(field, addr);
                 }
             }
         }

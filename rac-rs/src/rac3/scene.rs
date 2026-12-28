@@ -6,6 +6,7 @@
 
 use crate::addrs_moby::{self as am, MobyAddrs};
 use rac_formats::mobies::MobyClass;
+use crate::scene_draw::body64::field_owner::Producer;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -68,6 +69,7 @@ const DECODE_PER_FIELD: usize = 24;
 /// The game thread's moby reader. `level` = the generation the window resets its slots on.
 #[derive(Default)]
 pub struct Reader {
+	pub(crate) producer: Producer,
 	rigs: crate::ram_anim::Rigs,
 	rig_base:u32,
 	previous_view: Option<crate::uw_cull::Cull>,
@@ -100,6 +102,15 @@ pub struct Reader {
 	}
 
 impl Reader {
+	pub(crate) fn generation(&self, key: (u32, u32)) -> (u64, bool) {
+		let changed = key != self.key;
+		(self.level + u64::from(changed), changed)
+	}
+
+	pub(crate) fn offers(&mut self, field: u64, list: &[MobyRec]) {
+		self.producer.publish(field, &self.classes, list);
+	}
+
 	/// This field's drawn mobies (None while the table has no shape, e.g. a level load). `key` = (level, core base): a new key
 	/// forgets every class (a new level's headers are other classes at the same addresses).
 	pub fn field(&mut self, ram: &[u8], basis: u32, core: u32, key: (u32, u32)) -> Option<Vec<MobyRec>> {
@@ -203,6 +214,7 @@ impl Reader {
 		rac_engine::viewer::gpu::soft_sheet::classes(list.iter().map(|m| (m.class, m.retail_id)), &[0x1ae5]); // map 11: domed cloud sheets
 		crate::glow::treasures(list.iter().map(|m| (m.class, m.retail_id)));
 		crate::wx2_menu::add(ram, &mut list); // [b37 WX2] the menu model's class (drawn over the menu, never in the world)
+		let loading = self.tried.is_empty() && self.producer.started();
 		let mut budget = DECODE_PER_FIELD;
 		// In a terminal or a cinematic the player's resident class can exist
 		// long before the first visible packet. Prepare its local appearance
@@ -211,36 +223,19 @@ impl Reader {
 			&& self.prime_body(ram, core, t.start, key.0) {
 			budget -= 1;
 		}
-		for m in &list {
-			if budget == 0 {
-				break;
-			}
-			if self.tried.insert(m.class) {
-				budget -= 1;
-				match decode_tex(ram, m.class, core, self.lt.as_deref()) {
-					Ok((mut class, tex0, words, file)) => {
-						crate::ice_floor::shell(key.0, am::class_id(ram, m.addr), &mut class.mesh);
-						crate::studio::mark(key.0, am::class_id(ram,m.addr), &mut class);
-						self.stamps.insert(m.class, seen_unit(ram, crate::moby_parts::split(m.class).0));
-						let level_tex = self.lt.clone().filter(|_| file);
-						self.classes.push(Arc::new(RamClass { hdr: m.class, class: Arc::new(class), tex0, file, level_tex, rev: 0, words, model: 0 }));
-					}
-					Err(e) => eprintln!("rac3: native: moby class {:#x}: {e}", m.class),
-				}
-			}
-		}
+		self.decode_visible(ram, core, &list, &mut budget);
 		let mut native = self.recheck_textures(ram, core, &list, &mut budget);
 		if budget == DECODE_PER_FIELD {
 			self.bodies_ahead(ram, core, t.records());
+		} else if loading {
+			self.producer.scout(ram, key, t.records(), &self.tried, self.lt.as_ref());
 		}
 		for c in hidden.into_iter().chain(left_out) {
 			native.extend(self.idx_keys.entry(c).or_insert_with(|| index_keys(ram, c)).iter());
 		}
-		// Made anew: every weapon lies in the one buffer, a kept list would be the last weapon's.
+		// The held weapon reuses one buffer.
 		native.extend(held_back.into_iter().flat_map(|u| index_keys(ram, u)));
-		crate::ship_monitor::check(ram, self.field, &list, &native); // [b74 CC] find-out log (RAC3_CCLOG=N), off by default
-		// A moby the game draws with a packet of none of these classes is not in the native picture: the overlay draws it
-		// (the comm monitor's character on level 20; engine gsfull/orphan.rs).
+		crate::ship_monitor::check(ram, self.field, &list, &native);
 		rac_engine::gsfull::orphan::set_native(native.into_iter());
 		if crate::moby_census::every() > 0 {
 			let (bl, built) = crate::scene_draw::built();
@@ -250,6 +245,31 @@ impl Reader {
 		}
 		Some(list)
 	}
+
+	fn decode_visible(&mut self, ram: &[u8], core: u32, list: &[MobyRec], budget: &mut usize) {
+		for m in list {
+			if *budget == 0 {
+				break;
+			}
+			if self.tried.insert(m.class) {
+				*budget -= 1;
+				match decode_tex(ram, m.class, core, self.lt.as_deref()) {
+					Ok((mut class, tex0, words, file)) => {
+						crate::ice_floor::shell(self.key.0, am::class_id(ram, m.addr), &mut class.mesh);
+						crate::studio::mark(self.key.0, am::class_id(ram,m.addr), &mut class);
+						self.stamps.insert(m.class, seen_unit(ram, crate::moby_parts::split(m.class).0));
+						let level_tex = self.lt.clone().filter(|_| file);
+						let live = RamClass { hdr: m.class, class: Arc::new(class), tex0, file, level_tex, rev: 0, words, model: 0 };
+						self.classes.push(self.producer.promote(ram, m, live));
+					}
+					Err(e) => {
+						self.producer.invalidate();
+						eprintln!("rac3: native: moby class {:#x}: {e}", m.class);
+					}
+				}
+			}
+		}
+	}
 }
 
 impl Reader {
@@ -257,6 +277,7 @@ impl Reader {
 	/// forms on a thread of its own. Only for that: they become classes of the picture when they are drawn, as before.
 	fn bodies_ahead(&mut self, ram: &[u8], core: u32, records: impl Iterator<Item = u32>) {
 		if !rac_engine::viewer::studio::ahead::on() {
+			self.producer.scout(ram, self.key, records, &self.tried, self.lt.as_ref());
 			return;
 		}
 		let mut left = 2;
@@ -277,10 +298,12 @@ impl Reader {
 				}
 				left -= 1;
 				self.ahead.1.insert(unit);
-				if let Ok((mut class, ..)) = decode_tex(ram, unit, core, self.lt.as_deref()) {
+				if let Ok((mut class, words, watched, file)) = decode_tex(ram, unit, core, self.lt.as_deref()) {
 					crate::ice_floor::shell(self.key.0, am::class_id(ram, r), &mut class.mesh);
 					crate::studio::mark(self.key.0, am::class_id(ram, r), &mut class);
-					rac_engine::viewer::studio::ahead::want(class);
+					let level = self.lt.as_ref().filter(|_| file).map(Arc::downgrade);
+					self.producer.remember(ram, r, unit, &class, &words, &watched, self.lt.as_ref().filter(|_| file));
+                    rac_engine::viewer::studio::ahead::want(class, Box::new(crate::native::images::Early { level, words }));
 				}
 			}
 			if rest {
@@ -329,6 +352,7 @@ impl Reader {
 			// once (first sighting, debounce still `same`) and must still count as a new model.
 			let changed = stamp != e.stamp;
 			let same = e.same(stamp, self.field, || crate::weapon_stamp::shape(ram, hdr)); // [P89 SWITCH]
+			if changed && (same || *budget == 0) { self.producer.invalidate(); }
 			let px_st = *e;
 			let words = watched(ram, m.class);
 			let mut moved = words.as_ref().is_some_and(|w| *w != self.classes[i].words);
@@ -364,6 +388,7 @@ impl Reader {
 					self.idx_keys.insert(m.class, index_keys(ram, m.class));
 					self.failed.remove(&m.class);
 				} else {
+					self.producer.invalidate();
 					self.failed.insert(m.class, (stamp, now_words.to_vec()));
 					if log_on() {
 						// [b14 R n1] The old model stays (no retry per field): a stale gun is traceable in the log.
@@ -372,6 +397,10 @@ impl Reader {
 				}
 				// A failed decode is not tried again for the same contents (the next change of stamp or words tries).
 				self.stamps.insert(m.class, seen_unit(ram, hdr));
+			}
+			if self.producer.started() && (self.failed.contains_key(&m.class) || self.redo.contains(&m.class)
+				|| words.as_ref() != Some(&self.classes[i].words)) {
+				self.producer.invalidate();
 			}
 			let keys = self.idx_keys.entry(m.class).or_insert_with(|| index_keys(ram, m.class));
 			// [b13 W3] Only a class whose current model the window draws is native: a class waiting for its textures (scene_draw
@@ -514,6 +543,11 @@ pub fn decode(ram: &[u8], unit: u32) -> Result<(MobyClass, Vec<u64>), String> {
 /// 8005c905dd308000; I: as decoded they drew block-0 / foreign texels = the green / rust robots of run w7a]. Third: the watched words
 /// (`watched`).
 pub fn decode_tex(ram: &[u8], unit: u32, core: u32, lt: Option<&crate::file_tex::LevelTex>) -> Result<(MobyClass, Vec<u64>, Vec<(u32, u64)>, bool), String> {
+	read_textures(ram, unit, core, lt, true)
+}
+
+pub(crate) fn read_textures(ram: &[u8], unit: u32, core: u32, lt: Option<&crate::file_tex::LevelTex>, register: bool)
+	-> Result<(MobyClass, Vec<u64>, Vec<(u32, u64)>, bool), String> {
 	// [b22 X, R3-18] A level class takes the level file's textures: no TEX0 word of it is read from GS memory for its faces.
 	if let Some(lt) = lt {
 		match crate::file_tex::decode(ram, unit, core, lt) {
@@ -530,15 +564,15 @@ pub fn decode_tex(ram: &[u8], unit: u32, core: u32, lt: Option<&crate::file_tex:
 	let hdr = crate::moby_parts::split(unit).0;
 	for (t, mm) in rac_formats::rc2::mobies::slot_mips(ram, hdr as usize, crate::moby_parts::range(ram, unit)).unwrap_or_default() {
 		let regs = [mm.tex1, mm.mip1, mm.mip2];
-		rac_engine::gsfull::texreq_mips::set(t, regs);
+		if register { rac_engine::gsfull::texreq_mips::set(t, regs); }
 		if let Some((w, r)) = rac_engine::gsfull::texreq_resident::resident(t, &regs) {
-			rac_engine::gsfull::texreq_mips::set(w, r);
+			if register { rac_engine::gsfull::texreq_mips::set(w, r); }
 			tex0.iter_mut().filter(|x| **x == t).for_each(|x| *x = w);
 		}
 	}
 	// Ask before the first matching draw, while the level is still loading.
 	// Waiting for the window to take this class misses its first upload.
-	if !class.mesh.faces.is_empty() {
+	if register && !class.mesh.faces.is_empty() {
 		for &t in &tex0 {
 			rac_engine::gsfull::texreq::want_prog(t, crate::scene_draw::MOBY_PROG);
 		}

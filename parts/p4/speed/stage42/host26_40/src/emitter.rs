@@ -1,5 +1,12 @@
 use super::{Renderer, SceneInputs, flashes, metal};
 
+mod burst;
+
+/// After lighting specialization, for a frame allocated with the emitter suffix.
+pub(super) fn burst_shader(text: &mut String, shapes: bool) {
+    burst::shader(text, shapes);
+}
+
 pub const MAX_EMISSIVE_SHAPES: usize = 64;
 const BASE: usize = flashes::WORDS + metal::WORDS;
 const GROUP: usize = 8;
@@ -58,6 +65,7 @@ impl Renderer {
 pub(super) fn write(dst: &mut [f32], shapes: &mut Vec<EmissiveShape>) {
     if dst.len() < BASE + WORDS { return; }
     dst[BASE] = shapes.len() as f32;
+    burst::write(dst, shapes);
     // A connected run is one swept emitter. Its representative point is
     // selected geometrically, independent of colour, even across bound groups.
     let mut run = 0u32;

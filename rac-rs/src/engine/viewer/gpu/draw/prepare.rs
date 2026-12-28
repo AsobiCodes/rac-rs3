@@ -17,7 +17,7 @@ impl Gpu {
 	/// Only the host that owns the live scene changes the light field. A background
 	/// load may be cancelled, and its texture slot numbers can differ after streaming.
 	pub fn studio_select(&mut self, level: usize, textures: &std::collections::HashMap<u32,rac_formats::level::Texture>) {
-		crate::vram::window(self.config.width, self.config.height);
+		crate::vram::window((self.config.width, self.config.height), self.real_size());
 		#[cfg(feature="scene-winner")]
 		crate::viewer::studio::winner::scene_in();
 		// The loading screen may have drawn with the previous level's light.
@@ -163,7 +163,7 @@ impl Gpu {
 			true => {
 				let rows = self.sun_rows();
 				let id = scene.world_verts.len() ^ (scene.radius.to_bits() as usize) << 20;
-				self.sun.frame(cam, aspect, &rows, id, super::sunshadow::with_far(super::sunshadow::quality(gfx.shadows_q), (crate::looks::get().sun_far)(self.level)) /* [PC] b75 SH2: the far cascade */, (crate::looks::get().sun_mobys_only)(self.level).then(|| (&self.shadow.casters[..], (crate::looks::get().sun_small_casters)(self.level))), (crate::looks::get().sun_min_rise)(self.level))
+				self.sun.frame(cam, aspect, &rows, id, super::sunshadow::for_level(gfx.shadows_q, (crate::looks::get().sun_far)(self.level), self.metalenv.studio.level==Some(self.level)) /* [PC] b75 SH2: the far cascade */, (crate::looks::get().sun_mobys_only)(self.level).then(|| (&self.shadow.casters[..], (crate::looks::get().sun_small_casters)(self.level))), (crate::looks::get().sun_min_rise)(self.level))
 			}
 			false => None,
 		};
@@ -316,129 +316,43 @@ impl Gpu {
         } else { None };
         #[cfg(not(feature="scene-winner"))]
         let staged_as = None;
-		// [PC] Split view (split.rs): the Classic pass draws into the offscreen target and acquires / presents nothing.
-		let frame = match crate::splitview::classic() {
-			true => None,
-			false => Some(self.acquire_frame(staged_as.is_some())?),
-		};
-		let view = match &frame {
-			// [PC] Render scale (rscale.rs): below / above 100 % the frame is drawn into the offscreen picture and copied to `frame` in frame_finish.
-			Some(f) => self.rscale_view().or_else(|| self.abox_view()).unwrap_or_else(|| f.texture().create_view(&Default::default())), // [PC] or the Aspect ratio box picture (aspect_pass.rs)
-			None => super::split::view()?,
-		};
-		let (frame, view) = self.frame_sizes_check(frame, view)?; // [PC] frame_sizes.rs: targets of another plan = frame skipped, planned again
-		let scene = self.scene.as_ref()?;
-		let sp_tgt = super::profile::span("e_tgt");
-		let mut enc = self.device.create_command_encoder(&Default::default());
-		{ let pg = &mut self.props_gpu; pg.lean.record(&self.device, &self.queue, &mut enc, &pg.pose); }
-		crate::viewer::furfx::prop::record(scene,&self.props_gpu,&self.device,&self.queue,&mut enc);
-		if let Some(trace)=&mut self.metalenv.studio.trace {
-			let stamp=crate::viewer::passtime::open(&mut enc,"live AS");
-			#[cfg(feature="scene-winner")]
-			if let Some(w)=self.metalenv.studio.winner.as_ref() { let _s=super::profile::span("as_guests"); trace.follow_moved(&self.device,&mut enc,w.coverage.guests()); }
-            {
-                let _span=super::profile::span("as_prepare");
-                #[cfg(feature="scene-winner")]
-                let direct = (dc.u.eye[3] < 0. && self.metalenv.studio.winner.is_some()
-                    && crate::devtune::f32("r5_direct_as", 0.) > 0.5)
-                    .then(|| self.queue.direct_batch());
-                #[cfg(not(feature="scene-winner"))]
-                let direct = None;
-                trace.record(direct.as_ref().unwrap_or(&self.queue), &mut enc, dc.u.eye[3] < 0., staged_as);
-                #[cfg(feature="scene-winner")]
-                if let Some(map)=self.metalenv.studio.winner.as_ref().and_then(|stage|stage.shadow_map.as_ref()) {
-                    map.record(&self.queue,&mut enc,trace,self.studio_anchor);
-                }
-                if crate::viewer::studio::tap28::replay() { trace.capture_final(); }
-            }
-            crate::viewer::passtime::close(&mut enc,stamp);
-			if let Some(rx) = &mut self.receivers {
-				rx.encode(&self.device, &mut enc, &self.ubind, scene, &self.props_gpu.bind, self.depth.texture().size(),
-					dc.u.view_proj, dc.world_eye(), dc.u.eye[3] < -0.5 && !scene.warp_shown, trace.receivers.as_ref());
-			}
-		}
-		#[cfg(feature="scene-winner")]
-        if super::pass_water::dump_field() {
-            eprintln!("quad_matrix {:?} eye {:?}",dc.u.view_proj,dc.u.eye);
-        }
-        let display_size=self.win_size();
-        let mut fire_rows=None;
-        #[cfg(feature="scene-winner")]
-        let retail_fire=if self.metalenv.studio.winner.is_some() && dc.post_on && gfx.particles {
-            self.retail_fx_lights(true,cam.pos,gfx.particles_q)
-        }else{crate::viewer::partfx::FxLights::default()};
-        #[cfg(feature="scene-winner")]
-        let air_share=super::super::fardraw::air(self.far_draw(),self.level);
-        #[cfg(feature="scene-winner")]
-        let film_rows=self.film_rows();
-        #[cfg(feature="scene-winner")]
-        if let Some(stage)=&mut self.metalenv.studio.winner {
-            let allow=dc.u.eye[3]< -0.5 && !scene.warp_shown && scene.p5.as_ref().is_some_and(|s|s.chunk==stage.chunk) && dc.post_on
-                && !self.ship_fight && crate::splitview::fx(true);
-            let volumes=self.volume_buf.is_some() && self.volume_counts!=(0,0) && dc.sun.is_none()
-                && !super::super::pipe_guard::off(super::super::pipe_guard::Effect::ShadowVol)
-                && ((scene.props_shown && !scene.props_late.is_empty()) || (self.shadow.marker_late && scene.marker_shown));
-            let cells=&self.water_quads[..crate::viewer::shieldfx::water_quads_drawn(self.water_quads.len())];
-            let cover=water_cover::Cover::of(self.level,cells,cam.pos);
-            let liquid=allow && gfx.water && (crate::looks::get().split_water_quads)(self.level) &&
-                !self.under_flag && !self.under.active() && !dskip("quads") &&
-                !super::super::pipe_guard::off(super::super::pipe_guard::Effect::Water);
-            let queue={let _span=super::profile::span("winner_flush");self.queue.sync()};
-            // An atmospheric ocean can be separate from the game's local liquid pass.
-            let offshore=allow && !self.under_flag && !self.under.active() && !dskip("quads")
-                && (gfx.water || !(crate::looks::get().split_water_quads)(self.level))
-                && !super::super::pipe_guard::off(super::super::pipe_guard::Effect::Water);
-            stage.water_cells(&self.device,queue,self.level,scene,liquid,cells,cover.is_some(),offshore,gfx.waves,|a|{
-                self.fx_tex.contains_key(&crate::prims::plain_tex(a.tex)) && !cover.as_ref().is_some_and(|c|c.hides(a))
-            });
-            // The wakes and rings on the water drawn here (waterfx/touch.rs).
-            if let Some(b)=stage.water_box() {
-                let now=self.waterfx.clock();
-                let fx=&mut self.waterfx;
-                stage.water_touch(queue,&fx.touch.rows(now,b,&mut fx.thrown));
-            }
-            let visible=allow && gfx.particles && !self.under_flag && !self.under.active();
-            let enabled=visible && gfx.gi_q>0;
-            if enabled {
-                // Gather before extracting the current view. draw_passes consumes this same set once.
-                self.firefx.gather(self.level,&self.fx_quads,cam,self.post.scene().is_some() && self.post.glow().is_some());
-                fire_rows=Some(self.firefx.surface_lights(gfx.gi_q,dc.post_on && gfx.shadows,cam.pos));
-            }
-            stage.air_share(queue,air_share);
-            if self.level==26 {
-                stage.retail_veil(dc.u.fog_colour,dc.u.fog,dc.fog.map(|_| super::super::volfog::retail_fog_scale(dc.fog)));
-            } else {
-                stage.distant_veil(self.fog_live, self.fog_film);
-            }
-            stage.film_light(film_rows);
-            // The fast stage runs selective RT reflections on every active view.
-            // Original, a skipped view, and an empty source set all upload zero.
-            self.wfx.with_reflection_cores(allow && gfx.enhanced() && gfx.particles,
-                |cores|stage.set_wfx_cores(cores));
-            self.wfx.with_lights(enabled,crate::viewer::shieldfx::kit_light_count(),|lamps|stage.feed_lamps(enabled,visible,lamps,fire_rows.as_deref().unwrap_or(&[]),&retail_fire,cam,self.metalenv.studio.lighting.emitters()));
-            stage.l01_lights(&self.metalenv.studio.lighting, enabled);
-            let _span=super::profile::span("winner_cpu");
-            if crate::viewer::studio::tap28::field(){
-                if let Some(b)=&self.metalenv.studio.probe28 {queue.write_buffer(b,0,bytemuck::cast_slice(&[0u32,400]));}
-                eprintln!("tap fog {:?} colour {:?} grade {}",dc.u.fog,dc.u.fog_colour,self.metalenv.studio.grade);
-            }
-            {let _s=super::profile::span("w_boxes"); stage.surface_anchor(self.studio_anchor,self.metalenv.studio.trace.as_ref());}
-            stage.shown=display_size.0;
-            stage.record(&self.device,queue,&mut enc,cam,self.studio_anchor[3],dc.wfar,self.msaa.texture().format(),&self.depth,allow,self.upscale.outputs().map_or([0.;2],|o|o.2),scene,volumes,&self.props_gpu,dc.u.view_proj);
-        }
-        #[cfg(feature="scene-winner")]
-        let replaced=self.metalenv.studio.winner.as_ref().is_some_and(|s|s.active());
-        #[cfg(not(feature="scene-winner"))]
-        let replaced=false;
-        if !replaced && let Some(layers)=&scene.p5 {
-            layers.classify(&self.device,&self.depth,&self.queue,&mut enc,dc.u.view_proj,dc.world_eye());
-        }
-		if let Some(g) = &scene.tie_gpu {
-			g.encode(&mut enc);
-		}
-		if let Some(h) = &scene.marker_gpu {
-			h.record(&mut enc);
-		}
+        let early = self.overlap_scene(dc);
+        let (mut encoder, early_fire) = if early {
+            let _span = super::profile::span("scene_ahead");
+            let (enc, fire) = self.record_scene_head(cam, dc, staged_as)?;
+            (Some(self.send_scene_head(enc)), fire)
+        } else { (None, None) };
+        let delayed=if early {self.pre_window_scene()} else {None};
+        let late_window=delayed.is_some();
+        let (frame,view)=if let Some(view)=delayed {
+            // A private frame never writes the previous image. take_window
+            // still waits for the full copy and present before giving out a
+            // target, even on an aborted acquisition or a surface change.
+            #[cfg(feature="scene-winner")]
+            let private = self.screen.private_window();
+            #[cfg(not(feature="scene-winner"))]
+            let private = false;
+            if !private { self.presenter.flush_surface(); }
+            self.screen.clear_pending();
+            (None,view)
+        } else {
+            // The Classic half of a split takes no window image.
+            let frame=if crate::splitview::classic() {None} else {
+                Some(self.take_window(staged_as.is_some(), false, |g|g.settle_head(&mut encoder))?)
+            };
+            let view=match &frame {
+                Some(f)=>self.rscale_view().or_else(||self.abox_view())
+                    .unwrap_or_else(||f.texture().create_view(&Default::default())),
+                None=>super::split::view()?,
+            };
+            self.check_window(frame,view,|g|{g.settle_head(&mut encoder);})?
+        };
+        let (mut enc, fire_rows) = match encoder {
+            Some(enc) => (enc, early_fire),
+            None => self.record_scene_head(cam, dc, staged_as)?,
+        };
+        let scene = self.scene.as_ref()?;
+        let sp_tgt = super::profile::span("e_tgt");
 		let mut cuts = super::presenter::Cuts::new();
 		// [PC] Global illumination (post.rs `fs_gi`): with Lighting Enhanced, not under water (the underwater look replaces the light).
 		let gi_level = if post_on && !self.under_flag && !self.under.active() { gfx.gi_q } else { 0 };
@@ -456,9 +370,17 @@ impl Gpu {
 			crate::viewer::metalfx::diag::after(&mut enc, self.volfog.soft.buffer(), md_size);
 		}
 		drop(sp_tgt);
-		if let Some(f) = &sun {
+		let later_sun = sun.is_some() && dc.post_on && dc.u.eye[3]< -0.5
+            && crate::devtune::f32("shadow_nested",0.)>0.5
+            && !crate::splitview::active() && !self.ship_fight && dc.fog.is_none()
+            && self.metalenv.planar_height().is_none()
+            && self.config.width>=512 && self.config.height>=320
+            && std::env::var_os("RAC_GPU_PASSES").is_none()
+            && std::env::var_os("RAC_E28_TAP").is_none()
+            && cuts.hold_sun(&self.device,&mut enc);
+        if let Some(f) = &sun && !later_sun {
 			let skin = Some((&self.props_gpu.bind, scene.props_sj.as_ref()));
-			self.sun.encode(&self.device, &self.queue, &mut enc, scene, f, skin);
+			self.sun.encode(&self.device, &self.queue, &mut enc, scene, f, skin, None, Some(self.props_gpu.storage()));
 			if dc.u.sun_texel[3].fract() > 0.125 {
 				self.sun.roof_encode(&self.queue, &mut enc, scene, self.level, [dc.u.eye[0], dc.u.eye[1], dc.u.eye[2]]); // [PC] b75 SH: the roof map (redrawn only when the camera left its window)
 			}
@@ -469,17 +391,28 @@ impl Gpu {
 		cuts.cut(&self.device, &mut enc, "f_pre");
 		drop(sp_tgt);
 		let rs = !crate::splitview::classic() && !self.rscale.scaled() && !self.upscale.slot_on() && !self.abox_on() && self.reshade_begin(); // ReShade only at render scale 100 %, never with RAC_UPSCALE or an Aspect ratio box
-		Some((DrawTarget { frame, view, enc, cuts, gi_level, rs, fire_rows }, warp_hud))
+		Some((DrawTarget { late_window, frame, view, enc, cuts, gi_level, rs, fire_rows }, warp_hud))
 	}
 
 	/// The next window image. The surface holds one acquired image at a time: the previous frame's present (on the present thread)
 	/// must have returned before the next acquire, or wgpu panics "Surface image is already acquired"
 	/// None = skip the frame (surface outdated / lost: reconfigured).
 	pub(super) fn acquire_frame(&mut self, staged_as: bool) -> Option<crate::viewer::fgen::present::FrameImage> {
-		use crate::viewer::fgen::present::Acquired;
+        self.take_window(staged_as, false, |_| false)
+    }
+
+    pub(super) fn take_window(&mut self, staged_as: bool, late: bool, on_skip: impl FnOnce(&Self) -> bool)
+        -> Option<crate::viewer::fgen::present::FrameImage>
+    {
+        use crate::viewer::fgen::present::Acquired;
 		{
             let _span=super::profile::span("present_drain");
-            self.presenter.flush();
+            // Only the ordinary present worker can acquire a real image.
+            // On a distinct private target we can record the final passes
+            // now. present_frame still joins the previous copy before submit.
+            if !late || !self.screen.pair_window(&self.config,self.real_size()) {
+                self.presenter.flush_surface();
+            }
         }
         self.screen.clear_pending(); // [PC] fgen/present.rs: a dropped frame's generation inputs never reach this frame
 		// Submit N-1 has settled. Stage this frame's existing writes while
@@ -496,11 +429,14 @@ impl Gpu {
 		}
 		let acquire = crate::runlog::waiting("the GPU driver's next window image (vsync / swapchain)");
 		self.screen.sl_begin(); // [S3] fgen/sl.rs: DLSS frame generation's frame token, Reflex sleep and markers
-		let image = { let _span=super::profile::span("swap_image"); self.screen.acquire() };
+		let image = { let _span=super::profile::span("swap_image"); let win=self.real_size(); self.screen.window_image(&self.device,&self.config,win,late) };
+        self.queue.finish_offscreen();
 		// An early flush emptied the list that would trigger settle_listed.
-		if (staged || staged_as) && !matches!(&image, Acquired::Frame(_)) {
-			self.queue.sync().submit(std::iter::empty());
-		}
+		if !matches!(&image, Acquired::Frame(_)) {
+            // Complete the already recorded offscreen BLAS and history updates
+            // before a surface reset. These commands do not refer to an image.
+            if !on_skip(self) && (staged || staged_as) { self.queue.sync().submit(std::iter::empty()); }
+        }
         let frame = match image { // [PC] fgen/present.rs: wgpu's surface texture or our own swapchain's image
 			Acquired::Frame(f) => f,
             #[cfg(windows)]

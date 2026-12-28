@@ -86,6 +86,40 @@ pub fn place(mesh: &mut Mesh) -> bool {
 	any
 }
 
+/// Prepare a reversible placement. A corner is validated once per vertex,
+/// even on a dense mesh. Invalid loose UVs stay untouched as in place().
+/// Keep the face test separate from the chart test: a shifted label can
+/// change how on_page interprets the first corner.
+pub fn planned(mesh: &Mesh) -> Option<(Vec<[f32; 2]>, Vec<bool>)> {
+	const FIXED: u8 = 0;
+	const PAGE: u8 = 1;
+	const INVALID: u8 = 2;
+	let mut mapped = Vec::with_capacity(mesh.uvs.len());
+	let mut kind = Vec::with_capacity(mesh.uvs.len());
+	for &uv in &mesh.uvs {
+		let (next, class) = if chart(uv[1]) {
+			(uv, FIXED)
+		} else if let Some(next) = moved(uv) {
+			(next, PAGE)
+		} else {
+			(uv, INVALID)
+		};
+		mapped.push(next);
+		kind.push(class);
+	}
+	let mut any = false;
+	let mut faces = Vec::with_capacity(mesh.faces.len());
+	for &(_, [a, b, c]) in &mesh.faces {
+		let k = *kind.get(a as usize)?;
+		if k == INVALID || kind.get(b as usize) != Some(&k) || kind.get(c as usize) != Some(&k) {
+			return None;
+		}
+		any |= k == PAGE;
+		faces.push(k == PAGE && on_page(mapped[a as usize]));
+	}
+	any.then_some((mapped, faces))
+}
+
 /// Does this face lie on the page?
 pub fn face_on_page(uvs: &[[f32; 2]], face: [u32; 3]) -> bool {
 	uvs.get(face[0] as usize).is_some_and(|&uv| on_page(uv))

@@ -161,7 +161,13 @@ const CURES: &[Cure] = &[
 /// The text with fewer places that ask for a ray.
 pub(super) fn text(src: &str) -> Cow<'_, str> {
 	if !src.contains("rayQueryInitialize(") { return Cow::Borrowed(src); }
+	// The bindless depth-only variants bypass flitquad::coverage. Their
+	// original st_clear always traces the second segment. The merged loop
+	// must follow that same path even without a hardware sample mask.
 	let mut out = Cow::Borrowed(src);
+	if src.contains("fn dc_sunspot(") && !src.contains("st_has_samples") {
+		out.to_mut().push_str("\nconst st_has_samples:bool=true;\n");
+	}
 	for (head, edits) in CURES {
 		let Some(from) = out.find(head) else { continue };
 		let end = if head.is_empty() { out.len() } else { out[from..].find("\n}").map_or(out.len(), |n| from + n) };

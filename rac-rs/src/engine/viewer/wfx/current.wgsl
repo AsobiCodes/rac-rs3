@@ -34,7 +34,8 @@ fn current_bundle(i:VOut, pixel:f32)->FxOut {
     let fringe=dot(exp2(-abs(d-vec4f(0.067,0.115,0.021,0.038))*96.0),vec4f(0.32));
     let along=(1.0-0.65*u*u)*(1.0-smoothstep(0.93,1.0,abs(y)));
     let alpha=i.col.a*along*soft_fade(i.pos,0.08);
-    let ice=mix(i.col.rgb,vec3f(0.83,0.94,1.0),smoothstep(0.7,2.4,filament)*0.83);
+    let core=select(vec3f(0.83,0.94,1.0),vec3f(1.0,0.12,0.033),i.col.r>i.col.b);
+    let ice=mix(i.col.rgb,core,smoothstep(0.7,2.4,filament)*0.83);
     let rgb=(ice*filament*1.52+i.col.rgb*(fringe+veil+0.03*exp2(-y*y*6.0)))*alpha;
     return FxOut(vec4f(rgb,0.0),vec4f(rgb*0.63*wu.t.z*soft.p.w,0.0));
 }

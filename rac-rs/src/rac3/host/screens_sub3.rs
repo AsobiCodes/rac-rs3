@@ -41,7 +41,13 @@ pub fn page(g: &mut Gpu, offer: Option<std::sync::Arc<rac_engine::vendor_page::F
 		if crate::pause_root::draw::enabled() {
 			crate::orbit_passage::signal::supplement(&f,&mut b.prims);
 		}
-		if !f.armor{p.heading=crate::orbit::gear::angle(f.model);}
+		if !f.armor {
+			p.heading = crate::orbit::gear::angle(f.model);
+			if rac_engine::devtune::f32("weapon_upright", 0.) > 0.5 {
+				// The bulk refill has its own exhibit, confirmation has no model.
+				p.model_basis = f.model.filter(|id| p.model == Some(*id)).and_then(crate::orbit::show::weapon_basis);
+			}
+		}
         g.ui_gpu.orbit.show(p);
 		b
 	} else {vp::page(&f, look(), g.preview.is_some())};

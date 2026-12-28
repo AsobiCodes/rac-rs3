@@ -62,6 +62,14 @@ fn sun_source<'a, T>(cur: Option<&'a T>, orig: Option<(Option<&'a T>, bool)>) ->
 }
 
 impl Scene {
+	pub(in crate::viewer) fn shadow_original_len(&self) -> Option<usize> {
+		self.orig.as_deref().filter(|o| !o.swapped && o.array.is_some()).map(|o| o.bind.len())
+	}
+
+	pub(in crate::viewer) fn shadow_same(&self, slot: usize) -> bool {
+		self.orig.as_deref().is_none_or(|o| !o.swapped && o.bind.get(slot).is_some_and(|b| self.bind_groups.get(slot) == Some(b)))
+	}
+
 	/// [PC] the bindless texture array the sun shadow pass's texel-alpha cuts sample (sunshadow.rs, propcut.rs): the disc's
 	/// originals when the build kept them, so a texture pack never changes which texels cast; else `tex_array` as before.
 	pub(in crate::viewer) fn sun_tex(&self) -> Option<&wgpu::BindGroup> {

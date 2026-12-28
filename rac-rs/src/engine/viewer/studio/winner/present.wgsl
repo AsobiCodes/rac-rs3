@@ -48,8 +48,8 @@ fn response(c:vec3f,z:f32)->vec3f{
     return mix(colour,fog.rgb,1.-exp(-fog.w*max(0.,distance-3.)));
 }
 fn pixel(p:vec4f)->vec2i { return vec2i(p.xy*transfer[0].yw); }
-// Only opaque winners can hide a sky sample. The final merge stays in
-// its original place after clouds and restores colour and matching Z.
+// In two draws prime hides the shells and resolve restores colour after
+// clouds. In one draw resolve also keeps covered depth below the sky.
 @fragment fn prime(v:Corner)->Out{
     let z=textureLoad(depth,pixel(v.p),0);
     if(!(z>0. && z<=1.)){discard;}
@@ -74,5 +74,5 @@ fn pixel(p:vec4f)->vec2i { return vec2i(p.xy*transfer[0].yw); }
         c=scene_target(c);
     }
     if(transfer[0].z>0.){c=select(c/12.92,pow((c+.055)/1.055,vec3f(2.4)),c>vec3f(.04045));}
-    return Out(vec4f(c,1.),clamp(regular(inverse,v.shift),0.,1.));
+    return Out(vec4f(c,1.),clamp(regular(inverse,v.shift),0.,transfer[7].w));
 }

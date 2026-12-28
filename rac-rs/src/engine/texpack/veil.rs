@@ -96,11 +96,26 @@ fn sound(t: &Texture) -> bool {
 
 /// `key` only names the picture in the log.
 pub fn keep(key: u32, original: &Texture, new: &mut Texture) {
-	if !on() || !sound(original) || !sound(new) || !(see_through(original) || framed(original)) {
-		return;
-	}
-	let Some(how) = wrong(original, new.rgba.len(), new.rgba.iter().map(|p| p[3])) else { return };
-	eprintln!("texpack: picture {key:#x} too solid for a see-through surface ({how:?}): the game's alpha kept");
+    if let Some(how) = repair(original, new) { apply(key, original, new, how); }
+}
+
+fn repair(original: &Texture, new: &Texture) -> Option<Wrong> {
+    if !on() || !sound(original) || !sound(new) || !(see_through(original) || framed(original)) {
+        return None;
+    }
+    wrong(original, new.rgba.len(), new.rgba.iter().map(|p| p[3]))
+}
+
+/// Copy only when the replacement needs a different alpha plane.
+pub(crate) fn repaired(key: u32, original: &Texture, new: &Texture) -> Option<Texture> {
+    let how = repair(original, new)?;
+    let mut image = Texture { w: new.w, h: new.h, rgba: new.rgba.clone() };
+    apply(key, original, &mut image, how);
+    Some(image)
+}
+
+fn apply(key: u32, original: &Texture, new: &mut Texture, how: Wrong) {
+    eprintln!("texpack: picture {key:#x} too solid for a see-through surface ({how:?}): the game's alpha kept");
 	mend(original, new.w, new.h, new.rgba.as_flattened_mut(), how);
 }
 
@@ -143,3 +158,13 @@ pub(super) fn keep_file(key: u32, original: &Texture, image: &mut Image) {
 		image.fmt = Fmt::Bc3;
 	}
 }
+
+#[test]
+fn private_repair_matches_in_place() {
+    let original = Texture { w: 2, h: 1, rgba: vec![[7; 4], [100; 4]] };
+    let mut image = Texture { w: 3, h: 2, rgba: vec![[190, 10, 0, 255]; 6] };
+    let result = repaired(9, &original, &image).map_or_else(|| image.rgba.clone(), |t| t.rgba);
+    keep(9, &original, &mut image);
+    assert_eq!(image.rgba, result);
+}
+

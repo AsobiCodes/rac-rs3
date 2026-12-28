@@ -74,6 +74,13 @@ pub fn page(f: &mg::Facts, b: &gp::Built, l: &mut PageLayout, sel: usize) -> (Pa
 	let model = if armor { suit() } else { c.and_then(|c| c.model) };
 	p.model(model, rac_engine::vendor_page::thumbnail(model).or(c.and_then(|x| x.id)));
 	p.heading = super::gear::angle(model);
+	if f.kind == mg::Kind::Weapons && rac_engine::devtune::f32("weapon_upright", 0.) > 0.5 {
+		p.model_basis = model.and_then(super::show::weapon_basis);
+		if c.is_some() && rac_engine::devtune::f32("weapon_fit", 1.) > 0.5 {
+			// Leave room for the label at y=122 and the optional XP bar ending at y=149.
+			p.model_top = Some(if gp::frac_of(&f.next).is_some() { 159. } else { 142. });
+		}
+	}
 	if f.kind == mg::Kind::Items && !armor && c.is_some_and(|c| c.model.is_none()) {
 		use ui::orbit::exhibits::*;
 		p.model = Some(match sel {

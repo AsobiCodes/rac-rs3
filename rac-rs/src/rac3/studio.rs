@@ -2,8 +2,9 @@
 //! Changing the local preview never changes armor stats, equipment or the save.
 use crate::scene::MobyRec;
 use rac_engine::viewer::{Gpu, studio};
-use rac_formats::{level::Texture, mobies::MobyClass};
-use std::collections::HashMap;
+use rac_formats::mobies::MobyClass;
+
+mod face_probe;
 
 const COUNTS: [usize; 5] = [5655, 5599, 5787, 5801, 6617];
 const FIRST: u32 = 0x21_0000;
@@ -28,7 +29,7 @@ pub(super) fn mark(level: u32, object: Option<u16>, c: &mut MobyClass) {
 		c.mesh.name = format!("costume/{look}");
 	}
 }
-pub(super) fn wear(wardrobe: &mut studio::Wardrobe, unit: u32, c: &mut MobyClass, tex: &mut HashMap<u32, Texture>) -> bool {
+pub(super) fn wear(wardrobe: &mut studio::Wardrobe, unit: u32, c: &mut MobyClass, tex: &mut rac_engine::viewer::gpu::plan64::Images) -> bool {
 	// Art only. All variants and their detachable visual groups share this PAL buffer.
 	if crate::moby_parts::split(unit).0 == 0x19_1ed0 {
 		studio::refine(c);
@@ -62,10 +63,12 @@ pub(super) fn form(cast:&mut studio::Casting, unit:u32, base:&mut MobyClass)->Op
 }
 pub(super) fn choose(cast:&mut studio::Casting, g:&Gpu, list:&[MobyRec], eye:Option<[f32;3]>)->Option<Vec<MobyRec>> {
 	let [x,y,z,_]=g.studio_anchor;
-	let items=list.iter().filter(|v| !v.additive && v.alpha>=64).map(|v|studio::Instance{
-		alias:alias(v.class), id:v.addr, position:v.pos, scale:v.scale
-	});
-	if !cast.aim(g.level,g.fog_film,eye,[x,y,z],items){return None}
+	let items=instances(list);
+	let active=cast.aim(g.level,g.fog_film,eye,[x,y,z],items);
+	if rac_engine::devtune::f32("face_probe", 0.) > 0.5 {
+		face_probe::selection(cast, g, list, active);
+	}
+	if !active {return None}
 	Some(list.iter().cloned().map(|mut v| {
 		let alt=alias(v.class);
 		if cast.applies(alt,v.addr) && !v.additive && v.alpha>=64 {v.class=alt;}
@@ -75,12 +78,22 @@ pub(super) fn choose(cast:&mut studio::Casting, g:&Gpu, list:&[MobyRec], eye:Opt
 pub(super) fn track(g: &mut Gpu, field: u64, list: &[MobyRec]) -> f64 {
 	let t = (field as f64 + f64::from(crate::smooth::fraction().unwrap_or(1.)) - 1.) / 50.;
 	if studio::active(g.level) {
-		let origin = list
-			.iter()
-			.filter(|m| m.class == m.hdr && m.pose.as_ref().is_some_and(|a| a.len() == 111))
-			.min_by_key(|m| m.addr)
-			.map_or([0.; 3], |m| m.pos);
+		let origin = anchor(list);
 		g.studio_anchor = [origin[0], origin[1], origin[2], t as f32];
 	}
 	t
+}
+
+pub(super) fn anchor(list: &[MobyRec]) -> [f32; 3] {
+	list
+			.iter()
+			.filter(|m| m.class == m.hdr && m.pose.as_ref().is_some_and(|a| a.len() == 111))
+			.min_by_key(|m| m.addr)
+			.map_or([0.; 3], |m| m.pos)
+}
+
+pub(super) fn instances(list: &[MobyRec]) -> impl Iterator<Item = studio::Instance> + '_ {
+	list.iter().filter(|v| !v.additive && v.alpha >= 64).map(|v| studio::Instance {
+		alias: alias(v.class), id: v.addr, position: v.pos, scale: v.scale,
+	})
 }

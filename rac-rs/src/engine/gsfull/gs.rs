@@ -1138,7 +1138,7 @@ pub fn trace32(field:u64) -> bool {
     }) {1=>(12..=28).contains(&field),2=>(58..=72).contains(&field),_=>false}
 }
 
-// PAL 4059a8..405afc. The cached TEX0 is cleared between lists. For
+// The cached TEX0 is cleared between lists. For
 // that case identify both REF payloads by their descriptor's two RAM
 // offsets and join the two actual GS destinations back to raw TEX0.
 #[derive(Clone,Copy,Default)]
@@ -1146,10 +1146,12 @@ struct LashDesc { cached:u64, palette:u128, image:u128, side:u32 }
 type LashPair = [LashDesc;2];
 static LASH_RAM: std::sync::Mutex<[(u64,Option<LashPair>);8]> =
     std::sync::Mutex::new([(0,None);8]);
-pub fn lash_descriptors(field:u64, ram:&[u8]) {
+pub fn lash_descriptors(field:u64, ram:&[u8], locations:Option<(u32,u32)>) {
     let get=|slot:usize| -> Option<LashDesc> {
-        let d=ram.get(0x1e7100+16*slot..)?.get(..16)?;
-        let base=u32::from_le_bytes(ram.get(0x1ded84..0x1ded88)?.try_into().ok()?) as usize;
+        let (table,word)=locations?;
+        let d=ram.get(table as usize..)?.get(16*slot..)?.get(..16)?;
+        let base=u32::from_le_bytes(ram.get(word as usize..)?.get(..4)?.try_into().ok()?) as usize;
+        if base==0 || base>=ram.len() { return None; }
         let payload=|o:usize| -> Option<u128> {
             let at=base+64*u16::from_le_bytes([d[o],d[o+1]]) as usize;
             Some(u128::from_le_bytes(ram.get(at..at+16)?.try_into().ok()?))
@@ -1157,8 +1159,8 @@ pub fn lash_descriptors(field:u64, ram:&[u8]) {
         if d[12]!=d[13] || !matches!(d[12],5|6) || d[14]!=19 { return None; }
         Some(LashDesc{cached:u64::from_le_bytes(d[..8].try_into().ok()?),palette:payload(10)?,image:payload(8)?,side:1<<d[12]})
     };
-    let pair=[get(14).unwrap_or_default(),get(43).unwrap_or_default()];
-    LASH_RAM.lock().unwrap()[field as usize%8]=(field,Some(pair));
+    let pair=locations.map(|_|[get(14).unwrap_or_default(),get(43).unwrap_or_default()]);
+    LASH_RAM.lock().unwrap()[field as usize%8]=(field,pair);
 }
 #[derive(Default)]
 struct LashUploads {
@@ -1185,7 +1187,7 @@ impl LashUploads {
         }
     }
     fn source(&self, tex0:u64, alpha:u64) -> Option<(u8,u64)> {
-        let (i,slot)=match alpha {0x8000000048=>(0,14),0x4f00000068|0x1a00000068=>(1,43),_=>return None};
+        let (i,slot)=match alpha {0x8000000048|0x8000000044=>(0,14),0x4f00000068|0x1a00000068=>(1,43),_=>return None};
         let d=self.desc[i];
         if d.side==0 {return None;}
         let matches = self.tex[i]==Some((tex0&0x3fff) as u32) &&

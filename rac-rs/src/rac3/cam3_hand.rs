@@ -329,7 +329,7 @@ fn follow(c: &mut Cpu) -> bool {
 		// [b35 CAM4] Classic: retail's own camera; the mouse turn and the wheel zoom go on the block here, before retail's code runs.
 		let turned = crate::cam4_classic::before(&mut c.mem, b, field);
 		let zoomed = crate::c4_zoom::apply(&mut c.mem, b);
-		if !(turned || zoomed || rac_engine::devcam::flying()) {
+		if !(turned || zoomed || rac_engine::devcam::flying() || crate::director::console_only()) {
 			return false;
 		}
 		c.call(entry);

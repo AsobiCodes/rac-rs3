@@ -44,7 +44,8 @@ impl Crowd {
 		let two = match (self.layers.get(&key), self.layers.get(&(key | DATA))) {
 			(Some(&a), Some(&b)) => [a, b],
 			_ => {
-				let ready = early::take(key, true, t).filter(|v| v.len() == 2);
+				let ready = early::take(key, true, t).filter(|v| v.len() == 2)
+					.or_else(|| early::on_demand(t).map(Vec::from));
 				let two = if ready.is_some() { None } else { Some(halves(t).ok_or("companion page")?) };
 				let a = self.take_layer().ok_or("material layer capacity")?;
 				// Entered at once: a place is only free as long as it stands nowhere.
@@ -99,6 +100,14 @@ impl Crowd {
 	pub(super) fn paged_refresh(&self, q: &crate::viewer::GatedQueue, r: &backend::Renderer, key: u32, t: &Texture) -> bool {
 		let (Some(&a), Some(&b)) = (self.layers.get(&key), self.layers.get(&(key | DATA))) else { return false };
 		self.new_page.set(true);
+		if let Some(planes) = early::on_demand(t) {
+			for (layer, levels) in [a, b].into_iter().zip(planes) {
+				if super::super::pages::upload_levels(q, &r.bank1, layer, &levels).is_none() {
+					eprintln!("winner refresh: key={key:08x} layer={layer} companion page, reason=bank1 layer out of range");
+				}
+			}
+			return true;
+		}
 		match halves(t) {
 			Some(two) => {
 				for (layer, half) in [a, b].into_iter().zip(&two) {

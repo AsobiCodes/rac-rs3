@@ -41,6 +41,9 @@ impl Gpu {
 			&& let (Some(stage), Some(scene)) = (&mut self.metalenv.studio.winner, &self.scene) {
 			stage.warm_layers(scene, self.queue.sync());
 		}
+		if crate::devtune::f32("art_ahead", 0.) > 0.5 {
+			self.ui_gpu.warm_art(&self.device, &self.queue);
+		}
 		// Finish the loader's copies before empty upload blocks start being kept.
 		if crate::vram_stores::before_play() && crate::devtune::f32("vram_drain", 0.) > 0.5 {
 			let submitted = self.queue.sync().submit(std::iter::empty());

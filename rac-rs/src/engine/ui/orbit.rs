@@ -33,6 +33,10 @@ pub struct Page {
 	pub model: Option<u16>,
 	pub fallback: Option<u32>,
 	pub heading: f32,
+	/// Optional local basis applied to the private stage upload only.
+	pub model_basis: Option<[[f32; 3]; 3]>,
+	/// Optional bottom edge of text above the exhibit, in design coordinates.
+	pub model_top: Option<f32>,
 	pub body: Rect,
 	pub wheel: Option<usize>,
 	pub tilt: bool,
@@ -56,6 +60,8 @@ impl Page {
 			model: None,
 			fallback: None,
 			heading: -0.58,
+			model_basis: None,
+			model_top: None,
 			body: Rect::new(447., 119., 386., 386.),
 			wheel: None,
 			tilt: true,
@@ -132,6 +138,7 @@ struct Scene {
 	stage: Stage,
 	sheet: wgpu::Texture,
 	model: Option<(u16, Subject)>,
+	model_basis: Option<[[f32; 3]; 3]>,
 }
 
 #[derive(Default)]
@@ -183,8 +190,10 @@ impl Orbit {
 		self.pending = self.current.clone();
 	}
 	pub fn requested(&self) -> Option<u16> {
-		let id = self.pending.as_ref()?.model?;
-		(self.scene.as_ref().and_then(|s| s.model.as_ref()).map(|m| m.0) != Some(id)).then_some(id)
+		let page = self.pending.as_ref()?;
+		let id = page.model?;
+		let cached = self.scene.as_ref().filter(|s| s.model_basis == page.model_basis);
+		(cached.and_then(|s| s.model.as_ref()).map(|m| m.0) != Some(id)).then_some(id)
 	}
 	pub fn supply(&mut self, id: u16, asset: Asset) {
 		self.asset = Some((id, asset));
@@ -303,6 +312,7 @@ impl Orbit {
 				sky: None,
 				stage,
 				sheet: sheet(d, target),
+				model_basis: None,
 				model: None,
 			});
 		}
@@ -312,13 +322,23 @@ impl Orbit {
 			scene.sky = None;
 			scene.stage.sheet = None;
 		}
-		if let Some((id, (mesh, pages))) = self.asset.take().filter(|(id, _)| Some(*id) == page.model) {
+		if let Some((id, (mut mesh, pages))) = self.asset.take().filter(|(id, _)| Some(*id) == page.model) {
+			if let Some(rows) = page.model_basis {
+				for p in mesh.positions.iter_mut().chain(&mut mesh.normals) {
+					let [x, y, z] = *p;
+					*p = rows.map(|[a, b, c]| a*x + b*y + c*z);
+				}
+			}
+			scene.model_basis = page.model_basis;
 			scene.model = Subject::upload(&scene.stage, d, q, &mesh, &pages).map(|m| (id, m));
+			if crate::serve::on() && crate::devtune::f32("preview_log", 0.) > 0.5 {
+				eprintln!("orbit: preview {id:04x} basis={} uploaded={}", page.model_basis.is_some(), scene.model.is_some());
+			}
 		}
 		if let (Some((id, steps)), Some((shown, m))) = (self.steps.take(), scene.model.as_mut()) && id == *shown {
 			m.move_to(q, &steps);
 		}
-		let subject = scene.model.as_ref().filter(|(id, _)| Some(*id) == page.model).map(|(_, m)| m);
+		let subject = scene.model.as_ref().filter(|(id, _)| Some(*id) == page.model && scene.model_basis == page.model_basis).map(|(_, m)| m);
 		// Our own exhibits are made to size.
 		if page.stand && !page.grounded && page.wheel.is_none() && page.model.is_some_and(|id| id < exhibits::PAD) {
 			style.zoom *= subject.map_or(1., |m| m.fill);
@@ -353,13 +373,35 @@ impl Orbit {
 			self.current = Some(page);
 			return true;
 		}
+		let frame = view(win, &page, &style);
+		if let (Some(top), Some(model)) = (page.model_top, subject) {
+			let scale = Scale::fit(win.0, win.1);
+			let room = frame.subject.cy() - (scale.oy + top * scale.s);
+			fit_below_header(&mut style, frame.subject, model.half_height, self.motion.angles()[1], room);
+		}
 		let ok = scene
 			.stage
-			.draw(d, q, enc, target, view(win, &page, &style), &self.motion, &style, subject, &[]);
+			.draw(d, q, enc, target, frame, &self.motion, &style, subject, &[]);
 		self.current = Some(page);
 		ok
 	}
 }
+/// Limit just the exhibit's magnification. Its platform and hit area stay put.
+/// Uploaded points lie inside the unit sphere, with |y| <= half_height.
+/// Allow any yaw and the current pitch. In the stage camera a point at
+/// height y, depth z fits if zoom * (y * radius / room + z / camera) <= 1.
+/// The largest such sum is on the sphere or on the top of the tilted mesh.
+fn fit_below_header(style: &mut Style, frame: Rect, half_height: f32, pitch: f32, room: f32) {
+	let (s, c) = pitch.abs().sin_cos();
+	let h = half_height.clamp(0., 1.);
+	let top = if h >= c { 1. } else { h * c + (1. - h * h).sqrt() * s };
+	let a = 0.49 * frame.w.min(frame.h) / room.max(1.);
+	let b = 1. / style.camera.max(style.radius + 2.).max(3.);
+	let y = top.min(a / a.hypot(b));
+	let bound = a * y + b * (1. - y * y).max(0.).sqrt();
+	style.zoom = style.zoom.min(1. / bound);
+}
+
 fn view(win: (u32, u32), p: &Page, style: &Style) -> View {
 	let scale = Scale::fit(win.0, win.1);
 	let clip = Rect::new(0., 0., win.0 as f32, win.1 as f32);

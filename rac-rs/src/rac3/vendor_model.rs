@@ -146,6 +146,29 @@ impl Reader {
 	pub(super) fn load(&mut self, class: u16) -> Option<Asset> {
 		self.for_page(class,false)
 	}
+
+	/// Worker only. Keep the unbound geometry and source faces intact so
+	/// the normal form reader can validate the body and its detachable parts.
+	#[allow(dead_code)]
+	pub(crate) fn warm_equipment(&mut self, class: u16, mut visit: impl FnMut(&rac_formats::mobies::MobyClass) -> bool) -> Option<()> {
+		if self.dir.is_none() { self.dir = directory(&mut self.disc).ok(); }
+		let (_, block, images) = equipment_block(&mut self.disc, self.dir.as_deref()?, class).ok()?;
+		if images.len() > 16 || block.len() > 4 << 20 { return None; }
+		let mut remap = [0xff; 16];
+		for (i, v) in remap.iter_mut().take(images.len()).enumerate() { *v = i as u8; }
+		let decode = |bytes: &[u8]| moby_class_for(Game::Rc3, bytes, &remap, class.into()).ok();
+		if !visit(&decode(&block)?) { return None; }
+		use rac_formats::rc2::mobies::PartTable;
+		if let Some(parts) = PartTable::read(&block, 0) {
+			for bit in 0..15 {
+				if parts.get(bit).is_none() { continue; }
+				let mut local = block.clone();
+				if PartTable::select_file_part(&mut local, bit).is_some()
+					&& let Some(part) = decode(&local) && !visit(&part) { return None; }
+			}
+		}
+		Some(())
+	}
 	/// The same, and what the equipment directory does not know (shield launcher, shield charger): their models lie in the levels.
 	#[allow(dead_code)]
 	pub(crate) fn any(&mut self, class: u16) -> Option<Asset> {

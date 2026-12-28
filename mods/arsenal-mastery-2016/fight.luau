@@ -117,7 +117,7 @@ function F.taken(x, f, lv, p, level_of, who, source, damage)
 		x.foes[who] = foe
 	end
 	local all, d, marks = full(b), damage, 0
-	local boss = all > 0 and all >= p.boss
+	local boss = Perks.is_boss(p, all)
 	if source ~= 0 then d, marks = own_hit(x, f, p, base, p.kits[base], foe, who, damage, boss) end
 	d /= run.health
 	if boss then
@@ -168,7 +168,10 @@ function F.award(x, pay, level, p, who)
 	local base = if b >= 0x100000 and b < 0x1ffff00 then p.family[R.u8(b + 0x17)] else nil
 	if not base then return end
 	local worth = R.u16(who + 0xb6)
-	x.paid[#x.paid + 1] = { who, base, worth, worth * (if x.run > 0 then Sites.per_map(pay, 0x284, 0x28c, level) else 1) }
+	-- Capture the same classification used for damage while the enemy block is still valid.
+	local boss = Perks.is_boss(p, full(b))
+	local amount = worth * (if x.run > 0 then Sites.per_map(pay, 0x284, 0x28c, level) else 1)
+	x.paid[#x.paid + 1] = { who, base, worth, amount, boss }
 end
 function F.born(x, lv, who)
 	local k = Levels.run(lv, x.run).damage

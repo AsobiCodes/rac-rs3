@@ -21,6 +21,7 @@ fn hero_on() -> bool {
     std::env::var("RAC_HERO_WATER").as_deref() != Ok("0") && std::env::var("RAC_LIQUID_RT").as_deref() != Ok("0")
 }
 impl Ordered {
+    pub(crate) fn has_pool(&self)->bool { self.water != 0 }
     pub fn new(device: &Device, capacity: u32) -> Self {
         Self {
             buffer: alloc(

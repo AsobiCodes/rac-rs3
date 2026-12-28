@@ -100,7 +100,12 @@ fn pulse(t: f32, seed: u32, storm: bool) -> f32 {
 // noise coordinate for its strands. Endpoints are always at real depth.
 pub(super) fn strand(mut p: Part, a: V, b: V, time: f32, width: f32, power: f32, phase: f32, out: &mut Vec<Card>) {
 	p.size = [width, width * 0.68];
-	p.colour = [[0.155, 0.36, 1., power], [0.06, 0.19, 1., 0.]];
+	if matches!(p.kind, Kind::Filaments { mode: Mode::Tip, .. }) && p.colour[0][0] > p.colour[0][2] {
+		p.colour[0][3] = power;
+		p.colour[1][3] = 0.;
+	} else {
+		p.colour = [[0.155, 0.36, 1., power], [0.06, 0.19, 1., 0.]];
+	}
 	p.tinted = false;
 	let mut c = parts::segment(&p, a, b, time, [1.; 4], 0., 1.);
 	c.g[0] = 1. + phase * 47.;
@@ -133,7 +138,7 @@ pub(super) fn emit(p: Part, at: &At<'_>, time: f32, q: u8, seed: u32, out: &mut 
 	if p.when == When::Live {
 		let light = Part {
 			kind: Kind::LineLight { reach, gain: gain * flash, flick: 0., back: 0, tail: 0. },
-			colour: [[0.125, 0.345, 1., 1.]; 2],
+			colour: if tip && p.colour[0][0] > p.colour[0][2] { p.colour } else { [[0.125, 0.345, 1., 1.]; 2] },
 			..p
 		};
 		lights.extend(lamp::make(&light, at, time, seed));

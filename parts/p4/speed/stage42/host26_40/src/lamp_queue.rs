@@ -7,18 +7,21 @@ mod light_cache;
 mod visibility_grid;
 #[path="full_light.rs"]
 mod full_light;
+#[path="light_stage.rs"]
+mod light_stage;
 pub(super) fn specialize(device:&Device,text:&mut String,scene:Option<u8>) {
     super::world::slat_shader(text);
     super::world::fixture_shader(text);
     if super::shadow_map::enabled(device) {super::shadow_map::adapt(text);}
     if full_light::enabled(device,scene){full_light::adapt(text);}
+    else if light_stage::enabled(device,scene){light_stage::adapt(text);}
     if let Some(n)=visibility_grid::spacing(device){visibility_grid::adapt(text,n);}
     if enabled() {adapt(text);}
     else if light_cache::enabled(device) {light_cache::adapt(text);}
 }
 
 pub(super) fn gather(d:&Device,scene:Option<u8>)->bool {
-    full_light::enabled(d,scene) || visibility_grid::spacing(d).is_some()
+    full_light::enabled(d,scene) || light_stage::enabled(d,scene) || visibility_grid::spacing(d).is_some()
 }
 
 pub(super) fn enabled()->bool {
@@ -69,9 +72,10 @@ impl Jobs {
 }
 
 pub(super) fn create(d:&Device,light:&ShaderModule,empty:&Option<ShaderModule>,tlas:&Tlas,
-    bindings:Vec<(u32,Res<'_>)>,scene:Option<u8>)->(ComputeJob,ComputeJob,Option<[Dispatch;2]>,Dispatch,Dispatch){
+    bindings:Vec<(u32,Res<'_>)>,scene:Option<u8>,fade_spec:Option<&TextureView>)->(actor_pass::Light,actor_pass::Light,Option<[Dispatch;2]>,Dispatch,Dispatch){
     let jobs=enabled().then(||Jobs::new(d,light,tlas));
     let grid=if full_light::enabled(d,scene){Some((2,full_light::create(d)))}
+        else if light_stage::enabled(d,scene){Some((1,light_stage::create(d)))}
         else {visibility_grid::spacing(d).map(|step|(step,visibility_grid::create(d,step)))};
     let mut b=bindings;
     if let Some((_,buffer))=&grid {b.push((33,buffer.as_entire_binding()));}
@@ -88,8 +92,26 @@ pub(super) fn create(d:&Device,light:&ShaderModule,empty:&Option<ShaderModule>,t
         Dispatch{grid,main:cp(d,m,name,b.clone()),
             follow:jobs.as_ref().map(|q|(q.clone(),cp(d,m,late,b.clone())))}
     };
-    let hero=cp(d,light,"actorLight",b.clone());
-    let metal=cp(d,light,"actorLightMetal",b.clone());
+    let previous=repeat_light::Prior::new(d,&b);
+    // Both metal choices must agree with the single fade blend pipeline.
+    // Only admit ordinary complete actor lighting, never sparse relighting
+    // or a recipe with a deferred/cache-dependent receiver.
+    let target=fade_spec.filter(|spec| previous.is_none() && grid.is_none()
+        && jobs.is_none() && values.is_none() && fade::can_redirect(spec,&b));
+    let mut hero=actor_pass::Light::new(d,light,false,b.clone(),previous.as_ref(),target);
+    let mut metal=actor_pass::Light::new(d,light,true,b.clone(),previous.as_ref(),target);
+    // Share the world's emitter-free program. Its frame prefix, lamp
+    // policy and receiver slots are identical for this exact frame.
+    if actor_pass::empty_enabled() && previous.is_none() && grid.is_none()
+        && jobs.is_none() && values.is_none() && let Some(m)=empty {
+        hero.with_empty(actor_pass::Light::new(d,m,false,b.clone(),None,target));
+        metal.with_empty(actor_pass::Light::new(d,m,true,b.clone(),None,target));
+    }
+    if let Some(spec)=target && super::delta::selected(false,false)
+        && let Some([plain,reflect])=super::delta::pair(d,light,&b,spec) {
+        hero.delta=Some(plain);
+        metal.delta=Some(reflect);
+    }
     let spare=empty.as_ref().map(|m|[make(m,false),make(m,true)]);
     (hero,metal,spare,make(light,true),make(light,false))
 }
@@ -105,7 +127,7 @@ impl Dispatch {
         if let Some((q,_))=&self.follow {e.clear_buffer(&q.list,0,Some(16));}
         if let Some((n,job))=&self.grid {let (x,y)=extent::groups(8 * *n);compute(e,job,x,y);}
         let (x,y)=extent::groups(8);
-        compute(e,&self.main,x,y);
+        shade_wave::dispatch(e,&self.main,x,y);
         if let Some((q,late))=&self.follow {
             compute(e,&q.size,1,1);
             indirect(e,&q.trace,&q.args,0);

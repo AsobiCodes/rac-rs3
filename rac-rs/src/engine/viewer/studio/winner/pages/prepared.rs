@@ -19,10 +19,13 @@ impl Source {
 }
 struct Page { source:Source, key:(usize,usize,u32), levels:Arc<Levels> }
 static PAGES:Mutex<VecDeque<Page>>=Mutex::new(VecDeque::new());
-pub(crate) fn prepare(img:&Arc<HudImg>){
+pub(crate) fn prepare(img:&Arc<HudImg>,at:crate::viewer::gpu::pixels::Epoch){
     let (w,h)=(img.w as usize,img.h as usize);
     if w<128 || h<128 || w*h*4!=img.rgba.len() || !super::super::requested(){return;}
-    let levels=generate(bytemuck::cast_slice(&img.rgba),w,h);
+    let src=bytemuck::cast_slice(&img.rgba);
+    let _ = super::warm_cover(at,w,h,src);
+    if super::bank::ready(at,src,w,h,false).is_some(){return;}
+    let levels=generate(src,w,h);
     keep(Source::Colour(Arc::downgrade(img)), (w,h,crc32fast::hash(&img.rgba)), levels);
 }
 
@@ -31,10 +34,12 @@ fn companion(src: &[[u8;4]]) -> Vec<[u8;4]> {
     src.iter().map(|&[r,g,b,a]| [r,g,b,a/2]).collect()
 }
 
-pub(crate) fn prepare_companion(src: &[[u8;4]]) {
+pub(crate) fn prepare_companion(src: &[[u8;4]],at:crate::viewer::gpu::pixels::Epoch) {
     let w=src.len().isqrt();
     if !(128..=1024).contains(&w) || w*w!=src.len() || !super::super::requested() {return}
+    if super::bank::streaming() && super::bank::companion(at,src,w).is_some(){return;}
     let pixels=companion(src);
+    if super::bank::ready(at,&pixels,w,w,false).is_some(){return;}
     let key=(w,w,crc32fast::hash(bytemuck::cast_slice(&pixels)));
     let levels=generate(&pixels,w,w);
     keep(Source::Companion(pixels),key,levels);

@@ -6,9 +6,13 @@ use wgpu::{QuerySet, RenderPass};
 type Mark = Option<(&'static QuerySet, u32)>;
 
 pub(in crate::viewer) fn enabled() -> bool {
-    static FIELD: crate::serve::PerOrder<u64> = crate::serve::PerOrder::new();
-    let target = *FIELD.get_or_init(|| crate::devtune::f32("s09_draw_field", 0.) as u64);
-    target != 0 && crate::viewer::framecsv::FIELD.load(Ordering::Relaxed) == target
+    static FIELD: crate::serve::PerOrder<(u64,u64)> = crate::serve::PerOrder::new();
+    let (target,span) = *FIELD.get_or_init(|| {
+        let first = crate::devtune::f32("s09_draw_field", 0.) as u64;
+        let n = crate::devtune::f32("s09_draw_span", 1.).clamp(1.,48.) as u64;
+        (first, n)
+    });
+    target != 0 && crate::viewer::framecsv::FIELD.load(Ordering::Relaxed).wrapping_sub(target) < span
 }
 
 pub(in crate::viewer) fn begin(
@@ -44,6 +48,13 @@ pub(in crate::viewer) fn begin(
                     .iter()
                     .any(|&(_, a, n)| n > 0 && a < d.start + d.count && d.start < a + n)
                 {
+                    if let Some(i)=s.props_inst.get(slot) {
+                        let alpha=s.tie_alpha.bound(d.texture);
+                        let extra=s.tie_alpha.ordered(d.texture,&s.bind_groups);
+                        let field=crate::viewer::framecsv::FIELD.load(Ordering::Relaxed);
+                        eprintln!("#s09item f={field} slot={slot} id={:x?} key={key:x?} alpha={alpha:?} extra={extra:?} k={:?} a={:?} tint={:?} light={:?} cull={} inst={} word={:x?}",
+                            s.props_class.get(slot),i.k,i.a,i.tint,i.light,d.cull,d.inst,s.slot_words.get(d.texture));
+                    }
                     slots.push(slot);
                 }
             }

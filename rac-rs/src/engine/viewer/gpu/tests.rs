@@ -240,7 +240,7 @@ mod grow_tests {
 				keys.sort_unstable();
 				keys.dedup();
 				let groups = keys.iter().map(|&k| (k, (0..3 * (1 + rnd(&mut seed) % 3) as u32).map(|i| (i * 7 + k) % 5).collect())).collect();
-				cf.insert(c, ClassFaces { subject: Vec::new(), groups, clipped: Vec::new() });
+				cf.insert(c, ClassFaces::test(groups, Vec::new()));
 			}
 			// Classes 9 and 10 only arrive by growth (keys the scene may not have yet).
 			let pick = |s: &mut u64, hi: u64| 1 + (rnd(s) % hi) as u32;
@@ -299,7 +299,7 @@ mod grow_tests {
 	#[test]
 	fn grow_plan_refuses_a_reorder() {
 		let mut cf: HashMap<u32, ClassFaces> = HashMap::new();
-		cf.insert(1, ClassFaces { subject: Vec::new(), groups: vec![(0, vec![0, 1, 2])], clipped: Vec::new() });
+		cf.insert(1, ClassFaces::test(vec![(0, vec![0, 1, 2])], Vec::new()));
 		let tex_slots: HashMap<u32, usize> = [(0, 0)].into_iter().collect();
 		let classes = [1, 1];
 		let ranges = [0..3, 3..6];

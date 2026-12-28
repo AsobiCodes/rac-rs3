@@ -60,10 +60,18 @@ pub struct PoseSkins {
 	hits: Vec<(usize, Kept)>,
 	unique: Vec<Job>,
 	recycled: Vec<Option<Posed>>,
+	// Moved from an exclusively owned previous shell for this evaluation only.
+	shell_buffers: Vec<Option<Vec<[f32; 3]>>>,
 	forms: Vec<Form>,
 	aliases: Vec<(usize, usize)>,
 	pointers: HashMap<(usize, usize), usize>,
 	candidates: HashMap<(usize, usize), Vec<usize>>,
+	// Empty, bounded candidate lists only. No class address or job index
+	// is carried between evaluations.
+	candidate_buffers: Vec<Vec<usize>>,
+	// Drained before retention. No pose Arc survives in this container.
+	done_buffer: Vec<Done>,
+	storage: bool,
 }
 
 pub fn same_mats(a: &[[f32; 12]], b: &[[f32; 12]]) -> bool {
@@ -77,7 +85,10 @@ impl PoseSkins {
 	}
 	/// The shell the rays get instead of slot `slot`'s whole body.
 	pub fn shell(&self, slot: usize) -> Option<(&lean::Form, &[[f32; 3]])> {
-		self.kept.get(&slot)?.lean.as_ref().map(|(f, s)| (&**f, &s.pts[..]))
+		self.shell_owned(slot).map(|(f, pts)| (&**f, pts))
+	}
+	pub fn shell_owned(&self, slot: usize) -> Option<(&Arc<lean::Form>, &[[f32; 3]])> {
+		self.kept.get(&slot)?.lean.as_ref().map(|(f, s)| (f, &s.pts[..]))
 	}
 	pub fn skin(&mut self, jobs: Vec<Job>, out: &mut HashMap<usize, Arc<Posed>>) -> SlotTokens {
 		let mut tokens = SlotTokens::default();
@@ -99,7 +110,8 @@ impl PoseSkins {
 		let grouped = !self.unique.is_empty() && schedule::enabled();
 		drop(prep);
 
-		let mut eval = || schedule::eval(&self.unique, &self.forms, &mut self.recycled, grouped);
+		let buffer = self.storage.then(|| std::mem::take(&mut self.done_buffer));
+		let eval = || schedule::evaluate(&self.unique, &self.forms, &mut self.recycled, &mut self.shell_buffers, grouped, buffer);
 		let (done, cleared) = match trace {
 			Some(trace) if !self.unique.is_empty() => trace.clear_beside(eval),
 			_ => (eval(), false),
@@ -110,15 +122,27 @@ impl PoseSkins {
 	}
 
 	fn prepare(&mut self, jobs: impl IntoIterator<Item = Job>) {
+		let rows = schedule::row_mode();
+		let storage = cfg!(all(target_arch = "x86_64", not(target_feature = "avx")))
+			&& !rows && crate::devtune::f32("pose_storage", 0.) > 0.5
+			&& crate::devtune::f32("pose_fast", 0.) > 0.5 && !schedule::enabled();
+		self.storage = storage;
 		for (slot, class, mats) in jobs {
 			let mut spare = None;
+			let mut prior = None;
 			if let Some(k) = self.kept.remove(&slot) {
 				if Arc::ptr_eq(&class, &k.class) && (Arc::ptr_eq(&mats, &k.mats) || same_mats(&mats, &k.mats)) {
 					self.hits.push((slot, k));
 					continue;
 				}
-				if class.skin.len() >= 4096 && Arc::ptr_eq(&class, &k.class) {
+				if Arc::ptr_eq(&class, &k.class) && (class.skin.len() >= 4096 ||
+					(storage && class.skin.len() >= 256 && k.lean.is_none())) {
 					spare = Arc::try_unwrap(k.posed).ok();
+					// The body and its shell have independent owners. A
+					// shared body takes the full bend, then gathers corners.
+					if storage || (rows && spare.is_some()) {
+						prior = k.lean;
+					}
 				}
 			}
 			let c = Arc::as_ptr(&class) as usize;
@@ -127,14 +151,34 @@ impl PoseSkins {
 				self.aliases.push((slot, j));
 				continue;
 			}
-			let group = self.candidates.entry((c, mats.len())).or_default();
+			let group = self.candidates.entry((c, mats.len())).or_insert_with(|| {
+				if storage { self.candidate_buffers.pop().unwrap_or_default() } else { Vec::new() }
+			});
 			if let Some(&j) = group.iter().find(|&&j| same_mats(&self.unique[j].2, &mats)) {
 				// A byte-equal alias may immediately drop its Arc. Never index its address.
 				self.aliases.push((slot, j));
 				continue;
 			}
 			let j = self.unique.len();
-			self.forms.push(lean::form(&class));
+			let form = lean::form(&class);
+			// Keep capacity alone for small bodies. Nonempty vectors can
+			// select a different batch kernel or a partial lean evaluation.
+			if storage && class.skin.len() < 4096 {
+				if form.is_some() {
+					spare = None;
+				} else if let Some((p, n)) = &mut spare {
+					p.clear();
+					n.clear();
+				}
+			}
+			if rows || storage {
+				let shell = prior.and_then(|(old, shell)| {
+					if !rows && !form.as_ref().is_some_and(|f| Arc::ptr_eq(f, &old)) { return None; }
+					Arc::try_unwrap(shell).ok().map(|s| s.pts)
+				});
+				self.shell_buffers.push(shell);
+			}
+			self.forms.push(form);
 			self.pointers.insert(ptr, j);
 			if group.len() < 8 {
 				group.push(j);
@@ -144,14 +188,14 @@ impl PoseSkins {
 		}
 	}
 
-	fn publish(&mut self, done: Vec<Done>, out: &mut HashMap<usize, Arc<Posed>>, tokens: &mut SlotTokens) {
+	fn publish(&mut self, mut done: Vec<Done>, out: &mut HashMap<usize, Arc<Posed>>, tokens: &mut SlotTokens) {
 		for (slot, k) in self.hits.drain(..) {
 			tokens.set(slot, k.token);
 			out.insert(slot, k.posed.clone());
 			self.next.insert(slot, k);
 		}
 		self.forms.clear();
-		for ((slot, class, mats), (posed, shell)) in self.unique.iter().zip(done) {
+		for ((slot, class, mats), (posed, shell)) in self.unique.iter().zip(done.drain(..)) {
 			let token = new_token();
 			tokens.set(*slot, token);
 			out.insert(*slot, posed.clone());
@@ -173,9 +217,21 @@ impl PoseSkins {
 			self.next.insert(slot, k);
 		}
 		self.pointers.clear();
-		self.candidates.clear();
+		if self.storage {
+			self.done_buffer = done;
+			// Keep at most one empty list for each group of this frame.
+			self.candidate_buffers.clear();
+			for (_, mut group) in self.candidates.drain() {
+				group.clear();
+				self.candidate_buffers.push(group);
+			}
+		} else {
+			self.candidates.clear();
+			self.candidate_buffers.clear();
+		}
 		self.unique.clear();
 		self.recycled.clear();
+		self.shell_buffers.clear();
 		std::mem::swap(&mut self.next, &mut self.kept);
 		self.next.clear();
 	}

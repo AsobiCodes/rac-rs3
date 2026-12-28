@@ -86,7 +86,7 @@ pub fn named(t: u64) -> Option<TexName> {
 
 /// [P89 PAINT] Has the body `id` pages of its own, under any name?
 pub fn owns(id: u64) -> bool {
-	hudrepl::enabled() && crate::texpack::packs().is_some_and(|p| p.bodies.keys().any(|k| k.0 == id))
+	hudrepl::enabled() && crate::texpack::packs().is_some_and(|p| crate::texpack::body_mat::prefetch::owns(&p, id))
 }
 
 /// [P89 PAINT] Is there a page in the layout of the detailed body `id` for this texture (`t`) or level texture (`key`)? Loads nothing.
@@ -101,6 +101,9 @@ pub fn covered(id: u64, key: u32, t: Option<u64>) -> bool {
 /// The body `id` came into the level: the files of its own pages are read from now on, not only once the game has drawn it and its texture has a
 /// name. A body with many paints is left alone.
 pub fn expect(id: u64) {
+	if crate::texpack::body_mat::prefetch::enabled() {
+		return crate::texpack::body_mat::expect(id);
+	}
 	if !hudrepl::enabled() {
 		return;
 	}

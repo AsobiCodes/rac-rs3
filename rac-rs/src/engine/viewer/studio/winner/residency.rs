@@ -17,7 +17,7 @@ pub(super) fn rebase(bind:&mut [[f32;16]],old:usize,new:usize){
 fn gap(mut spans:Vec<(usize,usize)>,mut at:usize,limit:usize,n:usize)->Option<usize>{
     spans.sort_unstable();
     for (lo,hi) in spans {
-        if at+n<=lo {return Some(at);}
+        if at+n<=lo {return (at+n<=limit).then_some(at);}
         at=at.max(hi);
     }
     (at+n<=limit).then_some(at)
@@ -61,14 +61,14 @@ impl Crowd {
             let palette=&mut rows[first..first+item.len];
             palette.copy_from_slice(&old[item.first..item.first+item.len]);
             if item.start!=start || item.first!=first {
-                rebase(&mut item.bind,item.first,first);
+                if item.first!=first {rebase(&mut item.bind,item.first,first);}
                 for ix in &mut item.indices {*ix=*ix-item.start+start;}
                 item.stamp=stamp;
                 if item.start!=start {for row in palette {row[19]=-8192.;}}
                 item.start=start;
                 item.end=start+item.bind.len() as u32;
                 item.first=first;
-                q.write_buffer(skin,u64::from(start)*64,bytemuck::cast_slice(&item.bind));
+                item.bind.upload(q,skin,start);
             }
             start=item.end;
             first+=item.len;

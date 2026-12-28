@@ -232,8 +232,20 @@ fn latch() -> u32 {
 		// (RAC_UPSCALE as slot.rs reads it), as fgen/choice.rs `file_value` does.
 		let opts = crate::pcopts::PcOptions::load(&crate::pcopts::file());
 		let row = index(opts.extra_get(KEY));
+		// Auto is a choice, not a kind in KINDS. Only take this path when
+		// the row requests pairing and the native DLSS device is ready.
+		// Neither an explicit 4x choice nor a driver override is weakened.
+        // The native renderer defaults to upscaler_off. Auto selects DLSS
+        // first on a ready device. Resolve that choice before creating the
+        // pipelines, just like an explicit DLSS setting. Preserve the restart
+        // note for a live change or a runtime refusal.
+        let follow = if std::env::var_os("RAC_STUDIO_WINNER_ROOT").is_some() {1.} else {0.};
+		let auto = row == 1 && crate::devtune::f32("auto_msaa",follow) > 0.5
+			&& opts.extra_get(super::upscale::choice::KEY).is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+			&& runs(super::upscale::choice::DLSS_VALUE as u8);
 		let kind = match std::env::var_os("RAC_UPSCALE") {
 			Some(_) => super::upscale::slot::setting().map_or(0, |s| if s.kind == super::upscale::slot::Kind::Fsr { 1 } else { 2 }),
+			None if auto => super::upscale::choice::DLSS_VALUE as u8,
 			None => super::upscale::choice::kind_index(opts.extra_get(super::upscale::choice::KEY)),
 		};
 		let up = runs(kind);

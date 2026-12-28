@@ -50,14 +50,20 @@ pub(in crate::viewer) struct MotionGpu {
 }
 
 impl MotionGpu {
+	// Joined object draws reuse the exact same camera group, including
+	// the depth-only view and the current liquid positions or dummy.
+	pub(super) fn frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+		let uniform = wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
+		crate::viewer::registry::group(&device, &wgpu::BindGroupLayoutDescriptor { label: Some("upscale motion"), entries: &[
+			uniform, tex_entry(1, wgpu::TextureSampleType::Depth, crate::viewer::scene_msaa::msaa() > 1),
+			tex_entry(2, wgpu::TextureSampleType::Float { filterable: false }, false),
+		] })
+	}
+
 	/// `format`: the MSAA colour target's format (the `show` picture is drawn into it).
 	pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> MotionGpu {
 		let shader = crate::viewer::registry::shader(&device, wgpu::ShaderModuleDescriptor { label: Some("upscale motion"), source: wgpu::ShaderSource::Wgsl(crate::devtune::wgsl("upscale motion", SHADER.into())) });
-		let uniform = wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
-		let l_frame = crate::viewer::registry::group(&device, &wgpu::BindGroupLayoutDescriptor { label: Some("upscale motion"), entries: &[
-			uniform, tex_entry(1, wgpu::TextureSampleType::Depth, crate::viewer::scene_msaa::msaa() > 1),
-			tex_entry(2, wgpu::TextureSampleType::Float { filterable: false }, false),
-		] });
+		let l_frame = Self::frame_layout(device);
 		let l_show = crate::viewer::registry::group(&device, &wgpu::BindGroupLayoutDescriptor { label: Some("upscale show"), entries: &[tex_entry(0, wgpu::TextureSampleType::Float { filterable: false }, false)] });
 		let pipe = |entry: &'static str, layouts: &[Option<&wgpu::BindGroupLayout>], targets: &[Option<wgpu::ColorTargetState>], count: u32| {
 			let pl = crate::viewer::registry::layout(&device, &wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: layouts, immediate_size: 0 });
@@ -97,7 +103,8 @@ impl MotionGpu {
 
 	/// The motion pass (both targets fully overwritten), then `objects` (velocity.rs: the moving objects over the camera vectors),
 	/// and with `show` the debug picture into the MSAA colour target `msaa`.
-	pub(super) fn encode(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView, positions: Option<wgpu::TextureView>, show: bool, objects: impl FnOnce(&mut wgpu::CommandEncoder, &MotionGpu)) {
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn encode(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView, positions: Option<wgpu::TextureView>, show: bool, velocity: Option<&mut super::velocity::VelocityGpu>, objects: &super::velocity::Objects) {
 		let (Some(t), Some(depth)) = (&self.targets, &self.level_depth) else { return };
 		let surface = positions.as_ref().filter(|v| (v.texture().width(), v.texture().height()) == t.size).unwrap_or(&self.no_surface);
 		let frame = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -109,13 +116,13 @@ impl MotionGpu {
 				wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(surface) },
 			],
 		});
-		let attach = |view| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } });
-		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("upscale motion"), color_attachments: &[attach(&t.motion), attach(&t.depth)], depth_stencil_attachment: None, timestamp_writes: crate::viewer::passtime::rw("upscale motion"), occlusion_query_set: None, multiview_mask: None });
-		pass.set_pipeline(&self.motion_pipe);
-		pass.set_bind_group(0, &frame, &[]);
-		pass.draw(0..3, 0..1);
-		drop(pass);
-		objects(enc, self);
+		let joined = velocity.as_ref().is_some_and(|v| v.can_join())
+			&& depth.texture().sample_count() == 1
+			&& (depth.texture().width(), depth.texture().height()) == t.size;
+		if !joined { drop(self.camera(enc, &frame)); }
+		if let Some(v) = velocity {
+			v.encode(device, enc, self, objects, joined.then_some(&frame));
+		}
 		if show {
 			let load = Some(wgpu::RenderPassColorAttachment { view: msaa, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } });
 			let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("upscale show"), color_attachments: &[load], depth_stencil_attachment: None, timestamp_writes: crate::viewer::passtime::rw("upscale show"), occlusion_query_set: None, multiview_mask: None });
@@ -124,6 +131,18 @@ impl MotionGpu {
 			pass.set_bind_group(1, &t.show, &[]);
 			pass.draw(0..3, 0..1);
 		}
+	}
+
+	/// Leave both attachments open for object vectors when their history
+	/// copies have already been recorded on this encoder.
+	pub(super) fn camera<'a>(&self, enc: &'a mut wgpu::CommandEncoder, frame: &wgpu::BindGroup) -> wgpu::RenderPass<'a> {
+		let t = self.targets.as_ref().expect("prepared");
+		let attach = |view| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } });
+		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("upscale motion"), color_attachments: &[attach(&t.motion), attach(&t.depth)], depth_stencil_attachment: None, timestamp_writes: crate::viewer::passtime::rw("upscale motion"), occlusion_query_set: None, multiview_mask: None });
+		pass.set_pipeline(&self.motion_pipe);
+		pass.set_bind_group(0, frame, &[]);
+		pass.draw(0..3, 0..1);
+		pass
 	}
 
 	pub(super) fn motion_view(&self) -> &wgpu::TextureView {

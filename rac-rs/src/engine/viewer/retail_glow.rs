@@ -30,6 +30,8 @@ mod mirror;
 pub(crate) use mirror::MIRROR_WGSL;
 #[path = "lamp_ties.rs"]
 mod ties;
+#[path = "lamp_shine/bindings.rs"]
+mod bindings;
 
 /// The marked scene copy's size, whatever the picture's size and shape: the PS2 shrinks its whole scene (512 x 448, 4:3 or
 /// 16:9) into 256 x 256, so the glow is wider on a wide picture. The chain's buffers have 1/2, 1/4 and 1/8 of it.
@@ -219,6 +221,7 @@ fn dyn_ranges(draws: &[(u64, u32)], total: usize, have: impl Fn(u64) -> bool) ->
 #[derive(Default)]
 pub struct RetailGlow {
 	pipes: Option<Pipes>,
+	bindings: bindings::Cache,
 	src: Option<Src>,
 	marks: Option<Marks>,
 	/// [b14 G] The moving objects' glow faces.
@@ -624,6 +627,7 @@ impl RetailGlow {
 
 	/// The level's glow faces (none: the glow off).
 	fn set_src(&mut self, device: &wgpu::Device, queue: &presenter::GatedQueue, runs: &[GlowRun]) {
+		self.bindings = bindings::Cache::default();
 		self.src = None;
 		self.layers.clear();
 		let (layers, glows): (Vec<&GlowRun>, Vec<&GlowRun>) = runs.iter().partition(|r| r.layer.is_some());
@@ -649,12 +653,9 @@ impl RetailGlow {
 		let tune = crate::devtune::f32;
 		let orect = self.ovl_rect.take().filter(|_| self.ovl.as_ref().is_some_and(|o| o.on)); // [b75 GL] set again by the pack each frame
 		queue.write_buffer(&p.ubuf, 0, bytemuck::bytes_of(&GlowU { vp: u.view_proj, p: [tune("glow_ztol", Z_TOL), tune("glow_aref", A_REF), SRC.0 as f32, SRC.1 as f32], k: [tune("glow_tap", K[0]), tune("glow_gain", K[1]), ht.width() as f32, ht.height() as f32], svp: u.sky_view_proj, o: orect.unwrap_or_default() }));
-		let depth_only = depth.texture().create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-		let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("retail glow"),
-			layout: &p.src_layout,
-			entries: &[wgpu::BindGroupEntry { binding: 0, resource: p.ubuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_only) }],
-		});
+		let setup = crate::viewer::profile::span("glow_bind");
+		let bind = bindings::group(&mut self.bindings.glow, device, "retail glow", &p.src_layout, &p.ubuf, depth, None);
+		drop(setup);
 		// [b14 G] The tie layers go into the level picture first: the PS2 draws them with the world, before its glow chain.
 		self.layers.draw(device, queue, enc, hud.0, &bind, u);
 		if !self.glows() {

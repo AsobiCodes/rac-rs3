@@ -130,7 +130,7 @@ impl Metal {
 	/// Loads the metal packets of `decoded` (class header -> class) with the environment maps: at the first read of the first map,
 	/// when the maps or the classes with metal packets change, and for new texels of a map (`REFRESH`). Until the second map is
 	/// read its faces draw with the first.
-	pub fn field(&mut self, g: &mut Gpu, decoded: &HashMap<u32, Arc<MobyClass>>, pages: &HashMap<u32, Texture>, field: u64) {
+	pub fn field(&mut self, g: &mut Gpu, decoded: &HashMap<u32, Arc<MobyClass>>, pages: &rac_engine::viewer::gpu::plan64::Images, field: u64) {
 		let a = ENV[0].load(Ordering::Relaxed);
 		if a == 0 {
 			return;
@@ -158,9 +158,13 @@ impl Metal {
 		if self.given.map(|x| [x[0].0, x[1].0]) != Some([a, b]) {
 			eprintln!("rac3: native: metal: {} classes, environment maps {}x{} (TEX0 {a:#x}) and {}x{} (TEX0 {b:#x})", keys.len() / 2, ta.w, ta.h, tb.w, tb.h);
 		}
+        if rac_engine::devtune::f32("metal_reuse",0.)>0.5 {
+            g.renew_metal(decoded,[&ta,&tb],|key|bare && crate::glass_gloss::see_through(pages,key),crate::glass_gloss::by_pages);
+        } else {
 		let tex = |t: &Texture| Texture { w: t.w, h: t.h, rgba: t.rgba.clone() };
 		let packets = decoded.iter().filter(|(_, c)| !c.metal.is_empty()).filter_map(|(&id, c)| Some((id, crate::glass_gloss::packets(c, pages)?))).collect();
 		g.load_metal(packets, &HashMap::from([(CHROME_KEY, tex(&ta)), (GLASS_KEY, tex(&tb))]));
+        }
 		(self.given, self.keys, self.at, self.bare) = (Some(now), keys, field, bare);
 	}
 }

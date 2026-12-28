@@ -20,6 +20,8 @@
 use super::pipe_guard::{self, Effect};
 use super::Camera;
 
+mod tiles;
+
 /// The most fire columns (High; Medium takes the nearest `Quality::cols`) and lava boxes per frame.
 pub(super) const MAX_COLS: usize = 16;
 pub(super) const MAX_LAVA: usize = 4;
@@ -101,6 +103,8 @@ impl View {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Plan {
 	pub cols: Vec<[[f32; 4]; 2]>,
+	/// Screen bounds in exactly the same order as the selected columns.
+	pub projected: [[f32; 4]; MAX_COLS],
 	pub lava: Vec<[[f32; 4]; 2]>,
 	pub rect: [u32; 4],
 }
@@ -217,7 +221,9 @@ pub(super) fn plan(v: &View, cores: &[([f32; 3], f32, f32)], lava: &[[f32; 6]], 
 	if r[2] <= r[0] || r[3] <= r[1] {
 		return None;
 	}
-	Some(Plan { cols: cols.into_iter().map(|c| c.1).collect(), lava: lava.into_iter().map(|l| l.1).collect(), rect: r })
+	let mut projected = [[0.; 4]; MAX_COLS];
+	for (r, c) in projected.iter_mut().zip(&cols) { *r = c.2; }
+	Some(Plan { projected, cols: cols.into_iter().map(|c| c.1).collect(), lava: lava.into_iter().map(|l| l.1).collect(), rect: r })
 }
 
 #[repr(C)]
@@ -265,6 +271,8 @@ pub(super) const SHADER: &str = include_str!("heathaze.wgsl");
 /// (`clock`) and the level (another level frees the scene copy).
 pub(super) struct Sources<'a> {
 	pub fire_level: u8,
+	/// FSR needs the heat of occluded samples too, so it keeps the full mask pass.
+	pub reactive: bool,
 	pub cores: &'a [([f32; 3], f32, f32)],
 	pub lava: &'a [[f32; 6]],
 	pub t: f32,
@@ -276,6 +284,7 @@ pub(super) struct Sources<'a> {
 struct Pipes {
 	format: wgpu::TextureFormat,
 	pipe: wgpu::RenderPipeline,
+	tiles: Option<tiles::Tiles>,
 	layout: wgpu::BindGroupLayout,
 	ubuf: wgpu::Buffer,
 	samp: wgpu::Sampler,
@@ -334,7 +343,8 @@ impl HeatHaze {
 		});
 		let ubuf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("heat haze"), size: std::mem::size_of::<HazeU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 		let samp = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("heat haze"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-		Pipes { format, pipe, layout, ubuf, samp }
+		let tiles = tiles::Tiles::new(device, format, &layout);
+		Pipes { format, pipe, tiles, layout, ubuf, samp }
 	}
 
 	/// Builds the pipeline for scene format `format` at the first frame the haze could draw (passes.rs; Fire Medium / High), not at
@@ -402,17 +412,22 @@ impl HeatHaze {
 		let Some(pp) = self.pipes.as_ref().filter(|pp| pp.format == st.format()) else { return self.idle() };
 		let amp_px = q.amp * crate::devtune::f32("haze_amp", 1.0) * h as f32 / 1080.0;
 		queue.write_buffer(&pp.ubuf, 0, bytemuck::bytes_of(&HazeU { cov: s.cover.1, ..uniform(&v, &p, s.t, amp_px) }));
-		let (pipe, layout, ubuf, samp) = (pp.pipe.clone(), pp.layout.clone(), pp.ubuf.clone(), pp.samp.clone());
+		let tiled = pp.tiles.as_ref().filter(|_| !s.reactive).and_then(|t| t.prepare(queue, &v, &p, amp_px));
+		let rects = tiled.as_ref().map_or_else(|| std::slice::from_ref(&p.rect), |t| t.rects.as_slice());
+		let pipe = tiled.as_ref().map_or(&pp.pipe, |t| &t.pipe).clone();
+		let (layout, ubuf, samp) = (pp.layout.clone(), pp.ubuf.clone(), pp.samp.clone());
 		let c = self.copy_for(device, st.format(), w, h);
-		// The copy reaches one margin past the drawn rect (the samples move at most `amp_px`).
+		// Snapshot every source before any draw, with the original margin
+		// for displacement and bilinear filtering on all four sides.
 		let m = margin(amp_px);
-		let [x0, y0, x1, y1] = p.rect;
-		let (cx0, cy0, cx1, cy1) = (x0.saturating_sub(m), y0.saturating_sub(m), (x1 + m).min(w), (y1 + m).min(h));
-		let mut from = st.as_image_copy();
-		from.origin = wgpu::Origin3d { x: cx0, y: cy0, z: 0 };
-		let mut to = c.tex.as_image_copy();
-		to.origin = from.origin;
-		enc.copy_texture_to_texture(from, to, wgpu::Extent3d { width: cx1 - cx0, height: cy1 - cy0, depth_or_array_layers: 1 });
+		for &[x0, y0, x1, y1] in rects {
+			let (cx0, cy0, cx1, cy1) = (x0.saturating_sub(m), y0.saturating_sub(m), (x1 + m).min(w), (y1 + m).min(h));
+			let mut from = st.as_image_copy();
+			from.origin = wgpu::Origin3d { x: cx0, y: cy0, z: 0 };
+			let mut to = c.tex.as_image_copy();
+			to.origin = from.origin;
+			enc.copy_texture_to_texture(from, to, wgpu::Extent3d { width: cx1 - cx0, height: cy1 - cy0, depth_or_array_layers: 1 });
+		}
 		// Cached while the copy and the post targets stay (N3).
 		if c.group.as_ref().is_none_or(|g| g.0 != generation) {
 			let entries = [
@@ -425,9 +440,10 @@ impl HeatHaze {
 			c.group = Some((generation, device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("heat haze"), layout: &layout, entries: &entries })));
 		}
 		let att = |view, load| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } });
+		let attachments = [att(scene, wgpu::LoadOp::Load), att(&c.mask, wgpu::LoadOp::Clear(wgpu::Color::BLACK))];
 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
 			label: Some("heat haze"),
-			color_attachments: &[att(scene, wgpu::LoadOp::Load), att(&c.mask, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
+			color_attachments: if tiled.is_some() { &attachments[..1] } else { &attachments },
 			depth_stencil_attachment: None,
 			timestamp_writes: super::passtime::rw("heat haze"),
 			occlusion_query_set: None,
@@ -435,10 +451,13 @@ impl HeatHaze {
 		});
 		pass.set_pipeline(&pipe);
 		pass.set_bind_group(0, &c.group.as_ref().expect("made above").1, &[]);
-		pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-		pass.draw(0..3, 0..1);
+		if let Some(t) = &tiled { pass.set_bind_group(1, &t.group, &[]); }
+		for &[x0, y0, x1, y1] in rects {
+			pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+			pass.draw(0..3, 0..1);
+		}
 		drop(pass);
-		(self.idle, self.drawn) = (0, true);
+		(self.idle, self.drawn) = (0, tiled.is_none());
 		true
 	}
 }

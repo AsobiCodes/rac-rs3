@@ -8,7 +8,10 @@ use crate::gsfull::layer_tris::{LayerTri, LayerVert, depth_with};
 
 #[path = "held.rs"]
 mod held;
-pub use held::Held;
+#[path = "packet.rs"]
+mod packet;
+pub use packet::Packet;
+pub use held::{Held, HeldBounds};
 
 /// Basis columns are right, down and forward. Focal lengths and half extents
 /// are in the same GS pixels as the captured vertices and sprite offsets.
@@ -144,7 +147,11 @@ impl Projection {
 	pub fn place_z(&self, w: &WVert, tested: bool, hero: &[[f32; 4]], z: u32) -> [f32; 3] {
 		let ([a, b], bias) = self.offsets(w.p, tested, hero)(w.off);
 		let bias = self.corner_pull(w.p, [a, b], z, tested, bias);
-		let at = std::array::from_fn(|k| self.eye[k] + w.p[k] + a * self.basis[k][0] + b * self.basis[k][1]);
+		self.position(w.p, [a, b], bias)
+	}
+
+	fn position(&self, rel: [f32; 3], [a, b]: [f32; 2], bias: f32) -> [f32; 3] {
+		let at = std::array::from_fn(|k| self.eye[k] + rel[k] + a * self.basis[k][0] + b * self.basis[k][1]);
 		let d: [f32; 3] = std::array::from_fn(|k| at[k] - self.eye[k]);
 		let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
 		let bias = bias.min(0.25 * len);
@@ -160,6 +167,24 @@ impl Projection {
 			None if t.replace && t.zwrite => t.v.map(|p| self.exact(&p)),
 			None => t.v.map(|p| self.unproject(&p, hero)),
 		};
+		Self::finish(t, pos)
+	}
+
+	/// A shared anchor has one depth and one hero/weapon test. Keep the
+	/// unbounded pulls for a later display camera, exactly as corner_pull
+	/// returned them before position limits each to a quarter of the ray.
+	pub fn sprite(&self, t: &LayerTri, hero: &[[f32; 4]]) -> Option<(WorldTri, [[f32; 2]; 3], [f32; 3])> {
+		let w = t.world?;
+		let rel = w[0].p;
+		let offset = self.offsets(rel, t.depth, hero);
+		let corners = w.map(|c| offset(c.off));
+		let xy = corners.map(|c| c.0);
+		let pull = std::array::from_fn(|i| self.corner_pull(rel, xy[i], t.v[i].z, t.depth, corners[i].1));
+		let pos = std::array::from_fn(|i| self.position(rel, xy[i], pull[i]));
+		Some((Self::finish(t, pos)?, xy, pull))
+	}
+
+	fn finish(t: &LayerTri, pos: [[f32; 3]; 3]) -> Option<WorldTri> {
 		if !pos.iter().flatten().all(|x| x.is_finite()) {
 			return None;
 		}

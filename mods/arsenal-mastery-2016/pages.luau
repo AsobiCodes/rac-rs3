@@ -25,10 +25,11 @@ local function fault(p, e)
 	p.env.page.live = false
 	S.close(p)
 end
-local function open(p, base)
+local function target(p, base)
 	local id = if base and base ~= NONE and base ~= HERO then p.env.base_of(base) else nil
-	local grid = if id and p.env.known(id) then id else p.env.first()
-	if not grid then return end
+	return if id and p.env.known(id) then id else p.env.first(base == HERO)
+end
+local function open(p, grid)
 	p.up = true
 	p.job = Slice.job(function()
 		p.env.page.open(p.env.logic, grid)
@@ -60,16 +61,32 @@ function S.tick(p, mode, keys): string?
 	if ask and p.last and ask ~= p.last and ask ~= 0 then base = ask % 256 end
 	p.last = ask
 	local down, hero = key_down(keys), key_down(HERO_KEY)
-	if hero and not p.hero then p.want = HERO end
-	local pressed = (down and not p.down) or p.want
+	local key = down and not p.down
+	if hero and not p.hero and (not key or (p.up and p.env.page.chosen() ~= "ratchet")) then p.want = HERO end
+	local pressed = key or p.want
 	if not base and p.want == HERO then base = HERO end
 	p.down, p.hero, p.want = down, hero, nil
 	if not p.up then
-		if (base or pressed) and p.waits == 0 then open(p, base or pc("weapon_cursor")) end
+		if (base or pressed) and p.waits == 0 then
+			local grid = target(p, base or pc("weapon_cursor"))
+			if grid then open(p, grid) end
+		end
 		if not p.up then return nil end
-	elseif pressed then
-		S.close(p)
-		return nil
+	else
+		local page = p.env.page
+		-- Sample on every field, including while a previous draw is yielding.
+		-- Never change its grid until the page next consumes input.
+		local tab = page.tabs()
+		if (base or pressed) and not tab then
+			local grid = target(p, base or pc("weapon_cursor"))
+			local current = page.chosen()
+			if grid and current and (current == "ratchet") ~= (grid == "ratchet") then
+				page.jump(grid, not (down or hero))
+			elseif key or (hero and base == HERO) then
+				S.close(p)
+				return nil
+			end
+		end
 	end
 	p.job = p.job or Slice.job(p.env.page.tick)
 	local done, ok, t = Slice.run(p.job, SHARE)
@@ -99,6 +116,7 @@ function S.pad(p, port, report)
 	end
 	if p.env.page then p.env.page.pad = bit32.bor(now, sticks) end
 	if p.up then
+		if bit32.band(new, R3 + L3) ~= 0 then p.want = if bit32.band(new, L3) ~= 0 then HERO else R3 end
 		p.mask = now
 		buffer.writeu8(report, 0, 0xff)
 		buffer.writeu8(report, 1, 0xff)

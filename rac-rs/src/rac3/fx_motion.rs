@@ -5,6 +5,8 @@
 use crate::addrs::View;
 use rac_engine::viewer::gpu::layer_fx::{motion, WorldTri};
 
+mod prior;
+
 #[path = "fx_ordnance.rs"]
 pub(crate) mod ordnance;
 use rac_engine::viewer::wfx::feed;
@@ -52,6 +54,8 @@ pub(super) struct History {
 	older: Vec<Corners>,
 	old_sprites: Vec<Option<Billboard>>,
 	partners: Vec<Option<usize>>,
+	matcher: motion::Matcher,
+	pub(super) placement: rac_engine::viewer::gpu::layer_fx::projection::Packet<Billboard>,
 	ordnance: ordnance::Layers,
 	eye: Vec3,
 	/// Moving bodies of the field pushed next (fx_carriers.rs).
@@ -80,7 +84,14 @@ impl History {
 			for (p, pos) in self.latest.iter_mut().zip(&self.original) {
 				p.pos = *pos;
 			}
-			self.partners = motion::pairs(&self.latest, &tris, motion::Selection::Translucent);
+			let _span = rac_engine::viewer::profile::span("packet_pairs");
+			if rac_engine::devtune::f32("packet_match", 0.) > 0.5 {
+				self.matcher.pair_parallel(&self.latest, &tris, motion::Selection::Translucent, &mut self.partners);
+			} else if rac_engine::devtune::f32("packet_share", 0.) > 0.5 {
+				self.matcher.pair(&self.latest, &tris, motion::Selection::Translucent, &mut self.partners);
+			} else {
+				self.partners = motion::pairs(&self.latest, &tris, motion::Selection::Translucent);
+			}
 		}
 		if armed {
 			self.ordnance.update(&tris, &sprites, &self.sprites, &self.partners, self.eye, !consecutive, &self.carriers);

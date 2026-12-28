@@ -53,7 +53,16 @@ impl Trace {
                 groups,
             },
         };
-        let result = prefix.run(work, points, &FAILED, |p| p.follow(true, previous));
+        let retain = self.bodies.enabled();
+        let result = prefix.run(work, points, &FAILED, |p| {
+            if retain {
+                let at = p.guests.iter().map(|g| (g.tie, g.at));
+                kept::follow_tail(&mut p.out, p.parts, at, p.era, p.slots, true, previous);
+            } else {
+                p.follow(true, previous);
+            }
+        });
+        self.after_scenery();
         (result, true)
     }
 }

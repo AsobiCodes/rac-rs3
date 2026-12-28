@@ -1,4 +1,7 @@
 use super::Camera;
+mod cluster;
+mod pool;
+pub(crate) use pool::Pool;
 pub const MAX_DYNAMIC_LIGHTS: usize = 64;
 const GRID: [usize; 3] = [16,9,24];
 pub(crate) const BASE:usize=2128;
@@ -18,9 +21,25 @@ impl DynamicLight {
 }
 fn dot(a:[f32;3], b:[f32;3])->f32{a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
 fn slice(z:f32)->usize { ((z.max(0.125).log2()*2.+6.).floor() as usize).min(GRID[2]-1) }
-pub(crate) fn bin(cam:Camera, lights:&mut Vec<DynamicLight>, frame:&mut[f32]){
+#[cfg(test)]
+fn bin(cam:Camera, lights:&mut Vec<DynamicLight>, frame:&mut[f32]){
+    record(cam,lights,frame,false)
+}
+pub(crate) fn record(cam:Camera, lights:&mut Vec<DynamicLight>, frame:&mut[f32],plain:bool){
+    let trim=plain && crate::programs::geology::tuned("flash_cells",0.)>0.5;
+    let grid=if trim { cluster::Grid::new(cam) }else{ None };
+    let report=trim && crate::programs::geology::tuned("winner_lamp_log",0.)>1.5;
+    let mut offered = 0usize;
     frame[2127]=lights.len() as f32;
     if lights.is_empty(){return;}
+    // Count only a verified suffix of negative-intensity strips. Other
+    // writers read a threshold or truncate to the unchanged integer.
+    if crate::programs::geology::tuned("flash_span",0.)>0.5 &&
+        lights.last().is_some_and(|s| s.intensity<0.) &&
+        std::env::var_os("RAC_E28_TAP").is_none() {
+        let n=lights.iter().rposition(|s| !(s.intensity<0.)).map_or(0, |i|i+1);
+        frame[2127]+=(n+1) as f32/128.;
+    }
     frame[MASK..].fill(0.);
     for (i,s) in lights.drain(..).enumerate(){
         let base=BASE+i*12;
@@ -44,12 +63,23 @@ pub(crate) fn bin(cam:Camera, lights:&mut Vec<DynamicLight>, frame:&mut[f32]){
             clip((tile(lo)-0.02).floor())..clip((tile(hi)+0.02).ceil())
         };
         let xs=bound(cam.right,1.,0);let ys=bound(cam.up,-1.,1);
+        let bound=grid.as_ref().and_then(|g|g.sphere(cam,&s,offset).map(|p|(g,p)));
         for layer in slice(near).saturating_sub(1)..=(slice(far)+1).min(23){
+            if report {offered+=ys.len()*xs.len();}
+            let mask=if let Some((g,p))=&bound {
+                let Some(t)=p.footprint(g,layer) else { continue };
+                Some(t)
+            } else {None};
             for y in ys.clone(){for x in xs.clone(){
+                if let Some((dx,dy,r))=&mask && dx[x]+dy[y] > *r {continue;}
                 let j=MASK+2*(x+16*(y+9*layer))+i/32;
                 frame[j]=f32::from_bits(frame[j].to_bits()|(1u32<<(i%32)));
             }}
         }
+    }
+    if report {
+        let written=frame[MASK..].iter().map(|x|x.to_bits().count_ones()).sum::<u32>();
+        eprintln!("winner lamps: CPU cells {written} of {offered}");
     }
 }
 #[cfg(test)]

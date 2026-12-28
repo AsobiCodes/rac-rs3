@@ -27,10 +27,10 @@ pub(super) struct Shelf {
 	next_look: u32,
 	/// Texture key -> the picture it was last asked for in.
 	asked: HashMap<u32, u32>,
-	layers: Vec<u32>,
+	pub(super) layers: Vec<u32>,
 	/// Places given away for the first time. A place that no name stands for any more (a plain picture that got a companion) stays counted.
-	high: u32,
-	pages: Vec<u32>,
+	pub(super) high: u32,
+	pub(super) pages: Vec<u32>,
 	told: u32,
 }
 
@@ -77,13 +77,12 @@ impl Crowd {
 		if self.free_layers() == 0 {
 			self.make_room(SPARE / 2, LEAST);
 		}
-		let at = self.next_layer();
-		if self.shelf.layers.pop().is_none() {
-			if self.shelf.high >= self.max_tex {
-				return None;
-			}
-			self.shelf.high += 1;
+		if let Some(i) = self.shelf.layers.iter().rposition(|&n| !self.private.armed || !self.reserved(n, false)) {
+			return Some(self.shelf.layers.swap_remove(i));
 		}
+		if self.shelf.high >= self.max_tex { return None }
+		let at = self.first_layer + self.shelf.high;
+		self.shelf.high += 1;
 		Some(at)
 	}
 	pub(super) fn give_layer(&mut self, layer: u32) {
@@ -95,7 +94,7 @@ impl Crowd {
 	/// A page record that was given back. `far`: the reserve behind the pivot is open to it (style 39).
 	pub(super) fn old_page(&mut self, far: bool) -> Option<u32> {
 		let end = self.first_page + self.page_slots;
-		let at = self.shelf.pages.iter().position(|&p| p < end || far)?;
+		let at = self.shelf.pages.iter().position(|&p| (p < end || far) && (!self.private.armed || !self.reserved(p, true)))?;
 		// Given back pages count as extra ones, so that the numbers behind them stay as they are.
 		self.extra_descriptors -= 1;
 		Some(self.shelf.pages.swap_remove(at))

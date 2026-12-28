@@ -14,6 +14,7 @@ use std::collections::HashMap;
 const GROUP: u32 = 0x25;
 
 mod exchange;
+mod quick;
 mod calm; // one body, one look
 mod paged; // [P85 BODY-MAT]
 mod turn; // [P89 PAINT]
@@ -37,6 +38,7 @@ pub enum Set {
 	Calm,
 }
 
+#[derive(Clone)]
 struct Page {
 	key: u32,
 	from: From,
@@ -56,7 +58,14 @@ pub const PAGE_WAIT: u32 = 500;
 
 /// The texture keys of `mesh`, each once.
 pub fn keys(mesh: &Mesh, gs: &HashMap<u32, u64>) -> Vec<(u32, Option<u64>)> {
-	let mut k: Vec<u32> = mesh.faces.iter().map(|f| f.0 & KEY_MASK).collect();
+	let mut k: Vec<u32> = if quick::on() {
+		let mut v = Vec::new();
+		for &(material, _) in &mesh.faces {
+			let key = material & KEY_MASK;
+			if v.last() != Some(&key) { v.push(key); }
+		}
+		v
+	} else { mesh.faces.iter().map(|f| f.0 & KEY_MASK).collect() };
 	k.sort_unstable();
 	k.dedup();
 	k.into_iter().map(|k| (k, gs.get(&k).copied())).collect()
@@ -64,6 +73,8 @@ pub fn keys(mesh: &Mesh, gs: &HashMap<u32, u64>) -> Vec<(u32, Option<u64>)> {
 
 #[derive(Default)]
 pub struct Plain {
+	/// A private decode must leave the live companion cache untouched.
+	private_body: Option<fn(u64, &TexName) -> Option<Repl>>,
 	/// By the key of the shared page.
 	pages: HashMap<(Set, u32), Page>,
 	/// [P89 PAINT] Bodies whose mesh does not fit the game's page, with their units: the PS2 mesh stands in when a page is missing.
@@ -105,15 +116,73 @@ impl From {
 }
 
 impl Plain {
+	pub(crate) fn private_body(&mut self, read: Option<fn(u64, &TexName) -> Option<Repl>>) {
+		self.private_body = read;
+	}
+
+	/// Smoothers remain with the live frame.
+	pub(crate) fn stable(&self) -> bool {
+		!self.moved && !self.full()
+	}
+
+	pub(crate) fn carry(&mut self, live: &Self) {
+		for (k, p) in &live.pages {
+			if let Some(next) = self.pages.get_mut(k) {
+				next.turn = p.turn;
+				next.name = p.name;
+			}
+		}
+	}
+
+	pub(crate) fn swap_pages(&mut self, live: &mut Self) {
+		std::mem::swap(&mut self.calming, &mut live.calming);
+		std::mem::swap(self, live);
+	}
+
+	pub(crate) fn snapshot_bytes(&self) -> usize {
+		(self.pages.capacity() + self.watch.capacity() + self.units.capacity()) * 512
+			+ self.watch.values().map(|v| v.capacity() * 4).sum::<usize>()
+	}
+
+	pub(crate) fn snapshot(&self) -> Option<Self> {
+		self.stable().then(|| Self {
+			pages: self.pages.clone(),
+			watch: self.watch.clone(),
+			units: self.units.clone(),
+			..Self::default()
+		})
+	}
+
 	/// Moves the faces of `mesh` from the shared pages to those of `set`. `gs`: texture key -> TEX0 word; `level`: the texels of
 	/// a level texture key.
-	pub fn give(&mut self, set: Set, mesh: &mut Mesh, gs: &HashMap<u32, u64>, level: impl Fn(u32) -> Option<Texture>, tex: &mut HashMap<u32, Texture>) {
-		self.lacking = matches!(set, Set::Body(id) if texreq_name::owns(id) && {
+	pub fn give(&mut self, set: Set, mesh: &mut Mesh, gs: &HashMap<u32, u64>, level: impl Fn(u32) -> Option<Texture>, tex: &mut rac_engine::viewer::gpu::plan64::Images) {
+		let _span = rac_engine::viewer::profile::span("body_give");
+		let fast = quick::on();
+		let owns = matches!(set, Set::Body(id) if texreq_name::owns(id));
+		self.lacking = matches!(set, Set::Body(id) if owns && {
 			let k = keys(mesh, gs);
 			(self.watch.contains_key(&id) || k.iter().any(|k| k.1.is_some())) && !k.into_iter().any(|(k, t)| texreq_name::covered(id, k, t))
 		}); // [P89 PAINT]
 		if self.give_paged(set, mesh, gs, &level, tex) {
 			return; // [P85 BODY-MAT]
+		}
+		if fast {
+			// A normal body with no pack entries, existing pages or private
+			// reader has no key to substitute. give_paged ran first so its
+			// UV checks and companion refusal still happen.
+			if !owns && self.private_body.is_none() && matches!(set, Set::Body(id) if !body_mat::has(id))
+				&& !self.pages.keys().any(|&(s, _)| s == set)
+			{
+				return;
+			}
+			let mut own = quick::Remap::default();
+			for f in &mut mesh.faces {
+				let k = f.0 & KEY_MASK;
+				if let Some(n) = own.get(k, || self.key_of(set, k, gs, &level, tex)) {
+					f.0 = f.0 & 0xf << 24 | n;
+				}
+			}
+			return;
 		}
 		let mut own: HashMap<u32, Option<u32>> = HashMap::new();
 		for f in &mut mesh.faces {
@@ -125,17 +194,30 @@ impl Plain {
 		}
 	}
 
-	fn key_of(&mut self, set: Set, k: u32, gs: &HashMap<u32, u64>, level: &impl Fn(u32) -> Option<Texture>, tex: &mut HashMap<u32, Texture>) -> Option<u32> {
+	fn key_of(&mut self, set: Set, k: u32, gs: &HashMap<u32, u64>, level: &impl Fn(u32) -> Option<Texture>, tex: &mut rac_engine::viewer::gpu::plan64::Images) -> Option<u32> {
 		if let Some(p) = self.pages.get(&(set, k)) {
 			return Some(p.key);
 		}
+		let fast = quick::on();
 		let from = gs.get(&k).map_or(From::Level(k), |&t| From::Gs(t));
 		let name = from.name();
 		// The same page under another texture word (the game moves the words of a film figure): it is there already, nobody waits for it again.
-		let twin = name.filter(|_| matches!(set, Set::Body(_))).and_then(|n| self.pages.values().find(|p| p.set == set && p.turn.holds(n))).and_then(|p| tex.get(&p.key));
-		let answer = match twin {
-			Some(t) => Some(Repl::Done(Texture { w: t.w, h: t.h, rgba: t.rgba.clone() })),
-			None => from.page(set),
+		let twin = name.filter(|_| matches!(set, Set::Body(_))).and_then(|n| self.pages.values().find(|p| p.set == set && p.turn.holds(n))).and_then(|p| tex.handle(&p.key));
+		if fast && let Some(t) = twin.as_ref() {
+			// Each TEX0 keeps its own Turn. Repainting one key replaces just
+			// its Arc in Images, so the two immutable pages can start shared.
+			return self.attach(set, k, from, name, t.clone(), true, false, tex);
+		}
+		let answer = match (twin, set, self.private_body) {
+			(Some(t), ..) => Some(Repl::Done(Texture { w: t.w, h: t.h, rgba: t.rgba.clone() })),
+			(None, Set::Body(id), Some(read)) => {
+				let n = match from {
+					From::Gs(_) => name,
+					From::Level(k) => body_mat::level_page(id, k).or_else(|| rac_engine::texpack::prepared::moby_name(k)),
+				};
+				n.and_then(|n| read(id, &n))
+			}
+			_ => from.page(set),
 		};
 		// [P89 PAINT] A place for the page of a later paint, or of the weapon whose texture is still to come.
 		if answer.is_none() && !self.lacking {
@@ -148,7 +230,9 @@ impl Plain {
 		};
 		let (page, done) = match answer {
 			Some(Repl::Done(mut t)) => {
-				if let (Some(own), false) = (own(), matches!(set, Set::Body(_))) {
+				let body = matches!(set, Set::Body(_));
+				let original = if fast && body { None } else { own() };
+				if let (Some(own), false) = (original, body) {
 					veil::keep(k, &own, &mut t);
 				}
 				(t, true)
@@ -156,10 +240,16 @@ impl Plain {
 			_ => (own()?, false),
 		};
 		let page = if done { page } else { dressed(set, page) }; // [P85 BODY-MAT]
+		self.attach(set, k, from, name, std::sync::Arc::new(page), done, bare, tex)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn attach(&mut self, set: Set, k: u32, from: From, name: Option<TexName>, page: std::sync::Arc<Texture>, done: bool, bare: bool,
+		tex: &mut rac_engine::viewer::gpu::plan64::Images) -> Option<u32> {
 		let key = GROUP << 16 | (self.pages.len() as u32 + 1).min(0xffff);
 		let who = match set { Set::Under | Set::Calm => "the PS2 mesh keeps its own".to_string(), Set::Body(id) => format!("body {id:016x} has its own") };
 		eprintln!("studio: {who} page {k:#x} -> {key:#x}, {}x{}{}", page.w, page.h, if done { "" } else if bare { " (none of this name: the PS2 body stays)" } else { " (the game's texels for now)" });
-		tex.insert(key, page);
+		tex.share(key, page);
 		self.pages.insert((set, k), Page { key, from, set, turn: Turn::new(done, bare, name), name, worn: true });
 		Some(key)
 	}
@@ -229,7 +319,9 @@ impl Plain {
 	}
 
 	/// Each field: pages whose file has been decoded since; their keys go to `changed`.
-	pub fn refresh(&mut self, tex: &mut HashMap<u32, Texture>, changed: &mut Vec<u32>) {
+	pub fn refresh(&mut self, tex: &mut rac_engine::viewer::gpu::plan64::Images, changed: &mut Vec<u32>) {
+		let compare = cfg!(panic = "unwind") && rac_engine::devtune::f32("refresh_batch", 1.) > 0.5;
+		let differs = |old: Option<&Texture>, t: &Texture| !compare || old.is_none_or(|o| (o.w, o.h) != (t.w, t.h) || o.rgba != t.rgba);
 		// A body built while another one's picture lay in its texture has no page: asked again as soon as the name is another one, also when the
 		// texels themselves did not change (Clank stayed the PS2 one for a whole film).
 		for p in self.pages.values_mut().filter(|p| p.worn && p.turn.bare) {
@@ -242,8 +334,8 @@ impl Plain {
 		for p in self.pages.values_mut().filter(|p| !p.turn.done && p.worn) {
 			if let Some(c) = self.calming.get_mut(&p.key) {
 				let (page, last) = calm::follow(p, c, tex);
-				if let Some(t) = page {
-					tex.insert(p.key, t);
+				if let Some(t) = page.filter(|t| differs(tex.get(&p.key), t)) {
+					tex.share(p.key, t);
 					changed.push(p.key);
 				}
 				if last {
@@ -271,7 +363,7 @@ impl Plain {
 				// The same drawing under another name goes to no card again.
 				Act::Take => page.filter(|n| tex.get(&p.key).is_none_or(|o| (o.w, o.h) != (n.w, n.h) || o.rgba != n.rgba)),
 				Act::Game => match p.from {
-					From::Gs(t) => texreq::get_versioned(t).map(|(x, _)| dressed(p.set, Texture { w: x.w, h: x.h, rgba: x.rgba.clone() })),
+					From::Gs(t) => texreq::get_versioned(t).map(|(x, _)| dressed(p.set, Texture { w: x.w, h: x.h, rgba: x.rgba.clone() })).filter(|t| differs(tex.get(&p.key), t)),
 					From::Level(_) => None,
 				},
 			};

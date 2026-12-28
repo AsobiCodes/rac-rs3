@@ -102,6 +102,10 @@ pub(in crate::viewer) struct DlssGpu {
 }
 
 impl DlssGpu {
+    pub(super) fn raw_commands(&self) -> bool {
+        self.rt.backend == Backend::Vulkan && self.usable()
+    }
+
 	fn new(rt: &'static Runtime, device: &wgpu::Device, queue: &wgpu::Queue) -> DlssGpu {
 		DlssGpu { rt, device: device.clone(), feat: None, fresh: false, failed: Arc::new(AtomicBool::new(false)), last: None, clock: None, queue: queue.clone(), #[cfg(windows)] lists: None }
 	}
@@ -235,10 +239,20 @@ impl DlssGpu {
 		if self.rt.backend == Backend::Dx12 && cuts.has_hook() {
 			return false;
 		}
+		// The feature is allocated at the largest input. The subrect and
+		// motion-vector scale must describe this frame's actual inputs.
+		let size = |view: &wgpu::TextureView| (view.texture().width(), view.texture().height());
+		let render = size(v.color);
+		let (limit, output) = key.0;
+		if render.0 > limit.0 || render.1 > limit.1 || size(v.depth) != render
+			|| size(v.motion) != render || size(v.output) != output {
+			self.fresh = true;
+			return false;
+		}
 		let read = wgpu::TextureUses::RESOURCE;
 		let list = [(v.color.texture(), read), (v.depth.texture(), read), (v.motion.texture(), read), (v.output.texture(), wgpu::TextureUses::STORAGE_READ_WRITE)];
 		enc.transition_resources(std::iter::empty(), list.iter().map(|&(texture, state)| wgpu::TextureTransition { texture, selector: None, state }));
-		let eval = self.eval(key.0 .0, f);
+		let eval = self.eval(render, f);
 		let r = match self.rt.backend {
 			Backend::Vulkan => record_vk(device, enc, cuts, v, &eval, &feat),
 			Backend::Dx12 => self.record_dx12(device, enc, cuts, v, eval, feat),
