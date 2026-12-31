@@ -2,7 +2,7 @@
 ROOT = the game folder. Prints the lines the launcher reads (`@step id percent done/total message`, `@now NN percent` of the map being made, `@map NN`, `@ready play`, `@fail`).
 Order: compiler unpacked, boot + VU programs + first map -> generated/rac3_game.dll, then the other maps in story order, one library each
 (generated/rac3_map_NN.dll). Every finished piece is kept, so a stopped run goes on; a map the game asks for (data/ready/wanted.txt) comes next."""
-import argparse, ctypes, hashlib, json, os, re, shutil, subprocess as sp, sys, tarfile, threading, time, traceback
+import argparse, ctypes, hashlib, json, msvcrt, os, re, shutil, subprocess as sp, sys, tarfile, threading, time, traceback
 from pathlib import Path
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE)); sys.dont_write_bytecode = True
 import build_parts as B
@@ -108,6 +108,8 @@ CRASH = 'its own code crashed'   # begins the reason when a library could not be
 # Faults of the PC, not of our files: disk full, no memory, a file held by another program, Windows shutting down. The finished pieces stay.
 PC = re.compile(r'(?:os error|WinError|Errno) (?:5|8|13|14|28|32|33|112|225|1224|1450|1455)\b|exit (?:1073807364|3221225786|3221225794)\b'
                 r'|MemoryError|out of memory|memory allocation|no space|not enough space|permission denied|access is denied', re.I)
+
+LOW = 20 << 30   # so little free room that the packing goes before everything else (Along)
 
 
 def put(q, b, sure=False):
@@ -236,10 +238,12 @@ class Group:
         if s.over:
             raise B.Stopped()
         p = sp.Popen(c, stdout=sp.PIPE, stderr=sp.PIPE, text=True, encoding='utf-8', errors='replace', stdin=sp.DEVNULL, creationflags=sp.CREATE_NO_WINDOW | (sp.BELOW_NORMAL_PRIORITY_CLASS if low else 0))
+        s.adopt(p); o, e = p.communicate(); return sp.CompletedProcess(c, p.returncode, o, e)
+
+    def adopt(s, p):
         s.k.AssignProcessToJobObject(s.h, ctypes.c_void_p(int(p._handle)))
         if s.over:   # ended while this one was started
             s.end()
-        o, e = p.communicate(); return sp.CompletedProcess(c, p.returncode, o, e)
 
     def end(s):
         s.over = True; s.k.TerminateJobObject(s.h, 1)
@@ -270,7 +274,7 @@ class Levels(threading.Thread):
     """tools/levels.exe: fills the downloaded level files with the values from the disc, as the launcher unpacks them. Runs beside the
     code step and ends when generated/packs_done.txt is there and nothing is left to fill."""
     def __init__(s, exe, iso, root):
-        super().__init__(daemon=True); s.first = threading.Event(); s.rc = None; s.said = False; s.root = root
+        super().__init__(daemon=True); s.first = threading.Event(); s.more = threading.Event(); s.rc = None; s.said = False; s.root = root
         s.p = sp.Popen([str(exe), 'run', iso, str(root / 'data'), str(root)], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, encoding='utf-8', errors='replace', creationflags=sp.CREATE_NO_WINDOW)
 
     def beside(s):
@@ -292,7 +296,9 @@ class Levels(threading.Thread):
             say(l.rstrip()); s.said |= l.startswith('@fail')
             if l.startswith('@done level-first'):
                 s.first.set()
-        s.rc = s.p.wait(); s.first.set()
+            if re.match(r'@map \d+ data', l):   # finished files that can be packed
+                s.more.set()
+        s.rc = s.p.wait(); s.first.set(); s.more.set()
 
 
 def sources_mark(library):
@@ -307,6 +313,133 @@ def sources_mark(library):
 def damage(e):
     """Can damaged files in generated/work be the cause of this fault?"""
     return e.work if isinstance(e, Fail) else e.winerror in (2, 3, 23, 193, 1392) if isinstance(e, OSError) else not PC.search(str(e))
+
+
+class Along(threading.Thread):
+    """Packs the files of every finished level while the next ones are still downloaded and filled: without it the drive has to hold the whole game in its plain form
+    before the first file gets smaller. A file the level tool still works on is called NAME.part, and the packer does not take those. With room to spare the packer stays
+    behind everything else. With less than LOW free it goes first, also while somebody plays: the level tool, which is faster, rests until the pass is done, so never more
+    than about one level lies there unpacked."""
+    def __init__(s, lv, tidy, root):
+        super().__init__(daemon=True); s.lv = lv; s.tidy = tidy; s.root = root; s.group = Group(); s.held = None; s.start()
+
+    def short(s):
+        return shutil.disk_usage(s.root).free < LOW
+
+    def hold(s, on):
+        n = ctypes.WinDLL('ntdll'); h = ctypes.c_void_p(int(s.lv.p._handle))
+        if on and not s.held:
+            if s.held is None:   # a resting tool must not outlive an installer that is ended by force
+                Group.adopt(s.group, s.lv.p)
+            n.NtSuspendProcess(h); s.held = True
+        elif not on and s.held:
+            n.NtResumeProcess(h); s.held = False
+
+    def beside(s, p):
+        """Again and again while the packer p works: it puts itself at idle priority when it starts."""
+        if s.short():
+            s.hold(True); B.calm(p._handle, B.user(s.root))
+
+    def run(s):
+        while not s.group.over:
+            new = s.lv.more.wait(10); s.lv.more.clear()   # not every list of files is announced: with little room it looks by itself
+            if s.lv.rc is not None:   # the last pass takes the rest
+                return
+            if new or s.short():
+                try:
+                    s.tidy(s)
+                finally:
+                    s.hold(False)
+
+    def end(s):
+        s.group.end(); s.lv.more.set(); s.join(60)
+
+
+class Blank(threading.Thread):
+    """Gives the room of files that are still empty back to the drive. The launcher unpacks the level files as NAME.part, and most of them are nothing but zeros until
+    levels.exe has filled them from the disc: about 80 GB of the whole game. Here those zeros become holes (a sparse file), which read the same and take no room.
+    levels.exe only reads NAME.part and writes the finished file beside it, so nothing it makes can be hit. A file is whole once the launcher has noted it in
+    data/.packs (name, sha256, bytes, time); its time stays. Where the drive knows no holes (exFAT) nothing changes."""
+    STEP, PIECE = 16 << 20, 1 << 16   # NTFS gives room back in pieces of 64 KB
+
+    def __init__(s, lv, data):
+        super().__init__(daemon=True); s.lv = lv; s.data = data; s.at = {}; s.sums = {}; s.marks = [hashlib.sha256()]; k = s.k = ctypes.WinDLL('kernel32', use_last_error=True)
+        p, d = ctypes.c_void_p, ctypes.c_uint32
+        k.CreateFileW.restype = p; k.CreateFileW.argtypes = [ctypes.c_wchar_p, d, d, p, d, d, p]; k.DeviceIoControl.argtypes = [p, d, p, d, p, d, p, p]
+        k.SetFileTime.argtypes = [p, p, p, p]; k.GetFileTime.argtypes = [p, p, p, p]; k.GetVolumeInformationByHandleW.argtypes = [p, p, d, p, p, p, p, d]; s.start()
+
+    def open(s, f, write=False):   # nobody is kept from renaming or deleting the file meanwhile
+        h = s.k.CreateFileW(str(f), 0xC0000000 if write else 0x80000000, 7, None, 3, 0, None)
+        if h in (None, ctypes.c_void_p(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return os.fdopen(msvcrt.open_osfhandle(h, os.O_BINARY | (os.O_RDWR if write else os.O_RDONLY)), 'r+b' if write else 'rb', 0)
+
+    def zeros(s, n):
+        """The sha256 of n zeros."""
+        if n not in s.sums:
+            while len(s.marks) <= n // s.STEP:
+                h = s.marks[-1].copy(); h.update(bytes(s.STEP)); s.marks.append(h)
+            h = s.marks[n // s.STEP].copy(); h.update(bytes(n % s.STEP)); s.sums[n] = h.hexdigest()
+        return s.sums[n]
+
+    def noted(s):
+        """What the launcher has delivered since the last look: (name, sha256, bytes)."""
+        for f in (s.data / '.packs').glob('*.*'):
+            try:
+                n = f.stat(); old = s.at.get(f, 0)
+                if f.suffix == '.log':   # grows line by line
+                    with s.open(f) as h:
+                        h.seek(old if old <= n.st_size else 0); b = h.read()
+                        b = b[:b.rfind(b'\n') + 1]; s.at[f] = h.tell() if not b else (old if old <= n.st_size else 0) + len(b)
+                    for l in b.decode('utf-8', 'replace').splitlines():
+                        q = l.split('\t')
+                        if len(q) > 2 and q[2].isdigit():
+                            yield q[0], q[1], int(q[2])
+                elif f.suffix == '.json' and old != n.st_mtime_ns:   # a pack that is complete
+                    with s.open(f) as h:
+                        j = json.loads(h.read())
+                    s.at[f] = n.st_mtime_ns
+                    for name, q in j['files'].items():
+                        yield name, q[0], q[1]
+            except (OSError, ValueError, LookupError, TypeError, AttributeError):   # being written: at the next look
+                continue
+
+    def thin(s, f, sum_, size):
+        """False: this drive knows no holes."""
+        n = os.stat(f)
+        if n.st_size != size or n.st_file_attributes & 0x200:   # not that file, or done
+            return True
+        got = ctypes.c_uint32()
+        with s.open(f, True) as h:
+            w = msvcrt.get_osfhandle(h.fileno()); flags = ctypes.c_uint32(); s.k.GetVolumeInformationByHandleW(w, None, 0, None, None, ctypes.byref(flags), None, 0)
+            if not flags.value & 0x40:
+                return False
+            was = ctypes.c_uint64(); s.k.GetFileTime(w, None, None, ctypes.byref(was)); s.k.SetFileTime(w, None, None, ctypes.byref(was))   # set by hand it stays through this handle
+            holes = [(0, size)] if s.zeros(size) == sum_ else []
+            if not holes:
+                at = 0
+                while b := h.read(s.PIECE):
+                    if not b.strip(b'\0'):
+                        if holes and holes[-1][1] == at:
+                            holes[-1] = (holes[-1][0], at + len(b))
+                        else:
+                            holes.append((at, at + len(b)))
+                    at += len(b)
+            if holes and s.k.DeviceIoControl(w, 0x900C4, None, 0, None, 0, ctypes.byref(got), None):   # FSCTL_SET_SPARSE
+                for a, e in holes:   # FSCTL_SET_ZERO_DATA
+                    s.k.DeviceIoControl(w, 0x980C8, (ctypes.c_int64 * 2)(a, e), 16, None, 0, ctypes.byref(got), None)
+        return True
+
+    def run(s):
+        while s.lv.rc is None:
+            for name, sum_, size in s.noted():
+                if name.endswith('.part') and size >= s.PIECE:
+                    try:
+                        if not s.thin(s.data / name, sum_, size):
+                            return
+                    except OSError:   # filled already
+                        pass
+            time.sleep(1)
 
 
 class Reader(threading.Thread):
@@ -344,7 +477,7 @@ class Reader(threading.Thread):
 
 class Install:
     def __init__(s, a):
-        s.a = a; s.lv = None; s.go = None; s.reader = None; s.builder = None; s.root = Path(a.root).resolve(); s.iso = str(Path(a.iso)); s.gen = s.root / 'generated'; s.W = s.gen / 'work'; s.tc = s.gen / 'compiler'
+        s.a = a; s.lv = None; s.along = None; s.go = None; s.reader = None; s.builder = None; s.root = Path(a.root).resolve(); s.iso = str(Path(a.iso)); s.gen = s.root / 'generated'; s.W = s.gen / 'work'; s.tc = s.gen / 'compiler'
         s.src = HERE / 'library'; s.T = s.W / 'tree'; s.hot = HERE / 'hot'; s.W.mkdir(parents=True, exist_ok=True); s.keys = {}; s.checks()
         s.older = any(s.W.iterdir())   # work of an earlier run: a power cut may have damaged it behind its marks
         with open(HERE / 'compiler.tar.xz', 'rb') as f:   # another compiler = another folder content and other libraries
@@ -667,7 +800,9 @@ class Install:
         if s.finished(lambda: True):
             lv = s.lv = NoLevels()
         else:   # it makes plain files: there will be something to pack again
-            (s.gen / 'tidy.done').unlink(missing_ok=True); lv = s.lv = Levels(exe, s.iso, s.root); lv.start()
+            (s.gen / 'tidy.done').unlink(missing_ok=True); lv = s.lv = Levels(exe, s.iso, s.root); lv.start(); Blank(lv, s.root / 'data')
+            if s.packs():
+                s.along = Along(lv, s.tidy, s.root)
 
         def go():   # the game can start: code and data of the first map are there
             lv.first.wait()
@@ -694,15 +829,24 @@ class Install:
                     say('the compiler stays: %s' % e)
         clock('all'); say('@@built')   # setup.ps1 notes the version now: from here on the game counts as installed, whatever happens to the packing
         # a launcher up to 0.6.0 takes a packed file for a missing one: without the word of a newer one everything stays plain, and that one packs later (tidy.done is missing)
-        if (a.pack or os.environ.get('RAC_LAUNCHER_KNOWS_RZ') == '1') and (s.gen / 'packs_done.txt').is_file():
+        if s.packs() and (s.gen / 'packs_done.txt').is_file():
+            if s.along:   # one packer at a time; what it was at is packed by the last pass, which the launcher shows
+                s.along.end()
             s.tidy(); clock('packed')
 
-    def tidy(s):
+    def packs(s):
+        return s.a.pack or os.environ.get('RAC_LAUNCHER_KNOWS_RZ') == '1'
+
+    def tidy(s, along=None):
         """The game is installed and can be played: the picture and model files get their smaller form (rac3-play.exe --tidy under a name of its own, so it does not count as
         the running game). At idle priority; it stops while somebody plays (tidy.pause, our own file) and goes on afterwards. tidy.stop belongs to whoever made it (the
         launcher, when it needs the files): never deleted here, it ends the packing. No fault here is one of the installation: the game reads both forms, tidy.done is
-        missing until everything is packed, and the launcher takes it up later."""
+        missing until everything is packed, and the launcher takes it up later. along: a pass while levels are still coming (Along); it ends with the installer, the
+        launcher hears nothing of it, and tidy.done goes again: there is more to pack."""
         exe = s.gen / 'rac3-tidy.exe'; stop = s.gen / 'tidy.stop'; pause = s.gen / 'tidy.pause'; rc = 3; ours = True; p = None
+
+        def wait():   # somebody plays. With little room left the next levels need it more than the game needs the quiet: then on a few processors only
+            return B.user(s.root) == 'game' and not (along and along.short())
         try:
             exe.unlink(missing_ok=True)
             try:
@@ -711,19 +855,28 @@ class Install:
                 shutil.copyfile(s.exe, exe)
             while rc == 3 and ours:
                 ours = False
-                while B.user(s.root) == 'game' and not stop.exists():
+                while wait() and not stop.exists() and not (along and along.group.over):
+                    if along:   # the player waits for the next levels: only the packing rests now
+                        along.hold(False)
                     time.sleep(3)
-                if stop.exists():
+                if stop.exists() or along and along.group.over:
                     break
                 p = sp.Popen([str(exe), '--tidy', str(s.root)], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, encoding='utf-8', errors='replace', creationflags=sp.CREATE_NO_WINDOW | sp.IDLE_PRIORITY_CLASS)
-                t = threading.Thread(target=lambda: [say(l.rstrip()) for l in p.stdout], daemon=True); t.start()
+                if along:
+                    along.group.adopt(p)
+                t = threading.Thread(target=lambda: [say(l.rstrip()) for l in p.stdout if not (along and l.startswith('@'))], daemon=True); t.start()
                 while p.poll() is None:
-                    if B.user(s.root) == 'game':   # again and again: the packer clears an old one away when it starts
+                    if wait():   # again and again: the packer clears an old one away when it starts
                         ours = True; pause.touch()
+                    elif along:
+                        along.beside(p)
                     time.sleep(0.5)
                 t.join(); rc = p.returncode
                 pause.unlink(missing_ok=True)
-            say('@done tidy' if rc == 0 else 'packing ended with %s, the rest is packed later' % rc)
+            if along:
+                (s.gen / 'tidy.done').unlink(missing_ok=True)
+            else:
+                say('@done tidy' if rc == 0 else 'packing ended with %s, the rest is packed later' % rc)
         except Exception as e:
             say('packing ended early, the rest is packed later: %s' % str(e).replace('@', ' '))
         finally:
@@ -854,6 +1007,8 @@ def main():
     finally:
         if i and i.reader:
             i.reader.end()
+        if i and i.along and i.along.is_alive():
+            i.along.end()
         if i and i.lv and i.lv.p.poll() is None:   # nobody waits for it any more
             i.lv.p.kill()
 
